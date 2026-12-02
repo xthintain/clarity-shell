@@ -562,8 +562,14 @@ main() {
     fi
     if [[ "$DRY_RUN" != "true" && "$USER_ONLY" != "true" ]]; then
         command -v sudo >/dev/null 2>&1 || die "sudo is required."
-        log "Requesting sudo for package, service and udev changes."
-        sudo -v || die "sudo is required to install packages and enable services."
+        if sudo -n true 2>/dev/null; then
+            log "Passwordless sudo available."
+        elif [[ -t 0 ]]; then
+            log "Requesting sudo for package, service and udev changes."
+            sudo -v || die "sudo is required to install packages and enable services."
+        else
+            die "sudo needs a password but no terminal is available; run from a terminal or configure NOPASSWD."
+        fi
     fi
 
     if [[ -n "$WALLPAPER" && ! -f "$WALLPAPER" ]]; then
