@@ -1,0 +1,46 @@
+singleton Theme 1.0 Theme.qml
+singleton Motion 1.0 Motion.qml
+singleton ShellState 1.0 ShellState.qml
+singleton NotificationStore 1.0 NotificationStore.qml
+singleton OsdState 1.0 OsdState.qml
+singleton AudioState 1.0 AudioState.qml
+singleton AudioBus 1.0 AudioBus.qml
+singleton NetState 1.0 NetState.qml
+singleton NetBus 1.0 NetBus.qml
+singleton NetConfig 1.0 NetConfig.qml
+singleton PowerState 1.0 PowerState.qml
+singleton PowerBus 1.0 PowerBus.qml
+singleton TrayState 1.0 TrayState.qml
+singleton TrayMenuState 1.0 TrayMenuState.qml
+singleton ClipboardState 1.0 ClipboardState.qml
+singleton ScreenshotState 1.0 ScreenshotState.qml
+singleton LauncherState 1.0 LauncherState.qml
+singleton LockState 1.0 LockState.qml
+singleton IdleState 1.0 IdleState.qml
+singleton SwitcherState 1.0 SwitcherState.qml
+singleton KittyTheme 1.0 KittyTheme.qml
+singleton DockState 1.0 DockState.qml
+Ipc 1.0 Ipc.qml
+Dock 1.0 panels/Dock.qml
+ControlCenter 1.0 panels/ControlCenter.qml
+Notifications 1.0 panels/Notifications.qml
+NotificationCenter 1.0 panels/NotificationCenter.qml
+Osd 1.0 panels/Osd.qml
+MediaCard 1.0 panels/MediaCard.qml
+AudioPanel 1.0 panels/AudioPanel.qml
+NetworkPanel 1.0 panels/NetworkPanel.qml
+PowerPanel 1.0 panels/PowerPanel.qml
+TrayPopup 1.0 panels/TrayPopup.qml
+TrayMenuPopup 1.0 panels/TrayMenuPopup.qml
+TraySubmenuPopup 1.0 panels/TraySubmenuPopup.qml
+ClipboardPanel 1.0 panels/ClipboardPanel.qml
+ScreenshotOverlay 1.0 panels/ScreenshotOverlay.qml
+Launcher 1.0 panels/Launcher.qml
+Switcher 1.0 panels/Switcher.qml
+LockScreen 1.0 panels/LockScreen.qml
+DockPreview 1.0 panels/DockPreview.qml
+DockMenu 1.0 panels/DockMenu.qml
+SettingsPanel 1.0 panels/SettingsPanel.qml
+SettingsDragLayer 1.0 panels/SettingsDragLayer.qml
+Finder 1.0 panels/Finder.qml
+MenuCatcher 1.0 panels/MenuCatcher.qml

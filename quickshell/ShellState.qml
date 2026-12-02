@@ -1,0 +1,95 @@
+// ShellState.qml — cross-panel UI state with mutual exclusion (singleton).
+pragma Singleton
+import QtQuick
+
+QtObject {
+    id: state
+
+    property bool controlCenterOpen: false
+    property bool trayOpen: false
+    property bool dndEnabled: false
+    property bool notificationCenterOpen: false
+    property bool locked: false
+    property bool audioOpen: false
+    property bool networkOpen: false
+    property bool powerOpen: false
+    property bool clipboardOpen: false
+    property bool launcherOpen: false
+    property bool settingsOpen: false
+
+    // Settings window frame geometry, shared with SettingsDragLayer (the
+    // top-level surface that turns pointer motion into margin changes).
+    property int settingsWinX: 510
+    property int settingsWinY: 290
+    property int settingsWinW: 900
+    property int settingsWinH: 620
+    property bool settingsMaximized: false
+    property bool settingsGeometryInit: false
+    // Finder is a standalone window, not a popover: it is intentionally left
+    // out of anyPopoverOpen / closeAll so it does not vanish on outside clicks.
+    property bool finderOpen: false
+
+    // ---- user preferences (mirrored into PersistentProperties by shell.qml) --
+    property int dockIconSize: 32        // 24..40
+    property int toastCount: 4           // 2..8 cards in the notification stack
+    property bool use24h: true           // clock format in the dock / lock screen
+    property string uiFont: "Inter"      // interface font family
+    property string monoFont: "JetBrains Mono"
+    property string wallpaperPath: ""    // last wallpaper picked in Settings
+    property string finderPath: ""       // last directory browsed in Finder
+    property string finderView: "grid"   // Finder view mode: "grid" | "list"
+    property bool finderShowHidden: false
+    property int keyRepeatRate: 25       // keys/sec
+    property int keyRepeatDelay: 600     // ms before repeat starts
+    // JSON array of dock entries; "" = never customized (DockState defaults).
+    property string pinnedDockApps: ""
+
+    // True whenever any dismissible overlay popover is visible (used by MenuCatcher).
+    readonly property bool anyPopoverOpen:
+        controlCenterOpen || trayOpen || notificationCenterOpen
+        || audioOpen || networkOpen || powerOpen
+        || clipboardOpen || launcherOpen
+
+    function closeAll() {
+        controlCenterOpen = false;
+        trayOpen = false;
+        notificationCenterOpen = false;
+        audioOpen = false;
+        networkOpen = false;
+        powerOpen = false;
+        clipboardOpen = false;
+        launcherOpen = false;
+        settingsOpen = false;
+    }
+
+    function openOnly(panelKey) {
+        closeAll();
+        if (panelKey === "controlCenter")      controlCenterOpen = true;
+        else if (panelKey === "tray")          trayOpen = true;
+        else if (panelKey === "notifications") notificationCenterOpen = true;
+        else if (panelKey === "audio")         audioOpen = true;
+        else if (panelKey === "network")       networkOpen = true;
+        else if (panelKey === "power")         powerOpen = true;
+        else if (panelKey === "clipboard")     clipboardOpen = true;
+        else if (panelKey === "launcher")      launcherOpen = true;
+        else if (panelKey === "settings")      settingsOpen = true;
+    }
+
+    function toggleOnly(panelKey) {
+        var wasOpen = false;
+        if (panelKey === "controlCenter")      wasOpen = controlCenterOpen;
+        else if (panelKey === "tray")          wasOpen = trayOpen;
+        else if (panelKey === "notifications") wasOpen = notificationCenterOpen;
+        else if (panelKey === "audio")         wasOpen = audioOpen;
+        else if (panelKey === "network")       wasOpen = networkOpen;
+        else if (panelKey === "power")         wasOpen = powerOpen;
+        else if (panelKey === "clipboard")     wasOpen = clipboardOpen;
+        else if (panelKey === "launcher")      wasOpen = launcherOpen;
+        else if (panelKey === "settings")      wasOpen = settingsOpen;
+
+        if (wasOpen)
+            closeAll();
+        else
+            openOnly(panelKey);
+    }
+}

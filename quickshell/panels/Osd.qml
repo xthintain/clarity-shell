@@ -1,0 +1,95 @@
+// Osd.qml — bottom-centred Liquid Obsidian volume / brightness / mic OSD (v4.2).
+import QtQuick
+import QtQuick.Layouts
+import Quickshell
+import Quickshell.Wayland
+import ".."
+import "../components"
+
+PanelWindow {
+    id: osd
+
+    visible: OsdState.shown || panelRoot.opacity > 0.01
+    WlrLayershell.namespace: "clarity-osd"
+    WlrLayershell.layer: WlrLayer.Overlay
+    WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
+
+    anchors { bottom: true }
+    margins { bottom: Theme.dockHeight + 36 }
+    implicitWidth: 276
+    implicitHeight: 58
+    color: "transparent"
+    exclusiveZone: 0
+
+    GlassPanel {
+        id: panelRoot
+        anchors.fill: parent
+        raised: true
+        panelRadius: Theme.radiusPopover
+        showHighlight: true
+
+        opacity: OsdState.shown ? 1.0 : 0.0
+        scale: OsdState.shown ? 1.0 : 0.95
+        Behavior on opacity { NumberAnimation { duration: Motion.animMed; easing.type: Motion.easeType } }
+        Behavior on scale { NumberAnimation { duration: Motion.animMed; easing.type: Motion.easeType } }
+
+        RowLayout {
+            anchors { fill: parent; leftMargin: Theme.spaceLg; rightMargin: Theme.spaceLg }
+            spacing: Theme.spaceMd
+
+            Rectangle {
+                Layout.preferredWidth: 30; Layout.preferredHeight: 30; radius: 15
+                color: OsdState.muted ? Theme.overlay14 : Theme.accentTile
+                Image {
+                    anchors.centerIn: parent
+                    width: 16; height: 16
+                    sourceSize.width: 32; sourceSize.height: 32
+                    fillMode: Image.PreserveAspectFit
+                    smooth: true
+                    source: Theme.themedIcon(OsdState.iconName,
+                            "/usr/share/icons/Adwaita/symbolic/status/audio-volume-high-symbolic.svg")
+                }
+            }
+
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 6
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    Text {
+                        Layout.fillWidth: true
+                        text: OsdState.label
+                        color: Theme.textPrimary
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fontMd
+                        font.weight: Font.Medium
+                        elide: Text.ElideRight
+                    }
+                    Text {
+                        text: OsdState.muted ? "MUTE" : Math.round(OsdState.value * 100) + "%"
+                        color: OsdState.muted ? Theme.textMuted : Theme.textSecondary
+                        font.family: Theme.monoFamily
+                        font.pixelSize: Theme.fontXs
+                    }
+                }
+
+                Rectangle {
+                    Layout.fillWidth: true
+                    height: 6
+                    radius: 3
+                    color: Theme.track22
+
+                    Rectangle {
+                        width: parent.width * Math.max(0, Math.min(1, OsdState.value))
+                        height: parent.height
+                        radius: parent.radius
+                        color: OsdState.muted ? Theme.textMuted : Theme.accent
+                        Behavior on width { NumberAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
+                        Behavior on color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
+                    }
+                }
+            }
+        }
+    }
+}

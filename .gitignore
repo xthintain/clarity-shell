@@ -1,0 +1,12 @@
+# plugin build output
+*.so
+*.o
+
+# local backups made by install.sh / development
+*.bak.*
+*.orig
+*.rej
+
+# editor/OS noise
+.DS_Store
+__pycache__/

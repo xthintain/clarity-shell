@@ -1,0 +1,6 @@
+# Ideapad extra buttons (VPC2004) only exposes function keys, so systemd's
+# input_id classifies it as ID_INPUT_KEY rather than ID_INPUT_KEYBOARD.
+# libinput then treats it as a non-keyboard device and its KEY_TOUCHPAD_TOGGLE
+# (evdev 530) events never reach the compositor's keyboard event stream.
+# Promote it to a keyboard so Hyprland receives those key events.
+ACTION=="add|change", SUBSYSTEM=="input", ATTRS{name}=="Ideapad extra buttons", ENV{ID_INPUT_KEYBOARD}="1"

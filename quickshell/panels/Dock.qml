@@ -1,0 +1,720 @@
+// Dock.qml — Clarity Shell v4.2 Liquid Obsidian 48px bottom floating rail.
+// Fixes: Lua-native workspace/float dispatchers (G1), preview hover bridge (G3),
+// popover mutual exclusion (G4), live status icons + unread dot (G7), visual polish (G8).
+import QtQuick
+import QtQuick.Layouts
+import Quickshell
+import Quickshell.Wayland
+import Quickshell.Hyprland
+import Quickshell.Io
+import Quickshell.Services.SystemTray
+import ".."
+import "../components"
+
+PanelWindow {
+    id: dock
+
+    WlrLayershell.namespace: "clarity-dock"
+    anchors { bottom: true; left: true; right: true }
+    margins { bottom: Theme.dockMargin; left: 10; right: 10 }
+    implicitHeight: Theme.dockHeight
+    color: "transparent"
+
+    readonly property real screenW: dock.screen ? dock.screen.width : 1920
+    readonly property real screenH: dock.screen ? dock.screen.height : 1200
+    readonly property real screenX: 10
+    readonly property real screenY: dock.screenH - Theme.dockHeight - Theme.dockMargin
+
+    readonly property string clockFormat: ShellState.use24h ? "HH:mm" : "h:mm AP"
+
+    property string clockText: Qt.formatTime(new Date(), dock.clockFormat)
+
+    readonly property var pinnedApps: DockState.pinnedApps
+
+    // HH:mm has no seconds, so wake at the next minute boundary instead of
+    // once per second: 60x fewer timer wakeups and dock surface redraws.
+    function _msUntilNextMinute() {
+        var now = new Date();
+        return Math.max(200, 60000 - (now.getSeconds() * 1000 + now.getMilliseconds()) + 50);
+    }
+
+    Timer {
+        id: clockTimer
+        interval: dock._msUntilNextMinute()
+        running: true
+        repeat: false
+        onTriggered: {
+            dock.clockText = Qt.formatTime(new Date(), dock.clockFormat);
+            clockTimer.interval = dock._msUntilNextMinute();
+            clockTimer.restart();
+        }
+    }
+
+    // Switching 12/24h in Settings must not wait for the next minute.
+    onClockFormatChanged: dock.clockText = Qt.formatTime(new Date(), dock.clockFormat)
+
+    // Any dock control click counts as "clicking elsewhere": close tray/dock
+    // context menus first (Windows/macOS dismiss flyouts on taskbar clicks).
+    function dismissMenus() {
+        TrayMenuState.closeMenu();
+        DockState.closeMenu();
+        DockState.clearPreview();
+    }
+
+    function runCmd(cmd) {
+        Quickshell.execDetached(["sh", "-c", cmd]);
+    }
+
+    // Hyprland 0.57+ Lua-safe dispatcher helper (replaces broken legacy hyprlang strings)
+    function dispatchLua(expr) {
+        Quickshell.execDetached(["hyprctl", "dispatch", expr]);
+    }
+
+    function focusWorkspace(wsId) {
+        dispatchLua("hl.dsp.focus({workspace = \"" + wsId + "\"})");
+    }
+
+    function toggleFloating() {
+        dispatchLua("hl.dsp.window.float({action = \"toggle\"})");
+    }
+
+    GlassPanel {
+        anchors.fill: parent
+        raised: false
+        panelRadius: Theme.radiusPanel
+        showHighlight: true
+
+        // Empty dock background. Clicking it dismisses open menus/popovers,
+        // exactly like clicking outside a menu on Windows/macOS. The content
+        // zones are declared after this item, so they stay on top of it.
+        MouseArea {
+            anchors.fill: parent
+            onClicked: {
+                TrayMenuState.closeMenu();
+                DockState.closeMenu();
+                DockState.clearPreview();
+                ShellState.closeAll();
+            }
+        }
+
+        // ---- LEFT ZONE: launcher + workspace morphing dots + float pill -----
+        RowLayout {
+            anchors { left: parent.left; leftMargin: 12; verticalCenter: parent.verticalCenter }
+            spacing: Theme.spaceMd
+
+            IconButton {
+                id: launcherBtn
+                buttonSize: Theme.dockIcon
+                iconSize: 19
+                active: ShellState.launcherOpen
+                iconSource: Theme.themedIcon("vicinae",
+                    "/usr/share/icons/Adwaita/symbolic/actions/system-search-symbolic.svg")
+                onClicked: { dock.dismissMenus(); ShellState.toggleOnly("launcher"); }
+            }
+
+            Rectangle { width: 1; height: 18; color: Theme.separator }
+
+            Row {
+                spacing: Theme.spaceSm
+                Repeater {
+                    model: 4
+                    Rectangle {
+                        property int wsId: index + 1
+                        property bool isActive: Hyprland.focusedWorkspace
+                                                && Hyprland.focusedWorkspace.id === wsId
+                        width: isActive ? 20 : 6
+                        height: 6
+                        radius: Theme.radiusDot
+                        color: isActive ? Theme.textPrimary : (wsHover.hovered ? Theme.dotIdle : Theme.dotDim)
+                        Behavior on width { NumberAnimation { duration: Motion.animMed; easing.type: Motion.easeType } }
+                        Behavior on color { ColorAnimation { duration: Motion.animMed; easing.type: Motion.easeType } }
+                        HoverHandler { id: wsHover }
+                        MouseArea {
+                            anchors.fill: parent
+                            anchors.margins: -5
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                dock.dismissMenus();
+                                ShellState.closeAll();
+                                dock.focusWorkspace(wsId);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Floating mode pill (Lua-safe toggle)
+            Rectangle {
+                width: 68; height: 26; radius: Theme.radiusPill
+                color: floatHover.hovered ? Theme.overlay1E : Theme.glassIdle
+                border.width: 1
+                border.color: floatHover.hovered ? Theme.borderStrong : Theme.border
+                Behavior on color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
+                Behavior on border.color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
+                HoverHandler { id: floatHover }
+                Row {
+                    anchors.centerIn: parent
+                    spacing: 5
+                    Image {
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 12; height: 12
+                        sourceSize.width: 24; sourceSize.height: 24
+                        fillMode: Image.PreserveAspectFit
+                        opacity: 0.80
+                        source: Theme.themedIcon("window-restore-symbolic",
+                                "/usr/share/icons/Adwaita/symbolic/ui/window-restore-symbolic.svg")
+                    }
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: "Float"
+                        color: Theme.textSecondary
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fontSm
+                        font.weight: Font.Medium
+                    }
+                }
+                MouseArea {
+                    anchors.fill: parent
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: {
+                        dock.dismissMenus();
+                        ShellState.closeAll();
+                        dock.toggleFloating();
+                    }
+                }
+            }
+        }
+
+        // ---- CENTER ZONE: pinned apps + minimized restore -------------------
+        RowLayout {
+            anchors.centerIn: parent
+            spacing: Theme.spaceMd
+
+            Repeater {
+                model: dock.pinnedApps
+
+                Item {
+                    id: appSlot
+                    readonly property bool running: DockState.isRunning(modelData)
+                    readonly property bool focused: DockState.isFocused(modelData)
+                    readonly property int winCount: DockState.windowsFor(modelData).length
+
+                    width: Theme.dockIcon
+                    height: Theme.dockIcon
+
+                    // Soft ambient halo behind the focused app icon
+                    Rectangle {
+                        visible: appSlot.focused
+                        anchors { fill: parent; margins: -3 }
+                        radius: Theme.radiusButton + 2
+                        color: Theme.accentGlow
+                        border.width: 1
+                        border.color: Theme.accentBorderSoft
+                    }
+
+                    Rectangle {
+                        id: squircle
+                        anchors.fill: parent
+                        radius: Theme.radiusButton
+                        color: appHover.hovered ? Theme.squircleHi : Theme.squircle
+                        border.width: 1
+                        border.color: appSlot.focused ? Theme.accentBorder
+                                      : (appHover.hovered ? Theme.borderHover : Theme.borderInner)
+                        y: appHover.hovered && !appArea.pressed ? Motion.hoverLift : 0
+                        scale: appArea.pressed ? Motion.scalePress
+                               : (DockState.bounceName === modelData.name ? 0.82
+                                  : (appHover.hovered ? Motion.scaleHover : 1.0))
+
+                        Behavior on color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
+                        Behavior on border.color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
+                        Behavior on scale { NumberAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
+                        Behavior on y { NumberAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
+
+                        HoverHandler { id: appHover }
+
+                        Image {
+                            anchors.centerIn: parent
+                            width: Theme.dockIconImage; height: Theme.dockIconImage
+                            sourceSize.width: Theme.dockIconImage * 2
+                            sourceSize.height: Theme.dockIconImage * 2
+                            fillMode: Image.PreserveAspectFit
+                            smooth: true
+                            source: modelData.iconSource
+                                    ? modelData.iconSource
+                                    : Theme.themedIcon(modelData.icon)
+                        }
+
+                        MouseArea {
+                            id: appArea
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            acceptedButtons: Qt.LeftButton | Qt.RightButton
+                            // Drop the hover card on right-button press, not on
+                            // release: the preview layer surface takes a frame
+                            // to unmap, and if the menu maps before it does the
+                            // translucent menu shows the card through its glass
+                            // for a frame (a visible flash inside the menu).
+                            onPressed: function (mouse) {
+                                if (mouse.button === Qt.RightButton) {
+                                    DockState.clearPreview();
+                                    DockState.previewSuppressed = true;
+                                }
+                            }
+                            onClicked: function (mouse) {
+                                if (mouse.button === Qt.RightButton) {
+                                    // Dismiss every other popover/menu first.
+                                    ShellState.closeAll();
+                                    TrayMenuState.closeMenu();
+                                    DockState.clearPreview();
+                                    var p = appSlot.mapToItem(null, appSlot.width / 2, 0);
+                                    DockState.openMenu(modelData.name,
+                                                       dock.screenX + p.x,
+                                                       dock.screenY + p.y);
+                                    return;
+                                }
+                                // A taskbar/Dock click also dismisses whatever
+                                // flyout is open, then performs the action.
+                                ShellState.closeAll();
+                                TrayMenuState.closeMenu();
+                                DockState.closeMenu();
+                                if (appSlot.running) {
+                                    DockState.activateApp(modelData);
+                                    DockState.suppressPreview();
+                                } else {
+                                    // User-pinned entries carry an appId, not
+                                    // an executable; launchApp resolves it.
+                                    DockState.launchApp(modelData);
+                                }
+                            }
+                        }
+
+                        Timer {
+                            id: hoverTimer
+                            // Dwell time before the thumbnail card appears.
+                            // Raised from 380 ms: previews popped up while the
+                            // pointer was just passing over the dock.
+                            interval: 650
+                            repeat: false
+                            onTriggered: {
+                                if (DockState.previewSuppressed)
+                                    return;
+                                var c = appSlot.mapToItem(null, appSlot.width / 2, 0).x;
+                                DockState.requestPreview(modelData.name, dock.screenX + c);
+                            }
+                        }
+                        Connections {
+                            target: appHover
+                            function onHoveredChanged() {
+                                DockState.hoveredName = appHover.hovered ? modelData.name : "";
+                                if (appHover.hovered) {
+                                    DockState.cancelClearPreview();
+                                    if (appSlot.running && !DockState.previewSuppressed)
+                                        hoverTimer.restart();
+                                } else {
+                                    hoverTimer.stop();
+                                    if (DockState.menuName === "")
+                                        DockState.previewSuppressed = false;
+                                    if (DockState.previewName === modelData.name)
+                                        DockState.scheduleClearPreview();
+                                }
+                            }
+                        }
+                    }
+
+                    // Running / focused indicator pill
+                    Rectangle {
+                        visible: appSlot.running
+                        anchors { horizontalCenter: parent.horizontalCenter; bottom: parent.bottom }
+                        anchors.bottomMargin: -5
+                        width: appSlot.focused ? 14 : 4
+                        height: 3
+                        radius: 1.5
+                        color: appSlot.focused ? Theme.accent : Theme.dotIdle
+
+                        Behavior on width { NumberAnimation { duration: Motion.animMed; easing.type: Motion.easeType } }
+                        Behavior on color { ColorAnimation { duration: Motion.animMed; easing.type: Motion.easeType } }
+                    }
+
+                    // Window-count badge
+                    Rectangle {
+                        visible: appSlot.winCount > 1
+                        anchors { top: parent.top; right: parent.right; topMargin: -3; rightMargin: -3 }
+                        width: 14; height: 14; radius: 7
+                        color: Theme.accent
+                        border.width: 1; border.color: Theme.glassBottom
+                        Text {
+                            anchors.centerIn: parent
+                            text: appSlot.winCount
+                            color: Theme.white
+                            font.family: Theme.monoFamily
+                            font.pixelSize: 8
+                            font.bold: true
+                        }
+                    }
+                }
+            }
+
+            // Divider between pinned apps and dynamic running desktop apps
+            Rectangle {
+                visible: DockState.unpinnedRunningApps.length > 0
+                width: 1; height: 20; color: Theme.separatorSoft
+            }
+
+            // Dynamic running desktop apps (any open app not in pinnedApps)
+            Repeater {
+                model: DockState.unpinnedRunningApps
+
+                Item {
+                    id: dynSlot
+                    readonly property bool running: true
+                    readonly property bool focused: DockState.isFocused(modelData)
+                    readonly property int winCount: DockState.windowsFor(modelData).length
+                    readonly property string resolvedIcon: modelData.iconSource || ""
+
+                    width: Theme.dockIcon
+                    height: Theme.dockIcon
+
+                    Rectangle {
+                        visible: dynSlot.focused
+                        anchors { fill: parent; margins: -3 }
+                        radius: Theme.radiusButton + 2
+                        color: Theme.accentGlow
+                        border.width: 1
+                        border.color: Theme.accentBorderSoft
+                    }
+
+                    Rectangle {
+                        id: dynSquircle
+                        anchors.fill: parent
+                        radius: Theme.radiusButton
+                        color: dynHover.hovered ? Theme.squircleHi : Theme.squircle
+                        border.width: 1
+                        border.color: dynSlot.focused ? Theme.accentBorder
+                                      : (dynHover.hovered ? Theme.borderHover : Theme.borderInner)
+                        y: dynHover.hovered && !dynArea.pressed ? Motion.hoverLift : 0
+                        scale: dynArea.pressed ? Motion.scalePress
+                               : (DockState.bounceName === modelData.name ? 0.82
+                                  : (dynHover.hovered ? Motion.scaleHover : 1.0))
+
+                        Behavior on color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
+                        Behavior on border.color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
+                        Behavior on scale { NumberAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
+                        Behavior on y { NumberAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
+
+                        HoverHandler { id: dynHover }
+
+                        Image {
+                            anchors.centerIn: parent
+                            width: Theme.dockIconImage; height: Theme.dockIconImage
+                            sourceSize.width: Theme.dockIconImage * 2
+                            sourceSize.height: Theme.dockIconImage * 2
+                            fillMode: Image.PreserveAspectFit
+                            smooth: true
+                            visible: dynSlot.resolvedIcon !== ""
+                            source: dynSlot.resolvedIcon
+                        }
+
+                        // Clean monogram fallback when an XWayland app has no theme icon
+                        Text {
+                            anchors.centerIn: parent
+                            visible: dynSlot.resolvedIcon === ""
+                            text: String(modelData.name || "?").slice(0, 2).toUpperCase()
+                            color: Theme.textPrimary
+                            font.family: Theme.fontFamily
+                            font.pixelSize: Theme.fontSm
+                            font.weight: Font.DemiBold
+                        }
+
+                        MouseArea {
+                            id: dynArea
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            acceptedButtons: Qt.LeftButton | Qt.RightButton
+                            // Same as the pinned delegate: unmap the hover card
+                            // while the button is down so the menu never maps
+                            // over it with the card still visible through the
+                            // glass.
+                            onPressed: function (mouse) {
+                                if (mouse.button === Qt.RightButton) {
+                                    DockState.clearPreview();
+                                    DockState.previewSuppressed = true;
+                                }
+                            }
+                            onClicked: function (mouse) {
+                                if (mouse.button === Qt.RightButton) {
+                                    ShellState.closeAll();
+                                    TrayMenuState.closeMenu();
+                                    DockState.clearPreview();
+                                    var p = dynSlot.mapToItem(null, dynSlot.width / 2, 0);
+                                    DockState.openMenu(modelData.name,
+                                                       dock.screenX + p.x,
+                                                       dock.screenY + p.y);
+                                    return;
+                                }
+                                ShellState.closeAll();
+                                TrayMenuState.closeMenu();
+                                DockState.closeMenu();
+                                DockState.activateApp(modelData);
+                                DockState.suppressPreview();
+                            }
+                        }
+
+                        Timer {
+                            id: dynHoverTimer
+                            // Same dwell time as the pinned delegate.
+                            interval: 650
+                            repeat: false
+                            onTriggered: {
+                                if (DockState.previewSuppressed)
+                                    return;
+                                var c = dynSlot.mapToItem(null, dynSlot.width / 2, 0).x;
+                                DockState.requestPreview(modelData.name, dock.screenX + c);
+                            }
+                        }
+
+                        Connections {
+                            target: dynHover
+                            function onHoveredChanged() {
+                                DockState.hoveredName = dynHover.hovered ? modelData.name : "";
+                                if (dynHover.hovered) {
+                                    DockState.cancelClearPreview();
+                                    if (!DockState.previewSuppressed)
+                                        dynHoverTimer.restart();
+                                } else {
+                                    dynHoverTimer.stop();
+                                    if (DockState.menuName === "")
+                                        DockState.previewSuppressed = false;
+                                    if (DockState.previewName === modelData.name)
+                                        DockState.scheduleClearPreview();
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        anchors { horizontalCenter: parent.horizontalCenter; bottom: parent.bottom }
+                        anchors.bottomMargin: -5
+                        width: dynSlot.focused ? 14 : 4
+                        height: 3
+                        radius: 1.5
+                        color: dynSlot.focused ? Theme.accent : Theme.dotIdle
+                        Behavior on width { NumberAnimation { duration: Motion.animMed; easing.type: Motion.easeType } }
+                        Behavior on color { ColorAnimation { duration: Motion.animMed; easing.type: Motion.easeType } }
+                    }
+
+                    Rectangle {
+                        visible: dynSlot.winCount > 1
+                        anchors { top: parent.top; right: parent.right; topMargin: -3; rightMargin: -3 }
+                        width: 14; height: 14; radius: 7
+                        color: Theme.accent
+                        border.width: 1; border.color: Theme.glassBottom
+                        Text {
+                            anchors.centerIn: parent
+                            text: dynSlot.winCount
+                            color: Theme.white
+                            font.family: Theme.monoFamily
+                            font.pixelSize: 8
+                            font.bold: true
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                visible: DockState.minimizedClients.length > 0
+                width: 1; height: 20; color: Theme.separatorSoft
+            }
+
+            // macOS-style minimized window restore chips
+            Repeater {
+                model: DockState.minimizedClients
+                Rectangle {
+                    width: 36; height: 26; radius: Theme.radiusSmall
+                    color: minHover.hovered ? Theme.overlay1E : Theme.slotBg
+                    border.width: 1
+                    border.color: minHover.hovered ? Theme.warn : Theme.warnBorder
+                    scale: minArea.pressed ? Motion.scalePress : (minHover.hovered ? 1.07 : 1.0)
+                    opacity: 0
+                    Component.onCompleted: opacity = 1
+                    Behavior on scale { NumberAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
+                    Behavior on opacity { NumberAnimation { duration: Motion.animMed; easing.type: Motion.easeType } }
+                    Behavior on color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
+                    HoverHandler { id: minHover }
+                    Text {
+                        anchors.centerIn: parent
+                        text: (modelData.class || "W").slice(0, 2).toUpperCase()
+                        color: Theme.warn
+                        font.family: Theme.monoFamily
+                        font.pixelSize: Theme.fontXs
+                        font.bold: true
+                    }
+                    MouseArea {
+                        id: minArea
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            dock.dismissMenus();
+                            ShellState.closeAll();
+                            DockState.restoreMinimized(modelData.address);
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---- RIGHT ZONE: SNI tray + chevron + live Control Center cluster + clock ----
+        RowLayout {
+            anchors { right: parent.right; rightMargin: Theme.spaceLg; verticalCenter: parent.verticalCenter }
+            spacing: Theme.spaceMd
+
+            RowLayout {
+                spacing: 2
+                visible: TrayState.inlineItems.length > 0
+                Repeater {
+                    model: TrayState.inlineItems
+                    TrayIcon {
+                        item: modelData
+                        hostX: dock.screenX
+                        hostY: dock.screenY
+                        onActivated: { ShellState.closeAll(); TrayState.activate(modelData); }
+                        onSecondaryActivated: { ShellState.closeAll(); TrayState.secondaryActivate(modelData); }
+                        onWheeled: function (delta) { TrayState.scroll(modelData, delta); }
+                    }
+                }
+            }
+
+            Rectangle {
+                visible: TrayState.inlineItems.length > 0
+                width: 1; height: 18; color: Theme.separatorSoft
+            }
+
+            // Overflow chevron — a visible chip, not a faint 12px glyph.
+            Rectangle {
+                width: 22; height: 18
+                radius: Theme.radiusSmall
+                visible: TrayState.hasOverflow
+                color: (trayChevHover.hovered || ShellState.trayOpen)
+                       ? Theme.overlay1E : Theme.overlay0A
+                Behavior on color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
+
+                Image {
+                    anchors.centerIn: parent
+                    width: 14; height: 14
+                    sourceSize.width: 28; sourceSize.height: 28
+                    fillMode: Image.PreserveAspectFit
+                    opacity: trayChevHover.hovered || ShellState.trayOpen ? 1.0 : 0.85
+                    source: ShellState.trayOpen
+                        ? Theme.themedIcon("pan-down-symbolic", "/usr/share/icons/Adwaita/symbolic/ui/pan-down-symbolic.svg")
+                        : Theme.themedIcon("pan-up-symbolic",   "/usr/share/icons/Adwaita/symbolic/ui/pan-up-symbolic.svg")
+                }
+                HoverHandler { id: trayChevHover }
+                MouseArea {
+                    anchors.fill: parent
+                    anchors.margins: -4
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: { dock.dismissMenus(); ShellState.toggleOnly("tray"); }
+                }
+            }
+
+            // Live Control Center status pill (real NetState + AudioState + PowerState)
+            Rectangle {
+                implicitWidth: statusRow.implicitWidth + 20
+                height: 30; radius: Theme.radiusButton
+                color: ShellState.controlCenterOpen ? Theme.overlay1E
+                       : (ccHover.hovered ? Theme.overlay14 : Theme.glassFaint)
+                border.width: 1
+                border.color: ShellState.controlCenterOpen ? Theme.borderStrong
+                              : (ccHover.hovered ? Theme.border : "transparent")
+                Behavior on color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
+                Behavior on border.color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
+                HoverHandler { id: ccHover }
+
+                Row {
+                    id: statusRow
+                    anchors.centerIn: parent
+                    spacing: Theme.spaceSm
+
+                    Image {
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 14; height: 14
+                        sourceSize.width: 28; sourceSize.height: 28
+                        fillMode: Image.PreserveAspectFit
+                        smooth: true
+                        opacity: NetState.wifiEnabled ? 0.92 : 0.42
+                        source: Theme.themedIcon(
+                            NetState.wifiConnected ? "network-wireless-signal-excellent-symbolic"
+                                                   : "network-wireless-offline-symbolic",
+                            "/usr/share/icons/Adwaita/symbolic/devices/network-wireless-symbolic.svg")
+                    }
+
+                    Image {
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 14; height: 14
+                        sourceSize.width: 28; sourceSize.height: 28
+                        fillMode: Image.PreserveAspectFit
+                        smooth: true
+                        opacity: AudioState.sinkMuted ? 0.45 : 0.92
+                        source: Theme.themedIcon(
+                            AudioState.sinkMuted ? "audio-volume-muted-symbolic"
+                                                 : "audio-volume-high-symbolic",
+                            "/usr/share/icons/Adwaita/symbolic/status/audio-volume-high-symbolic.svg")
+                    }
+
+                    Text {
+                        visible: PowerState.isLaptop
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: Math.round(PowerState.percentage * 100) + "%"
+                        color: PowerState.percentage < 0.2 ? Theme.warn : Theme.textSecondary
+                        font.family: Theme.monoFamily
+                        font.pixelSize: Theme.fontXs
+                        font.weight: Font.Medium
+                    }
+                }
+
+                MouseArea {
+                    anchors.fill: parent
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: { dock.dismissMenus(); ShellState.toggleOnly("controlCenter"); }
+                }
+            }
+
+            // Clock + Notification Center trigger (with live unread dot)
+            Rectangle {
+                implicitWidth: clockRow.implicitWidth + 14
+                height: 30; radius: Theme.radiusButton
+                color: ShellState.notificationCenterOpen ? Theme.overlay1E
+                       : (clockHover.hovered ? Theme.overlay12 : "transparent")
+                Behavior on color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
+                HoverHandler { id: clockHover }
+
+                Row {
+                    id: clockRow
+                    anchors.centerIn: parent
+                    spacing: 6
+
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: dock.clockText
+                        color: Theme.textPrimary
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fontLg
+                        font.weight: Font.Medium
+                    }
+
+                    Rectangle {
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 6; height: 6; radius: 3
+                        color: ShellState.dndEnabled ? Theme.textMuted : Theme.accent
+                        opacity: ShellState.dndEnabled ? 0.5 : 0.95
+                    }
+                }
+
+                MouseArea {
+                    anchors.fill: parent
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: { dock.dismissMenus(); ShellState.toggleOnly("notifications"); }
+                }
+            }
+        }
+    }
+}
