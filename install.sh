@@ -420,6 +420,11 @@ configure_nmcli_sudo() {
     user="$(id -un)"
     nmcli="$(command -v nmcli || echo /usr/bin/nmcli)"
     rfkill="$(command -v rfkill || true)"
+    if [[ -z "$rfkill" ]]; then
+        for p in /usr/sbin/rfkill /sbin/rfkill /usr/bin/rfkill; do
+            [[ -x "$p" ]] && { rfkill="$p"; break; }
+        done
+    fi
     cmds="$nmcli"
     [[ -n "$rfkill" ]] && cmds="$cmds, $rfkill"
 
