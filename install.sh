@@ -604,8 +604,8 @@ Next steps:
     compositor's config load only at session start).
   - Put a wallpaper in ~/.config/hypr/wallpapers and choose it in Settings,
     or rerun with --wallpaper /path/to/image.png.
-  - Network adapter edits use 'sudo -n nmcli'. Grant a NOPASSWD sudoers rule
-    for nmcli (or use a polkit agent) if editing IP/DNS from Settings fails.
+  - Network adapter edits use 'sudo -n nmcli'. Rerun with --with-nmcli-sudo
+    (a NOPASSWD rule limited to nmcli/rfkill) if editing IP/DNS fails.
   - Fedora: Hyprland and Quickshell come from the pm4rcin/Hyprland COPR.
   - keyd is optional and Arch-only: rerun with --with-keyd.
 
