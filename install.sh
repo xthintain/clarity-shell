@@ -416,13 +416,19 @@ deploy_keyd() {
 
 configure_nmcli_sudo() {
     [[ "$WITH_NMCLI_SUDO" == "true" ]] || return 0
-    local user nmcli rfkill cmds tmp
+    local user nmcli rfkill cmds tmp visudo_bin
     user="$(id -un)"
     nmcli="$(command -v nmcli || echo /usr/bin/nmcli)"
     rfkill="$(command -v rfkill || true)"
     if [[ -z "$rfkill" ]]; then
         for p in /usr/sbin/rfkill /sbin/rfkill /usr/bin/rfkill; do
             [[ -x "$p" ]] && { rfkill="$p"; break; }
+        done
+    fi
+    visudo_bin="$(command -v visudo || true)"
+    if [[ -z "$visudo_bin" ]]; then
+        for p in /usr/sbin/visudo /sbin/visudo /usr/bin/visudo; do
+            [[ -x "$p" ]] && { visudo_bin="$p"; break; }
         done
     fi
     cmds="$nmcli"
@@ -432,11 +438,11 @@ configure_nmcli_sudo() {
         log "Would write /etc/sudoers.d/clarity-nmcli: $user ALL=(ALL) NOPASSWD: $cmds"
         return 0
     fi
-    command -v visudo >/dev/null 2>&1 || { warn "visudo not found; skipping nmcli sudoers rule."; return 0; }
+    [[ -n "$visudo_bin" ]] || { warn "visudo not found; skipping nmcli sudoers rule."; return 0; }
 
     tmp="$(mktemp)"
     printf '%s ALL=(ALL) NOPASSWD: %s\n' "$user" "$cmds" > "$tmp"
-    if visudo -cf "$tmp" >/dev/null 2>&1; then
+    if "$visudo_bin" -cf "$tmp" >/dev/null 2>&1; then
         as_root install -m 440 "$tmp" /etc/sudoers.d/clarity-nmcli
         log "Installed /etc/sudoers.d/clarity-nmcli (nmcli/rfkill only)."
     else
