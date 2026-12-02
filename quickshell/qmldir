@@ -16,6 +16,7 @@ singleton ClipboardState 1.0 ClipboardState.qml
 singleton ScreenshotState 1.0 ScreenshotState.qml
 singleton LauncherState 1.0 LauncherState.qml
 singleton LockState 1.0 LockState.qml
+singleton SessionState 1.0 SessionState.qml
 singleton IdleState 1.0 IdleState.qml
 singleton SwitcherState 1.0 SwitcherState.qml
 singleton KittyTheme 1.0 KittyTheme.qml

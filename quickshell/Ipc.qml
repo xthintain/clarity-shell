@@ -722,6 +722,40 @@ Item {
         }
     }
 
+    // ---- session: logout / power actions ---------------------------------
+    IpcHandler {
+        target: "session"
+
+        function actions(): string {
+            return SessionState.actions();
+        }
+
+        function logout(): void {
+            ShellState.closeAll();
+            SessionState.logout();
+        }
+
+        function reboot(): void {
+            ShellState.closeAll();
+            SessionState.reboot();
+        }
+
+        function poweroff(): void {
+            ShellState.closeAll();
+            SessionState.poweroff();
+        }
+
+        function suspend(): void {
+            ShellState.closeAll();
+            SessionState.suspend();
+        }
+
+        function lock(): void {
+            ShellState.closeAll();
+            LockState.lock();
+        }
+    }
+
     // ---- network + bluetooth ---------------------------------------------
     IpcHandler {
         target: "net"

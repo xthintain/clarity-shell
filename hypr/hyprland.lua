@@ -509,6 +509,10 @@ hl.bind("CTRL + " .. cmd .. " + Q", hl.dsp.exec_cmd("qs -c clarity-shell ipc cal
 -- Fallback if the QML shell is not running: hyprlock still locks the session.
 hl.bind("CTRL + " .. cmd .. " + SHIFT + Q", hl.dsp.exec_cmd("hyprlock"), { description = "hyprlock (fallback lock screen)" })
 
+-- Session: log out to SDDM. The Control Center's bottom "Log Out" button
+-- uses the same IPC action, so the UI and the shortcut cannot drift apart.
+hl.bind("CTRL + ALT + Delete", hl.dsp.exec_cmd("qs -c clarity-shell ipc call session logout"), { description = "Log out" })
+
 -- Free Mouse Drag & Resize
 hl.bind(cmd .. " + mouse:272", hl.dsp.window.drag(),   { mouse = true, description = "Drag floating window" })
 hl.bind(cmd .. " + mouse:273", hl.dsp.window.resize(), { mouse = true, description = "Resize floating window" })

@@ -6,9 +6,9 @@ running as a [Quickshell](https://quickshell.org/) desktop shell on
 
 Clarity replaces waybar, swaync, hypridle, nm-applet, blueman and the old
 tiling workflow with one QML process: a floating dock with hover previews and
-minimize slots, a Spotlight launcher, a Control Center, a full Settings window,
-notification center, tray overflow, clipboard history, screenshot overlay,
-lock screen and a NetworkManager/iwd/PPPoE editor.
+minimize slots, a Spotlight launcher, a Control Center with session logout, a
+full Settings window, notification center, tray overflow, clipboard history,
+screenshot overlay, lock screen and a NetworkManager/iwd/PPPoE editor.
 
 ## Supported systems
 
@@ -149,6 +149,10 @@ qs -c clarity-shell ipc call core ping     # -> pong
 | `cmd + Shift + V` | clipboard history |
 | `ctrl + cmd + Q` | Clarity lock screen |
 | `ctrl + cmd + Shift + Q` | hyprlock fallback |
+| `Ctrl + Alt + Delete` | log out to SDDM |
+
+The Control Center’s bottom **Log Out** button uses the same IPC action as
+`Ctrl + Alt + Delete`.
 
 `cmd+C/V/X/Z/A/S/F/T/W` are translated to Ctrl/Shift for terminal-safe editing.
 A single Shift tap toggles the fcitx5 input method (configured in fcitx5, not

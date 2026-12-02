@@ -19,7 +19,7 @@ PanelWindow {
     anchors { bottom: true; right: true }
     margins { bottom: Theme.dockHeight + 16; right: 16 }
     implicitWidth: 364
-    implicitHeight: 470
+    implicitHeight: 520
     color: "transparent"
 
     function close() {
@@ -551,6 +551,50 @@ PanelWindow {
                             ShellState.closeAll();
                             LockState.lock();
                         }
+                    }
+                }
+            }
+
+            // ---- Log Out -----------------------------------------------------
+            Rectangle {
+                Layout.fillWidth: true
+                height: 38
+                radius: Theme.radiusCard
+                color: logoutHover.hovered ? Theme.dangerTint : Theme.cardSurface
+                border.width: 1
+                border.color: logoutHover.hovered ? Theme.dangerBorder : Theme.border
+                Behavior on color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
+                Behavior on border.color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
+                HoverHandler { id: logoutHover }
+
+                Row {
+                    anchors.centerIn: parent
+                    spacing: 7
+                    Image {
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 14; height: 14
+                        sourceSize.width: 28; sourceSize.height: 28
+                        fillMode: Image.PreserveAspectFit
+                        opacity: 0.9
+                        source: Theme.themedIcon("system-log-out-symbolic",
+                                "/usr/share/icons/Adwaita/symbolic/actions/system-log-out-symbolic.svg")
+                    }
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: "Log Out"
+                        color: Theme.textPrimary
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fontSm
+                        font.weight: Font.Medium
+                    }
+                }
+
+                MouseArea {
+                    anchors.fill: parent
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: {
+                        ShellState.closeAll();
+                        SessionState.logout();
                     }
                 }
             }
