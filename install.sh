@@ -522,8 +522,37 @@ setup_hyprbars() {
     fi
     log "Setting up hyprbars via hyprpm (this can take a few minutes)…"
     try hyprpm update
-    try hyprpm add https://github.com/hyprwm/hyprland-plugins
-    try hyprpm enable hyprbars
+    if hyprpm list 2>/dev/null | grep -q 'hyprland-plugins'; then
+        log "hyprland-plugins is already registered with hyprpm."
+    else
+        try hyprpm add https://github.com/hyprwm/hyprland-plugins
+    fi
+    if hyprpm list 2>/dev/null | grep -A1 'Plugin hyprbars' | grep -q 'enabled:.*true'; then
+        log "hyprbars is already enabled."
+    else
+        try hyprpm enable hyprbars
+    fi
+}
+
+# hyprpm ensures its own plugin load state by unloading plugins it does not
+# manage, which includes clarity-minimize. Reload it after hyprpm runs so CSD
+# minimize keeps working in the current session too.
+ensure_minimize_plugin_loaded() {
+    local out="$HOME/.local/lib/clarity-minimize.so"
+    [[ -f "$out" ]] || return 0
+    [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]] || return 0
+    command -v hyprctl >/dev/null 2>&1 || return 0
+
+    if [[ "$DRY_RUN" == "true" ]]; then
+        log "Would ensure clarity-minimize is loaded from $out"
+        return 0
+    fi
+    if hyprctl plugin list 2>/dev/null | grep -q 'clarity-minimize'; then
+        log "clarity-minimize is loaded."
+        return 0
+    fi
+    log "Loading clarity-minimize from $out"
+    try hyprctl plugin load "$out"
 }
 
 # ---------------------------------------------------------------------------
@@ -534,6 +563,8 @@ start_shell() {
         log "Not inside a Hyprland session; the shell will start at next login."
         return 0
     fi
+    try hyprctl reload
+
     if command -v qs >/dev/null 2>&1 \
             && qs -c clarity-shell ipc call core ping >/dev/null 2>&1; then
         log "Reloading the running Clarity Shell."
@@ -603,6 +634,7 @@ main() {
         enable_services
         retire_legacy_services
         setup_hyprbars
+        ensure_minimize_plugin_loaded
         start_shell
     else
         log "User-only mode: services, udev, keyd, hyprbars and shell start skipped."
