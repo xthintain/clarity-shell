@@ -12,7 +12,12 @@ Item {
     height: 0
 
     function logout(): bool {
-        Quickshell.execDetached(["hyprctl", "dispatch", "exit"]);
+        // Hyprland 0.57 parses `hyprctl dispatch` as Lua when the compositor
+        // uses a Lua config: the legacy word "exit" is an undefined variable.
+        // The Lua dispatcher is hl.dsp.exit(); hyprctl wraps the argument in
+        // hl.dispatch(...), so this is the exact form Hyprland's own default
+        // config uses.
+        Quickshell.execDetached(["hyprctl", "dispatch", "hl.dsp.exit()"]);
         return true;
     }
 
