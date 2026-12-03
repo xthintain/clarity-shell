@@ -122,7 +122,7 @@ reference if you prefer to install packages yourself.
 | Screenshots | `grim`, `wl-clipboard`, `imagemagick`, `libnotify` | `grim`, `wl-clipboard`, `ImageMagick`, `libnotify` |
 | Clipboard history | `cliphist`, `wl-clipboard` | `cliphist`, `wl-clipboard` |
 | Audio | `pipewire`, `pipewire-pulse`, `wireplumber` | `pipewire`, `pipewire-pulseaudio`, `wireplumber` |
-| Network / Bluetooth | `networkmanager`, `bluez`, `bluez-utils` | `NetworkManager`, `bluez` |
+| Network / Bluetooth | `networkmanager`, `wpa_supplicant`, `bluez`, `bluez-utils`, `linux-firmware` | `NetworkManager`, `NetworkManager-wifi`, `wpa_supplicant`, `linux-firmware`, `bluez` |
 | Installer / mirror probe | `curl` | `curl` |
 | Enable the Fedora COPR | — | `dnf5-plugins` (DNF5) or `dnf-plugins-core` (DNF4) |
 | Power / brightness | `upower`, `power-profiles-daemon`, `brightnessctl` | same |

@@ -331,7 +331,7 @@ arch_packages() {
         grim wl-clipboard cliphist imagemagick libnotify
         jq brightnessctl curl
         pipewire pipewire-pulse wireplumber
-        networkmanager bluez bluez-utils
+        networkmanager wpa_supplicant bluez bluez-utils linux-firmware
         upower power-profiles-daemon
         fcitx5 fcitx5-configtool
         inter-font ttf-jetbrains-mono-nerd noto-fonts-cjk
@@ -352,7 +352,7 @@ fedora_packages() {
         grim wl-clipboard cliphist ImageMagick libnotify
         jq brightnessctl curl
         pipewire pipewire-pulseaudio wireplumber
-        NetworkManager bluez
+        NetworkManager NetworkManager-wifi wpa_supplicant linux-firmware bluez
         upower power-profiles-daemon
         fcitx5 fcitx5-configtool
         rsms-inter-fonts jetbrains-mono-fonts google-noto-sans-cjk-fonts
