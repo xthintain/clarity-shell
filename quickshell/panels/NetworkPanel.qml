@@ -424,7 +424,7 @@ PanelWindow {
                                 iconSize: 12
                                 buttonRadius: Theme.radiusChip
                                 iconSource: Theme.themedIcon("user-trash-symbolic",
-                                        "/usr/share/icons/Adwaita/symbolic/actions/user-trash-symbolic.svg")
+                                        "/usr/share/icons/Adwaita/symbolic/places/user-trash-symbolic.svg")
                                 onClicked: NetBus.forget(modelData.name)
                             }
                         }
@@ -439,7 +439,7 @@ PanelWindow {
                 rowHeight: 34
                 visible: NetState.wifiEnabled
                 iconSource: Theme.themedIcon("network-wireless-symbolic",
-                        "/usr/share/icons/Adwaita/symbolic/status/network-wireless-symbolic.svg")
+                        "/usr/share/icons/Adwaita/symbolic/devices/network-wireless-symbolic.svg")
                 title: "Hidden network…"
                 subtitle: "connect by SSID"
                 onClicked: {

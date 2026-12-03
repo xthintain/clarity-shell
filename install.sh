@@ -835,6 +835,16 @@ enable_services() {
             try_root systemctl enable --now "$u.service"
         fi
     done
+    # NetworkManager only loads NetworkManager-wifi and its plugins at start.
+    # If it was already running before the package list was installed (common
+    # on a desktop), enable --now leaves the adapter as NMDeviceGeneric with
+    # NM-PLUGIN-MISSING, and the shell reports no Wi-Fi device. Restart it
+    # after installation so a newly installed plugin is picked up.
+    for u in NetworkManager bluetooth; do
+        if systemctl list-unit-files "$u.service" >/dev/null 2>&1; then
+            try_root systemctl try-restart "$u.service"
+        fi
+    done
     for u in pipewire pipewire-pulse wireplumber; do
         if systemctl --user list-unit-files "$u.service" >/dev/null 2>&1; then
             try systemctl --user enable --now "$u.service"

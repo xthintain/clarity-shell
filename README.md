@@ -15,7 +15,7 @@ screenshot overlay, lock screen and a NetworkManager/iwd/PPPoE editor.
 | | Status |
 |---|---|
 | Arch Linux | **Runtime-tested** with Hyprland **0.57.2**, Quickshell **0.3.2**, Qt **6.12.1** |
-| Fedora 44/45 | **Package-verified** (not runtime-tested here): Hyprland **0.57.2** and Quickshell **0.3.2** from the [`pm4rcin/Hyprland`](https://copr.fedorainfracloud.org/coprs/pm4rcin/Hyprland/) COPR, Qt **6.11.2** |
+| Fedora 44/45 | **Runtime-tested in a Fedora 45 QEMU VM** (installer and shell; virtual Wi-Fi/Bluetooth, no physical radios): Hyprland **0.57.2** and Quickshell **0.3.2** from the [`pm4rcin/Hyprland`](https://copr.fedorainfracloud.org/coprs/pm4rcin/Hyprland/) COPR, Qt **6.11.2** |
 
 Only Arch Linux (and Arch-based distributions with `pacman`) and Fedora are
 supported by the installer. Other distributions are rejected.
@@ -216,8 +216,10 @@ tests/check.sh                     static/runtime dependency checks
   Fedora's official repositories do not ship Hyprland, and their Quickshell is
   older than 0.3.2. Package names, versions (Hyprland 0.57.2, Quickshell 0.3.2,
   hyprpm in the main package, headers in `hyprland-devel`) and build
-  dependencies were checked against the COPR metadata; the Fedora path has not
-  been exercised on Fedora hardware.
+  dependencies were checked against the COPR metadata; the Fedora path was
+  exercised in a Fedora 45 QEMU VM (installer, Hyprland and Clarity Shell).
+  Wi-Fi and Bluetooth were tested with `virt_wifi` and `btvirt` virtual
+  adapters, not physical radios.
 - `keyd` is not packaged in Fedora; the `--with-keyd` option is Arch-only.
 - hyprbars is built by `hyprpm` from the upstream `hyprland-plugins`
   repository. If that step fails, the shell still works; only kitty's custom
