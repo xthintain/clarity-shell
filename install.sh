@@ -51,6 +51,9 @@ CN_MIRRORS_REACHED=()
 # Test hooks: the real paths are the defaults.
 PACMAN_CONF_FILE="${CLARITY_PACMAN_CONF:-/etc/pacman.conf}"
 YUM_REPOS_DIR="${CLARITY_YUM_REPOS_DIR:-/etc/yum.repos.d}"
+# Fedora 45 ships its vendor repository files here; older Fedora used
+# /etc/yum.repos.d. The installer checks both.
+DNF_VENDOR_REPOS_DIR="${CLARITY_DNF_VENDOR_REPOS_DIR:-/usr/share/dnf5/repos.d}"
 DNF_CONF_FILE="${CLARITY_DNF_CONF:-/etc/dnf/dnf.conf}"
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/clarity-install.XXXXXX")" \
@@ -322,7 +325,7 @@ check_environment() {
 # ---------------------------------------------------------------------------
 arch_packages() {
     local pkgs=(
-        hyprland hyprpm hyprpaper hyprlock hyprsunset
+        hyprland hyprpm hyprpaper hyprlock hyprsunset hyprland-guiutils
         quickshell
         kitty thunar
         grim wl-clipboard cliphist imagemagick libnotify
@@ -343,7 +346,7 @@ arch_packages() {
 
 fedora_packages() {
     local pkgs=(
-        hyprland hyprland-devel hyprpaper hyprlock hyprsunset
+        hyprland hyprland-devel hyprpaper hyprlock hyprsunset hyprland-guiutils
         quickshell
         kitty Thunar
         grim wl-clipboard cliphist ImageMagick libnotify
@@ -437,20 +440,33 @@ fedora_rewrite_repo() {
     grep -Eq '^[[:space:]]*baseurl[[:space:]]*=' "$file"
 }
 
+fedora_repo_source() {
+    # Print the first readable repository file for a given name.
+    local name="$1" dir
+    for dir in "$YUM_REPOS_DIR" "$DNF_VENDOR_REPOS_DIR"; do
+        if [[ -r "$dir/$name" ]]; then
+            printf '%s\n' "$dir/$name"
+            return 0
+        fi
+    done
+    return 1
+}
+
 fedora_make_dnf_config() {
     # Build a temporary dnf.conf + reposdir. Only fedora.repo and
     # fedora-updates.repo are rewritten; all other repositories (including
     # the COPR) are copied later unchanged.
     local dir="$TMP_DIR/yum.repos.d"
     local conf="$TMP_DIR/dnf.conf"
-    local src baseurl
+    local src path baseurl
 
     [[ -n "$CN_MIRROR" ]] || return 1
     mkdir -p "$dir"
     for src in fedora.repo fedora-updates.repo; do
-        [[ -r "$YUM_REPOS_DIR/$src" ]] \
-            || { warn "Cannot read $YUM_REPOS_DIR/$src; using the system repositories."; return 1; }
-        cp -f "$YUM_REPOS_DIR/$src" "$dir/$src"
+        path="$(fedora_repo_source "$src" || true)"
+        [[ -n "$path" ]] \
+            || { warn "Cannot find $src in $YUM_REPOS_DIR or $DNF_VENDOR_REPOS_DIR; using the system repositories."; return 1; }
+        cp -f "$path" "$dir/$src"
     done
 
     baseurl="$CN_MIRROR/releases/\$releasever/Everything/\$basearch/os/"
@@ -476,8 +492,8 @@ fedora_add_copr_repo() {
     # The COPR has no Chinese mirror; keep its official repository definition.
     local dir="$TMP_DIR/yum.repos.d" src
     [[ -d "$dir" ]] || return 1
-    src="$(grep -l 'pm4rcin/Hyprland' "$YUM_REPOS_DIR"/*.repo 2>/dev/null | head -n1 || true)"
-    [[ -n "$src" ]] || { warn "COPR repository file not found in $YUM_REPOS_DIR."; return 1; }
+    src="$(grep -l 'pm4rcin/Hyprland' "$YUM_REPOS_DIR"/*.repo "$DNF_VENDOR_REPOS_DIR"/*.repo 2>/dev/null | head -n1 || true)"
+    [[ -n "$src" ]] || { warn "COPR repository file not found in $YUM_REPOS_DIR or $DNF_VENDOR_REPOS_DIR."; return 1; }
     cp -f "$src" "$dir/"
     log "COPR repository copied into the temporary dnf config (official COPR; no Chinese mirror)."
 }
@@ -863,6 +879,11 @@ retire_legacy_services() {
 # ---------------------------------------------------------------------------
 setup_hyprbars() {
     [[ "$WITH_HYPRBARS" == "true" ]] || return 0
+    if [[ -z "${HYPRLAND_INSTANCE_SIGNATURE:-}" && "$DRY_RUN" != "true" ]]; then
+        warn "Not inside a running Hyprland session; skipping hyprbars (hyprpm needs a live session)."
+        warn "Log in to Hyprland and rerun the installer to enable hyprbars."
+        return 0
+    fi
     if ! command -v hyprpm >/dev/null 2>&1; then
         warn "hyprpm not found; skipping hyprbars (kitty will have no custom title bar)."
         return 0
@@ -871,8 +892,13 @@ setup_hyprbars() {
     try hyprpm update
     if hyprpm list 2>/dev/null | grep -q 'hyprland-plugins'; then
         log "hyprland-plugins is already registered with hyprpm."
+    elif [[ "$DRY_RUN" == "true" ]]; then
+        run hyprpm add https://github.com/hyprwm/hyprland-plugins
     else
-        try hyprpm add https://github.com/hyprwm/hyprland-plugins
+        # hyprpm asks for a trust confirmation on the first add. This is an
+        # unattended installer, so answer the prompt explicitly.
+        printf 'y\ny\n' | hyprpm add https://github.com/hyprwm/hyprland-plugins \
+            || warn "Command failed (ignored): hyprpm add https://github.com/hyprwm/hyprland-plugins"
     fi
     if hyprpm list 2>/dev/null | grep -A1 'Plugin hyprbars' | grep -q 'enabled:.*true'; then
         log "hyprbars is already enabled."

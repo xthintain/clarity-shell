@@ -57,7 +57,9 @@ The installer:
    installs it to `~/.local/lib/clarity-minimize.so`.
 6. Enables NetworkManager, Bluetooth, UPower, power-profiles-daemon, PipeWire
    and WirePlumber; retires conflicting notification bars/daemons.
-7. Optionally sets up hyprbars via `hyprpm` (kitty title bar).
+7. Optionally sets up hyprbars via `hyprpm` (kitty title bar). This requires
+   running the installer from inside a live Hyprland session; otherwise it is
+   skipped with a warning.
 8. Generates `hyprpaper.conf` for the current monitors when a wallpaper is
    available, then reloads/starts the shell.
 
@@ -94,7 +96,9 @@ the fallback.
 Mirror configuration is temporary: Arch uses a generated `pacman.conf` and
 mirrorlist under `/tmp`, and Fedora uses a generated `dnf.conf`/`reposdir`
 under `/tmp`. The system files (`/etc/pacman.conf`,
-`/etc/pacman.d/mirrorlist`, `/etc/yum.repos.d`) are not modified.
+`/etc/pacman.d/mirrorlist`, `/etc/yum.repos.d`) are not modified. Fedora
+44/45 ships its vendor repository files under `/usr/share/dnf5/repos.d`;
+the installer reads both that directory and `/etc/yum.repos.d`.
 
 Two sources have no Chinese mirror and stay official: the
 `pm4rcin/Hyprland` COPR (Hyprland, Quickshell and
@@ -111,6 +115,7 @@ reference if you prefer to install packages yourself.
 | Purpose | Arch Linux | Fedora |
 |---|---|---|
 | Compositor + plugin headers | `hyprland`, `hyprpm` | `hyprland`, `hyprland-devel` (COPR) |
+| Hyprland GUI dialogs | `hyprland-guiutils` | `hyprland-guiutils` (COPR) |
 | Shell | `quickshell` | `quickshell` (COPR) |
 | Wallpaper / lock / night light | `hyprpaper`, `hyprlock`, `hyprsunset` | same (COPR) |
 | Terminal / file manager | `kitty`, `thunar` | `kitty`, `Thunar` |
