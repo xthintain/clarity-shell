@@ -23,10 +23,42 @@ WITH_HYPRBARS=true
 WITH_NMCLI_SUDO=false
 CMD_KEY="SUPER"
 WALLPAPER=""
+MIRROR_MODE="auto"
 TS="$(date +%Y%m%d_%H%M%S)"
 
 HYPR_MIN="0.57.0"
 QS_MIN="0.3.2"
+
+# Chinese package mirrors, in preference order. Arch Linux and Fedora have
+# separate trees; the first reachable mirror wins, the rest are fallbacks.
+ARCH_CN_MIRRORS=(
+    https://mirrors.tuna.tsinghua.edu.cn/archlinux
+    https://mirrors.ustc.edu.cn/archlinux
+    https://mirrors.aliyun.com/archlinux
+    https://mirrors.huaweicloud.com/archlinux
+    https://mirrors.bfsu.edu.cn/archlinux
+)
+FEDORA_CN_MIRRORS=(
+    https://mirrors.tuna.tsinghua.edu.cn/fedora
+    https://mirrors.ustc.edu.cn/fedora
+    https://mirrors.aliyun.com/fedora
+    https://repo.huaweicloud.com/fedora
+    https://mirrors.bfsu.edu.cn/fedora
+)
+CN_MIRROR=""
+CN_MIRRORS_REACHED=()
+
+# Test hooks: the real paths are the defaults.
+PACMAN_CONF_FILE="${CLARITY_PACMAN_CONF:-/etc/pacman.conf}"
+YUM_REPOS_DIR="${CLARITY_YUM_REPOS_DIR:-/etc/yum.repos.d}"
+DNF_CONF_FILE="${CLARITY_DNF_CONF:-/etc/dnf/dnf.conf}"
+
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/clarity-install.XXXXXX")" \
+    || { printf '%s\n' "Cannot create a temporary directory." >&2; exit 1; }
+cleanup() {
+    [[ -n "${TMP_DIR:-}" && -d "$TMP_DIR" ]] && rm -rf -- "$TMP_DIR"
+}
+trap cleanup EXIT
 
 log()  { printf '\033[1;34m[Clarity]\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[Clarity]\033[0m %s\n' "$*" >&2; }
@@ -43,6 +75,10 @@ Options:
   --user-only            Deploy configs and build the user plugin only; do not
                          touch packages, services, udev, keyd or hyprbars.
   --skip-version-check   Do not require Hyprland >= 0.57 / Quickshell >= 0.3.2.
+  --mirror MODE          Package mirror: auto (default; Chinese mirrors first,
+                         official fallback), cn (same, with an explicit warning
+                         if no Chinese mirror answers), or official (system
+                         repository configuration only).
   --cmd-key SUPER|ALT    Primary modifier (default: SUPER; use ALT on a PC keyboard).
   --wallpaper PATH       Absolute path to a wallpaper image. Defaults to the first
                          image in ~/.config/hypr/wallpapers if one exists.
@@ -62,6 +98,7 @@ while [[ $# -gt 0 ]]; do
         --skip-deps) SKIP_DEPS=true; shift ;;
         --user-only) USER_ONLY=true; SKIP_DEPS=true; shift ;;
         --skip-version-check) SKIP_VERSION_CHECK=true; shift ;;
+        --mirror) MIRROR_MODE="${2:-}"; shift 2 ;;
         --cmd-key) CMD_KEY="${2:-}"; shift 2 ;;
         --wallpaper) WALLPAPER="${2:-}"; shift 2 ;;
         --with-keyd) WITH_KEYD=true; shift ;;
@@ -73,6 +110,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$CMD_KEY" in SUPER|ALT) ;; *) die "--cmd-key must be SUPER or ALT" ;; esac
+case "$MIRROR_MODE" in auto|cn|official) ;; *) die "--mirror must be auto, cn or official" ;; esac
 [[ -n "$WALLPAPER" && "$WALLPAPER" != /* ]] && die "--wallpaper must be an absolute path"
 
 # ---------------------------------------------------------------------------
@@ -148,6 +186,138 @@ detect_distro() {
 }
 
 # ---------------------------------------------------------------------------
+# environment check and mirror selection
+# ---------------------------------------------------------------------------
+have_curl() {
+    command -v curl >/dev/null 2>&1
+}
+
+probe_url() {
+    # A HEAD request is enough to prove the mirror serves the repository.
+    curl -fsIL --connect-timeout 3 --max-time 6 -o /dev/null "$1" >/dev/null 2>&1
+}
+
+select_mirror() {
+    CN_MIRROR=""
+    CN_MIRRORS_REACHED=()
+
+    if [[ "$MIRROR_MODE" == "official" ]]; then
+        log "Package mirror: official (system repository configuration)."
+        return 0
+    fi
+    if [[ "$SKIP_DEPS" == "true" ]]; then
+        log "Package installation skipped; mirror selection skipped."
+        return 0
+    fi
+    if [[ "$MIRROR_MODE" == "cn" ]]; then
+        log "Package mirror mode: China (official fallback enabled)."
+    else
+        log "Package mirror mode: auto (China first, official fallback)."
+    fi
+    if ! have_curl; then
+        warn "curl not found; cannot probe Chinese mirrors; using the system repositories."
+        return 0
+    fi
+
+    local base ver arch
+    arch="$(uname -m)"
+    if [[ "$FAMILY" == "arch" ]]; then
+        if [[ "$arch" != "x86_64" ]]; then
+            warn "Arch Linux $arch is not covered by the official Arch mirrors; using the system repositories."
+            return 0
+        fi
+        for base in "${ARCH_CN_MIRRORS[@]}"; do
+            if probe_url "$base/core/os/$arch/core.db"; then
+                CN_MIRRORS_REACHED+=("$base")
+                [[ -z "$CN_MIRROR" ]] && CN_MIRROR="$base"
+                log "Chinese mirror reachable: $base"
+            fi
+        done
+    else
+        ver="$VERSION_ID"
+        if [[ ! "$ver" =~ ^[0-9]+$ ]]; then
+            warn "Cannot determine a numeric Fedora release; using the system repositories."
+            return 0
+        fi
+        for base in "${FEDORA_CN_MIRRORS[@]}"; do
+            if probe_url "$base/releases/$ver/Everything/$arch/os/repodata/repomd.xml" \
+                    && probe_url "$base/updates/$ver/Everything/$arch/repodata/repomd.xml"; then
+                CN_MIRRORS_REACHED+=("$base")
+                [[ -z "$CN_MIRROR" ]] && CN_MIRROR="$base"
+                log "Chinese mirror reachable: $base"
+                # One Fedora mirror is enough; the install falls back to the
+                # system repositories if that mirror misbehaves.
+                break
+            fi
+        done
+    fi
+
+    if [[ -z "$CN_MIRROR" ]]; then
+        warn "No Chinese mirror is reachable; falling back to the system repositories."
+    else
+        log "Package mirror: $CN_MIRROR (official fallback if it fails)."
+    fi
+}
+
+check_sudo() {
+    if [[ "$DRY_RUN" == "true" ]]; then
+        log "Dry-run: sudo check skipped."
+        return 0
+    fi
+    if [[ "$USER_ONLY" == "true" ]]; then
+        return 0
+    fi
+    command -v sudo >/dev/null 2>&1 || die "sudo is required."
+    if sudo -n true 2>/dev/null; then
+        log "Passwordless sudo available."
+    elif [[ -t 0 ]]; then
+        log "Requesting sudo for package, service and udev changes."
+        sudo -v || die "sudo is required to install packages and enable services."
+    else
+        die "sudo needs a password but no terminal is available; run from a terminal or configure NOPASSWD."
+    fi
+}
+
+check_environment() {
+    local arch free_home free_var t missing=()
+    arch="$(uname -m)"
+    log "Environment: ${PRETTY_NAME:-$FAMILY}, kernel $(uname -r), $arch"
+    [[ -w "$HOME" ]] || die "$HOME is not writable."
+
+    for t in awk sed grep sort find mktemp df; do
+        command -v "$t" >/dev/null 2>&1 || missing+=("$t")
+    done
+    (( ${#missing[@]} == 0 )) || die "Missing required tools: ${missing[*]}"
+
+    if [[ "$FAMILY" == "arch" ]]; then
+        command -v pacman >/dev/null 2>&1 || die "pacman not found."
+        [[ -r "$PACMAN_CONF_FILE" ]] \
+            || warn "Cannot read $PACMAN_CONF_FILE; the Chinese pacman mirror cannot be applied."
+    else
+        command -v dnf >/dev/null 2>&1 || die "dnf not found."
+    fi
+    command -v systemctl >/dev/null 2>&1 \
+        || warn "systemctl not found; service setup may fail."
+
+    free_home="$(df -Pk "$HOME" 2>/dev/null | awk 'NR==2 {print $4}' || true)"
+    if [[ "$free_home" =~ ^[0-9]+$ ]] && (( free_home < 1048576 )); then
+        warn "Only $((free_home / 1024)) MiB free under $HOME; the plugin build may need more."
+    fi
+    if [[ "$SKIP_DEPS" != "true" ]]; then
+        free_var="$(df -Pk /var/cache 2>/dev/null | awk 'NR==2 {print $4}' || true)"
+        if [[ "$free_var" =~ ^[0-9]+$ ]] && (( free_var < 1048576 )); then
+            warn "Only $((free_var / 1024)) MiB free under /var/cache; package downloads may fail."
+        fi
+    fi
+    if [[ "$FAMILY" == "fedora" && ! "$VERSION_ID" =~ ^[0-9]+$ ]]; then
+        warn "Fedora VERSION_ID='$VERSION_ID' is not numeric; Chinese mirror probing will be skipped."
+    fi
+
+    select_mirror
+    check_sudo
+}
+
+# ---------------------------------------------------------------------------
 # dependency installation
 # ---------------------------------------------------------------------------
 arch_packages() {
@@ -156,7 +326,7 @@ arch_packages() {
         quickshell
         kitty thunar
         grim wl-clipboard cliphist imagemagick libnotify
-        jq brightnessctl
+        jq brightnessctl curl
         pipewire pipewire-pulse wireplumber
         networkmanager bluez bluez-utils
         upower power-profiles-daemon
@@ -177,7 +347,7 @@ fedora_packages() {
         quickshell
         kitty Thunar
         grim wl-clipboard cliphist ImageMagick libnotify
-        jq brightnessctl
+        jq brightnessctl curl
         pipewire pipewire-pulseaudio wireplumber
         NetworkManager bluez
         upower power-profiles-daemon
@@ -192,10 +362,124 @@ fedora_packages() {
     printf '%s\n' "${pkgs[@]}"
 }
 
+arch_make_pacman_config() {
+    # Build a temporary pacman.conf whose mirrorlist points at the Chinese
+    # mirrors. The system configuration is never modified.
+    local conf="$TMP_DIR/pacman.conf"
+    local mirrorlist="$TMP_DIR/mirrorlist"
+    local esc base
+
+    [[ -r "$PACMAN_CONF_FILE" ]] \
+        || { warn "Cannot read $PACMAN_CONF_FILE."; return 1; }
+    grep -Eq '^[[:space:]]*Include[[:space:]]*=[[:space:]]*/etc/pacman\.d/mirrorlist' \
+        "$PACMAN_CONF_FILE" \
+        || { warn "$PACMAN_CONF_FILE has no active /etc/pacman.d/mirrorlist include; using the system configuration."; return 1; }
+    (( ${#CN_MIRRORS_REACHED[@]} > 0 )) || return 1
+
+    {
+        printf '## Generated by Clarity Shell install.sh — Chinese mirrors\n'
+        printf '## The system configuration is not modified.\n'
+        for base in "${CN_MIRRORS_REACHED[@]}"; do
+            # $repo and $arch are pacman variables, not shell variables.
+            # shellcheck disable=SC2016
+            printf 'Server = %s/$repo/os/$arch\n' "$base"
+        done
+    } > "$mirrorlist"
+
+    esc="$(printf '%s' "$mirrorlist" | sed 's/[&|]/\\&/g')"
+    sed "s|/etc/pacman.d/mirrorlist|$esc|g" "$PACMAN_CONF_FILE" > "$conf"
+    grep -qF "$mirrorlist" "$conf" \
+        || { warn "Could not rewrite the pacman configuration."; return 1; }
+    printf '%s\n' "$conf"
+}
+
 install_deps_arch() {
-    log "Installing packages with pacman (run 'pacman -Syu' first on a stale system)."
     mapfile -t pkgs < <(arch_packages)
-    as_root pacman -S --needed --noconfirm "${pkgs[@]}"
+    log "Installing packages with pacman (run 'pacman -Syu' first on a stale system)."
+
+    local conf=""
+    if [[ "$MIRROR_MODE" != "official" && ${#CN_MIRRORS_REACHED[@]} -gt 0 ]]; then
+        conf="$(arch_make_pacman_config || true)"
+    fi
+
+    if [[ "$DRY_RUN" == "true" ]]; then
+        if [[ -n "$conf" ]]; then
+            log "[dry-run] Would download packages from Chinese mirrors:"
+            printf '  %s\n' "${CN_MIRRORS_REACHED[@]}"
+            run sudo pacman --config "$conf" -S --needed --noconfirm "${pkgs[@]}"
+        else
+            run sudo pacman -S --needed --noconfirm "${pkgs[@]}"
+        fi
+        return 0
+    fi
+    if [[ -n "$conf" ]]; then
+        log "Downloading packages through the Chinese mirrors."
+        if run sudo pacman --config "$conf" -S --needed --noconfirm "${pkgs[@]}"; then
+            return 0
+        fi
+        warn "Chinese-mirror install failed; retrying with the system repository configuration."
+    fi
+    run sudo pacman -S --needed --noconfirm "${pkgs[@]}"
+}
+
+fedora_rewrite_repo() {
+    # Turn a Fedora .repo file into a baseurl-only Chinese-mirror file.
+    local file="$1" baseurl="$2"
+    [[ -r "$file" ]] || return 1
+    sed -i -E \
+        -e 's|^[[:space:]]*metalink[[:space:]]*=.*|# metalink disabled by Clarity Shell (Chinese mirror)|' \
+        -e "s|^[[:space:]]*#?baseurl[[:space:]]*=.*|baseurl=$baseurl|" \
+        "$file"
+    if ! grep -Eq '^[[:space:]]*baseurl[[:space:]]*=' "$file"; then
+        # No baseurl line existed; insert one after the first section header.
+        sed -i "0,/^\[/s//&\nbaseurl=$baseurl/" "$file"
+    fi
+    grep -Eq '^[[:space:]]*baseurl[[:space:]]*=' "$file"
+}
+
+fedora_make_dnf_config() {
+    # Build a temporary dnf.conf + reposdir. Only fedora.repo and
+    # fedora-updates.repo are rewritten; all other repositories (including
+    # the COPR) are copied later unchanged.
+    local dir="$TMP_DIR/yum.repos.d"
+    local conf="$TMP_DIR/dnf.conf"
+    local src baseurl
+
+    [[ -n "$CN_MIRROR" ]] || return 1
+    mkdir -p "$dir"
+    for src in fedora.repo fedora-updates.repo; do
+        [[ -r "$YUM_REPOS_DIR/$src" ]] \
+            || { warn "Cannot read $YUM_REPOS_DIR/$src; using the system repositories."; return 1; }
+        cp -f "$YUM_REPOS_DIR/$src" "$dir/$src"
+    done
+
+    baseurl="$CN_MIRROR/releases/\$releasever/Everything/\$basearch/os/"
+    fedora_rewrite_repo "$dir/fedora.repo" "$baseurl" || return 1
+    baseurl="$CN_MIRROR/updates/\$releasever/Everything/\$basearch/"
+    fedora_rewrite_repo "$dir/fedora-updates.repo" "$baseurl" || return 1
+
+    if [[ -r "$DNF_CONF_FILE" ]]; then
+        cp -f "$DNF_CONF_FILE" "$conf"
+    else
+        printf '[main]\n' > "$conf"
+    fi
+    sed -i '/^[[:space:]]*reposdir[[:space:]]*=/d' "$conf"
+    if grep -q '^\[main\]' "$conf"; then
+        sed -i "/^\[main\]/a reposdir=$dir" "$conf"
+    else
+        printf '\n[main]\nreposdir=%s\n' "$dir" >> "$conf"
+    fi
+    printf '%s\n' "$conf"
+}
+
+fedora_add_copr_repo() {
+    # The COPR has no Chinese mirror; keep its official repository definition.
+    local dir="$TMP_DIR/yum.repos.d" src
+    [[ -d "$dir" ]] || return 1
+    src="$(grep -l 'pm4rcin/Hyprland' "$YUM_REPOS_DIR"/*.repo 2>/dev/null | head -n1 || true)"
+    [[ -n "$src" ]] || { warn "COPR repository file not found in $YUM_REPOS_DIR."; return 1; }
+    cp -f "$src" "$dir/"
+    log "COPR repository copied into the temporary dnf config (official COPR; no Chinese mirror)."
 }
 
 install_deps_fedora() {
@@ -203,14 +487,77 @@ install_deps_fedora() {
         || warn "Fedora $VERSION_ID: the COPR is tested on Fedora 44/45."
     log "Enabling the Hyprland/Quickshell COPR: pm4rcin/Hyprland"
     log "  (third-party repository: https://copr.fedorainfracloud.org/coprs/pm4rcin/Hyprland/)"
-    as_root dnf install -y dnf-plugins-core
+
+    local conf="" plugin_pkg="dnf-plugins-core"
+    if dnf --version 2>/dev/null | grep -q '^dnf5 '; then
+        plugin_pkg="dnf5-plugins"
+    fi
+    log "dnf plugin package: $plugin_pkg"
+
+    if [[ "$MIRROR_MODE" != "official" && -n "$CN_MIRROR" ]]; then
+        conf="$(fedora_make_dnf_config || true)"
+    fi
+
+    if [[ "$DRY_RUN" == "true" ]]; then
+        mapfile -t pkgs < <(fedora_packages)
+        if [[ -n "$conf" ]]; then
+            log "[dry-run] Would download Fedora packages from: $CN_MIRROR"
+            log "[dry-run] The COPR repo file would be added to the temporary config after 'dnf copr enable'."
+            run sudo dnf --config="$conf" install -y "$plugin_pkg"
+            run sudo dnf copr enable -y pm4rcin/Hyprland
+            run sudo dnf --config="$conf" install -y "${pkgs[@]}"
+            run sudo dnf --config="$conf" upgrade -y quickshell
+        else
+            run sudo dnf install -y "$plugin_pkg"
+            run sudo dnf copr enable -y pm4rcin/Hyprland
+            run sudo dnf install -y "${pkgs[@]}"
+            run sudo dnf upgrade -y quickshell
+        fi
+        return 0
+    fi
+
+    if [[ -n "$conf" ]]; then
+        log "Downloading Fedora packages through the Chinese mirror."
+        if ! run sudo dnf --config="$conf" install -y "$plugin_pkg"; then
+            warn "Chinese-mirror $plugin_pkg install failed; retrying with system repositories."
+            conf=""
+        fi
+    fi
+    if [[ -z "$conf" ]]; then
+        run sudo dnf install -y "$plugin_pkg"
+    fi
+
     as_root dnf copr enable -y pm4rcin/Hyprland
+
+    if [[ -n "$conf" ]] && ! fedora_add_copr_repo; then
+        warn "Could not include the COPR in the temporary dnf config; using system repositories."
+        conf=""
+    fi
+
     mapfile -t pkgs < <(fedora_packages)
     log "Installing packages with dnf."
-    as_root dnf install -y "${pkgs[@]}"
+    if [[ -n "$conf" ]]; then
+        if run sudo dnf --config="$conf" install -y "${pkgs[@]}"; then
+            :
+        else
+            warn "Chinese-mirror install failed; retrying with the system repository configuration."
+            conf=""
+        fi
+    fi
+    if [[ -z "$conf" ]]; then
+        run sudo dnf install -y "${pkgs[@]}"
+    fi
+
     # The COPR carries Quickshell 0.3.2; make sure an older official package
     # (0.2.1 snapshot) is actually upgraded.
-    try_root dnf upgrade -y quickshell
+    if [[ -n "$conf" ]]; then
+        if ! run sudo dnf --config="$conf" upgrade -y quickshell; then
+            warn "Chinese-mirror quickshell upgrade failed; retrying with system repositories."
+            try_root dnf upgrade -y quickshell
+        fi
+    else
+        try_root dnf upgrade -y quickshell
+    fi
     if [[ "$WITH_KEYD" == "true" ]]; then
         warn "keyd is not packaged in Fedora; skipping its optional configs."
     fi
@@ -588,20 +935,8 @@ main() {
     detect_distro
     if [[ "$SKIP_DEPS" == "true" ]]; then
         warn "Skipping package installation (--skip-deps)."
-    elif [[ "$DRY_RUN" == "true" ]]; then
-        :
     fi
-    if [[ "$DRY_RUN" != "true" && "$USER_ONLY" != "true" ]]; then
-        command -v sudo >/dev/null 2>&1 || die "sudo is required."
-        if sudo -n true 2>/dev/null; then
-            log "Passwordless sudo available."
-        elif [[ -t 0 ]]; then
-            log "Requesting sudo for package, service and udev changes."
-            sudo -v || die "sudo is required to install packages and enable services."
-        else
-            die "sudo needs a password but no terminal is available; run from a terminal or configure NOPASSWD."
-        fi
-    fi
+    check_environment
 
     if [[ -n "$WALLPAPER" && ! -f "$WALLPAPER" ]]; then
         die "Wallpaper not found: $WALLPAPER"
@@ -658,4 +993,6 @@ Verify with:
 EOF
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi

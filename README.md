@@ -41,18 +41,24 @@ cd clarity-shell
 
 The installer:
 
-1. Installs dependencies with `pacman` or `dnf` (enabling the Fedora COPR).
-2. Verifies Hyprland ≥ 0.57 and Quickshell ≥ 0.3.2, and checks that all
+1. Checks the distribution, architecture, disk space, required tools and sudo,
+   then probes Chinese package mirrors (TUNA, USTC, Aliyun, Huawei Cloud, BFSU)
+   and uses the first reachable one.
+2. Installs dependencies with `pacman` or `dnf` (enabling the Fedora COPR). On
+   Fedora it first installs the matching plugin package (`dnf5-plugins` on
+   DNF5, `dnf-plugins-core` on DNF4). If a Chinese mirror fails mid-install,
+   it retries with the system repository configuration.
+3. Verifies Hyprland ≥ 0.57 and Quickshell ≥ 0.3.2, and checks that all
    required Quickshell QML modules exist.
-3. Backs up existing configs, moves an old `hyprland.conf` aside (Hyprland
+4. Backs up existing configs, moves an old `hyprland.conf` aside (Hyprland
    prefers it over `hyprland.lua`), and deploys `~/.config/hypr` and
    `~/.config/quickshell/clarity-shell`.
-4. Builds `clarity-minimize.so` against the installed Hyprland headers and
+5. Builds `clarity-minimize.so` against the installed Hyprland headers and
    installs it to `~/.local/lib/clarity-minimize.so`.
-5. Enables NetworkManager, Bluetooth, UPower, power-profiles-daemon, PipeWire
+6. Enables NetworkManager, Bluetooth, UPower, power-profiles-daemon, PipeWire
    and WirePlumber; retires conflicting notification bars/daemons.
-6. Optionally sets up hyprbars via `hyprpm` (kitty title bar).
-7. Generates `hyprpaper.conf` for the current monitors when a wallpaper is
+7. Optionally sets up hyprbars via `hyprpm` (kitty title bar).
+8. Generates `hyprpaper.conf` for the current monitors when a wallpaper is
    available, then reloads/starts the shell.
 
 ### Options
@@ -63,6 +69,11 @@ The installer:
 --skip-deps          Packages already installed
 --user-only          Deploy configs + build the plugin only
 --skip-version-check Bypass the Hyprland/Quickshell version gate
+--mirror auto|cn|official
+                     Package mirror: auto (default; Chinese mirrors first,
+                     official fallback), cn (same, with a warning when no
+                     Chinese mirror answers), or official (system repositories
+                     only)
 --cmd-key SUPER|ALT  Primary modifier (default SUPER; ALT for PC keyboards)
 --wallpaper PATH     Absolute wallpaper path (else first image in
                      ~/.config/hypr/wallpapers)
@@ -71,6 +82,26 @@ The installer:
                      Settings network editor can save profiles
 --no-hyprbars        Skip the optional hyprpm/hyprbars plugin
 ```
+
+### Package mirrors
+
+`--mirror auto` (the default) probes Tsinghua TUNA, USTC, Aliyun, Huawei Cloud
+and BFSU for the current distribution and uses the first reachable mirror for
+`pacman`/`dnf`. If that mirror fails during the install, the installer retries
+with the system repository configuration, so the official mirrors are always
+the fallback.
+
+Mirror configuration is temporary: Arch uses a generated `pacman.conf` and
+mirrorlist under `/tmp`, and Fedora uses a generated `dnf.conf`/`reposdir`
+under `/tmp`. The system files (`/etc/pacman.conf`,
+`/etc/pacman.d/mirrorlist`, `/etc/yum.repos.d`) are not modified.
+
+Two sources have no Chinese mirror and stay official: the
+`pm4rcin/Hyprland` COPR (Hyprland, Quickshell and
+`xdg-desktop-portal-hyprland`) and the GitHub repository that `hyprpm` clones
+for hyprbars. `--mirror official` disables the Chinese probe entirely;
+`--mirror cn` behaves like `auto` but emits an explicit warning if no Chinese
+mirror answers.
 
 ## Dependencies
 
@@ -87,6 +118,8 @@ reference if you prefer to install packages yourself.
 | Clipboard history | `cliphist`, `wl-clipboard` | `cliphist`, `wl-clipboard` |
 | Audio | `pipewire`, `pipewire-pulse`, `wireplumber` | `pipewire`, `pipewire-pulseaudio`, `wireplumber` |
 | Network / Bluetooth | `networkmanager`, `bluez`, `bluez-utils` | `NetworkManager`, `bluez` |
+| Installer / mirror probe | `curl` | `curl` |
+| Enable the Fedora COPR | — | `dnf5-plugins` (DNF5) or `dnf-plugins-core` (DNF4) |
 | Power / brightness | `upower`, `power-profiles-daemon`, `brightnessctl` | same |
 | Input method | `fcitx5`, `fcitx5-configtool` | same |
 | Fonts | `inter-font`, `ttf-jetbrains-mono-nerd`, `noto-fonts-cjk` | `rsms-inter-fonts`, `jetbrains-mono-fonts`, `google-noto-sans-cjk-fonts` |
