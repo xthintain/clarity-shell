@@ -74,10 +74,6 @@ PanelWindow {
         dispatchLua("hl.dsp.focus({workspace = \"" + wsId + "\"})");
     }
 
-    function toggleFloating() {
-        dispatchLua("hl.dsp.window.float({action = \"toggle\"})");
-    }
-
     GlassPanel {
         anchors.fill: parent
         raised: false
@@ -97,7 +93,7 @@ PanelWindow {
             }
         }
 
-        // ---- LEFT ZONE: launcher + workspace morphing dots + float pill -----
+        // ---- LEFT ZONE: launcher + workspace morphing dots ------------------
         RowLayout {
             anchors { left: parent.left; leftMargin: 12; verticalCenter: parent.verticalCenter }
             spacing: Theme.spaceMd
@@ -142,50 +138,9 @@ PanelWindow {
                     }
                 }
             }
-
-            // Floating mode pill (Lua-safe toggle)
-            Rectangle {
-                width: 68; height: 26; radius: Theme.radiusPill
-                color: floatHover.hovered ? Theme.overlay1E : Theme.glassIdle
-                border.width: 1
-                border.color: floatHover.hovered ? Theme.borderStrong : Theme.border
-                Behavior on color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
-                Behavior on border.color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
-                HoverHandler { id: floatHover }
-                Row {
-                    anchors.centerIn: parent
-                    spacing: 5
-                    Image {
-                        anchors.verticalCenter: parent.verticalCenter
-                        width: 12; height: 12
-                        sourceSize.width: 24; sourceSize.height: 24
-                        fillMode: Image.PreserveAspectFit
-                        opacity: 0.80
-                        source: Theme.themedIcon("window-restore-symbolic",
-                                "/usr/share/icons/Adwaita/symbolic/ui/window-restore-symbolic.svg")
-                    }
-                    Text {
-                        anchors.verticalCenter: parent.verticalCenter
-                        text: "Float"
-                        color: Theme.textSecondary
-                        font.family: Theme.fontFamily
-                        font.pixelSize: Theme.fontSm
-                        font.weight: Font.Medium
-                    }
-                }
-                MouseArea {
-                    anchors.fill: parent
-                    cursorShape: Qt.PointingHandCursor
-                    onClicked: {
-                        dock.dismissMenus();
-                        ShellState.closeAll();
-                        dock.toggleFloating();
-                    }
-                }
-            }
         }
 
-        // ---- CENTER ZONE: pinned apps + minimized restore -------------------
+        // ---- CENTER ZONE: pinned apps + dynamic running apps ----------------
         RowLayout {
             anchors.centerIn: parent
             spacing: Theme.spaceMd
@@ -515,47 +470,6 @@ PanelWindow {
                             font.family: Theme.monoFamily
                             font.pixelSize: 8
                             font.bold: true
-                        }
-                    }
-                }
-            }
-
-            Rectangle {
-                visible: DockState.minimizedClients.length > 0
-                width: 1; height: 20; color: Theme.separatorSoft
-            }
-
-            // macOS-style minimized window restore chips
-            Repeater {
-                model: DockState.minimizedClients
-                Rectangle {
-                    width: 36; height: 26; radius: Theme.radiusSmall
-                    color: minHover.hovered ? Theme.overlay1E : Theme.slotBg
-                    border.width: 1
-                    border.color: minHover.hovered ? Theme.warn : Theme.warnBorder
-                    scale: minArea.pressed ? Motion.scalePress : (minHover.hovered ? 1.07 : 1.0)
-                    opacity: 0
-                    Component.onCompleted: opacity = 1
-                    Behavior on scale { NumberAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
-                    Behavior on opacity { NumberAnimation { duration: Motion.animMed; easing.type: Motion.easeType } }
-                    Behavior on color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
-                    HoverHandler { id: minHover }
-                    Text {
-                        anchors.centerIn: parent
-                        text: (modelData.class || "W").slice(0, 2).toUpperCase()
-                        color: Theme.warn
-                        font.family: Theme.monoFamily
-                        font.pixelSize: Theme.fontXs
-                        font.bold: true
-                    }
-                    MouseArea {
-                        id: minArea
-                        anchors.fill: parent
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: {
-                            dock.dismissMenus();
-                            ShellState.closeAll();
-                            DockState.restoreMinimized(modelData.address);
                         }
                     }
                 }

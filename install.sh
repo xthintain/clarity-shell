@@ -522,12 +522,12 @@ install_deps_fedora() {
             run sudo dnf --config="$conf" install -y "$plugin_pkg"
             run sudo dnf copr enable -y pm4rcin/Hyprland
             run sudo dnf --config="$conf" install -y "${pkgs[@]}"
-            run sudo dnf --config="$conf" upgrade -y quickshell
+            run sudo dnf --config="$conf" upgrade -y hyprland hyprland-devel quickshell
         else
             run sudo dnf install -y "$plugin_pkg"
             run sudo dnf copr enable -y pm4rcin/Hyprland
             run sudo dnf install -y "${pkgs[@]}"
-            run sudo dnf upgrade -y quickshell
+            run sudo dnf upgrade -y hyprland hyprland-devel quickshell
         fi
         return 0
     fi
@@ -564,15 +564,16 @@ install_deps_fedora() {
         run sudo dnf install -y "${pkgs[@]}"
     fi
 
-    # The COPR carries Quickshell 0.3.2; make sure an older official package
-    # (0.2.1 snapshot) is actually upgraded.
+    # The COPR carries Quickshell >= 0.3.2 and Hyprland >= 0.57 (with hyprpm
+    # included); make sure older official or third-party COPR packages are
+    # actually upgraded instead of skipped by 'dnf install'.
     if [[ -n "$conf" ]]; then
-        if ! run sudo dnf --config="$conf" upgrade -y quickshell; then
-            warn "Chinese-mirror quickshell upgrade failed; retrying with system repositories."
-            try_root dnf upgrade -y quickshell
+        if ! run sudo dnf --config="$conf" upgrade -y hyprland hyprland-devel quickshell; then
+            warn "Chinese-mirror Hyprland/Quickshell upgrade failed; retrying with system repositories."
+            try_root dnf upgrade -y hyprland hyprland-devel quickshell
         fi
     else
-        try_root dnf upgrade -y quickshell
+        try_root dnf upgrade -y hyprland hyprland-devel quickshell
     fi
     if [[ "$WITH_KEYD" == "true" ]]; then
         warn "keyd is not packaged in Fedora; skipping its optional configs."
@@ -894,26 +895,52 @@ setup_hyprbars() {
         warn "Log in to Hyprland and rerun the installer to enable hyprbars."
         return 0
     fi
-    if ! command -v hyprpm >/dev/null 2>&1; then
+    local hyprpm_bin
+    hyprpm_bin="$(command -v hyprpm || true)"
+    if [[ -z "$hyprpm_bin" ]]; then
         warn "hyprpm not found; skipping hyprbars (kitty will have no custom title bar)."
         return 0
     fi
-    log "Setting up hyprbars via hyprpm (this can take a few minutes)…"
-    try hyprpm update
-    if hyprpm list 2>/dev/null | grep -q 'hyprland-plugins'; then
+    if [[ "$DRY_RUN" != "true" ]] && command -v hyprctl >/dev/null 2>&1 \
+            && command -v Hyprland >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
+        local running_commit disk_commit running_ver disk_ver
+        running_commit="$(hyprctl version -j 2>/dev/null | jq -r '.commit // empty' || true)"
+        disk_commit="$(Hyprland --version-json 2>/dev/null | jq -r '.commit // empty' || true)"
+        if [[ -n "$running_commit" && -n "$disk_commit" && "$running_commit" != "$disk_commit" ]]; then
+            running_ver="$(hyprctl version -j 2>/dev/null | jq -r '.version // "unknown"' || true)"
+            disk_ver="$(Hyprland --version-json 2>/dev/null | jq -r '.version // "unknown"' || true)"
+            warn "Running Hyprland ($running_ver) differs from installed Hyprland ($disk_ver); skipping hyprbars."
+            warn "Log out and back in to start Hyprland $disk_ver, then rerun './install.sh --skip-deps' to enable hyprbars."
+            return 0
+        fi
+    fi
+    if [[ "$DRY_RUN" != "true" ]] && ! "$hyprpm_bin" --help >/dev/null 2>&1; then
+        if [[ "$hyprpm_bin" != "/usr/bin/hyprpm" && -x /usr/bin/hyprpm ]] \
+                && /usr/bin/hyprpm --help >/dev/null 2>&1; then
+            warn "$hyprpm_bin failed to run (stale local build?); falling back to /usr/bin/hyprpm."
+            hyprpm_bin="/usr/bin/hyprpm"
+        else
+            warn "$hyprpm_bin cannot execute (missing shared libraries?); skipping hyprbars."
+            warn "Remove stale manual builds under /usr/local/bin and ensure your distro hyprland/hyprpm package is up to date."
+            return 0
+        fi
+    fi
+    log "Setting up hyprbars via $hyprpm_bin (this can take a few minutes)…"
+    try "$hyprpm_bin" update
+    if "$hyprpm_bin" list 2>/dev/null | grep -q 'hyprland-plugins'; then
         log "hyprland-plugins is already registered with hyprpm."
     elif [[ "$DRY_RUN" == "true" ]]; then
-        run hyprpm add https://github.com/hyprwm/hyprland-plugins
+        run "$hyprpm_bin" add https://github.com/hyprwm/hyprland-plugins
     else
         # hyprpm asks for a trust confirmation on the first add. This is an
         # unattended installer, so answer the prompt explicitly.
-        printf 'y\ny\n' | hyprpm add https://github.com/hyprwm/hyprland-plugins \
-            || warn "Command failed (ignored): hyprpm add https://github.com/hyprwm/hyprland-plugins"
+        printf 'y\ny\n' | "$hyprpm_bin" add https://github.com/hyprwm/hyprland-plugins \
+            || warn "Command failed (ignored): $hyprpm_bin add https://github.com/hyprwm/hyprland-plugins"
     fi
-    if hyprpm list 2>/dev/null | grep -A1 'Plugin hyprbars' | grep -q 'enabled:.*true'; then
+    if "$hyprpm_bin" list 2>/dev/null | grep -A1 'Plugin hyprbars' | grep -q 'enabled:.*true'; then
         log "hyprbars is already enabled."
     else
-        try hyprpm enable hyprbars
+        try "$hyprpm_bin" enable hyprbars
     fi
 }
 
@@ -948,17 +975,21 @@ start_shell() {
     fi
     try hyprctl reload
 
-    if command -v qs >/dev/null 2>&1 \
-            && qs -c clarity-shell ipc call core ping >/dev/null 2>&1; then
-        log "Reloading the running Clarity Shell."
-        try qs -c clarity-shell ipc call core reloadSoft
+    if pgrep -x quickshell >/dev/null 2>&1; then
+        # deploy_quickshell() moves the old $QS_DIR aside and creates a new
+        # directory inode, which detaches an already-running quickshell's
+        # file watcher. Restart cleanly so the live shell always reads the
+        # newly deployed QML tree.
+        log "Restarting Clarity Shell against the newly deployed QML tree."
+        run pkill -x quickshell || true
+        [[ "$DRY_RUN" == "true" ]] || sleep 0.3
     else
         log "Starting Clarity Shell."
-        if [[ "$DRY_RUN" == "true" ]]; then
-            run setsid quickshell -p "$QS_DIR/shell.qml"
-        else
-            setsid quickshell -p "$QS_DIR/shell.qml" >/dev/null 2>&1 &
-        fi
+    fi
+    if [[ "$DRY_RUN" == "true" ]]; then
+        run setsid quickshell -p "$QS_DIR/shell.qml"
+    else
+        setsid quickshell -p "$QS_DIR/shell.qml" >/dev/null 2>&1 &
     fi
 }
 

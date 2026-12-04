@@ -1,6 +1,6 @@
 -- ============================================================================
 -- Clarity Shell v4.3 — Hyprland Native Lua Config (Hyprland 0.57+)
--- Architecture: Floating-First Z-Order Stacking + Native CSD (- □ ×) + macOS Keys
+-- Architecture: Floating-First Z-Order Stacking + Click-to-Focus + Native CSD (- □ ×) + macOS Keys
 -- ============================================================================
 
 -- Mac keyboard: keep "SUPER" (⌘). Standard PC keyboard: switch to "ALT" if desired.
@@ -101,7 +101,12 @@ hl.config({
     },
     input = {
         kb_layout = "us",
-        follow_mouse = 1,
+        -- Click-to-focus: pointer hover/scroll follows the cursor, but
+        -- keyboard focus only changes on explicit click or window switch so
+        -- moving the mouse never steals typing input.
+        follow_mouse = 2,
+        mouse_refocus = false,
+        float_switch_override_focus = 0,
         sensitivity = 0,
         touchpad = {
             natural_scroll = true,
@@ -125,6 +130,10 @@ hl.config({
         -- dispatch, because that dispatcher warps the pointer to the window
         -- centre. macOS/Windows taskbar clicks never move the pointer.
         focus_on_activate = true,
+        -- Switching to another window must exit a fullscreen/maximized window
+        -- on the same workspace so the newly focused app is never trapped behind it.
+        on_focus_under_fullscreen = 2,
+        mouse_move_focuses_monitor = false,
         mouse_move_enables_dpms = true,
         key_press_enables_dpms = true,
     },
@@ -156,7 +165,7 @@ hl.animation({ leaf = "fadeLayersOut", enabled = true, speed = 3.0,  bezier = "m
 hl.animation({ leaf = "zoomFactor",    enabled = true, speed = 6.0,  bezier = "mac_ease" })
 
 -- ============================================================================
--- Window & Layer Rules: Floating-First + Native CSD Minimize/Maximize/Close
+-- Window & Layer Rules: Floating-First (macOS / Windows Z-Order Stacking)
 -- IMPORTANT: Intentionally NO `suppress_event = "maximize"` so CSD □ works!
 -- ============================================================================
 -- 1. Global floating default size & centered placement (responsive to any monitor!)
@@ -195,11 +204,51 @@ hl.window_rule({
     center = true,
 })
 
-hl.window_rule({
-    name = "clarity-pip-pin",
-    match = { title = "^(Picture-in-Picture)$" },
-    pin = true,
-})
+-- ============================================================================
+-- Unified Z-Order Stacking (macOS / Windows raise-on-focus behavior)
+-- In Hyprland, floating windows always render above tiled windows, and focusing
+-- a floating window (e.g. via Dock or Cmd+Tab) does not raise it automatically.
+-- Ensuring every normal window lives in the floating layer, clearing fullscreen
+-- occlusion from other windows on the same workspace, and calling alter_zorder
+-- ("top") on every activation keeps the active window reliably on top.
+-- ============================================================================
+local function ensure_window_floating(w)
+    if not w or w.floating or w.fullscreen ~= 0 then return end
+    hl.dispatch(hl.dsp.window.float({ mode = "float", window = w }))
+end
+
+local function raise_active_window(w)
+    if not w then return end
+    ensure_window_floating(w)
+    local ws = w.workspace
+    if ws and not ws.special then
+        for _, other in ipairs(hl.get_windows()) do
+            if other and other.address ~= w.address
+               and other.workspace and other.workspace.id == ws.id
+               and other.fullscreen ~= 0 then
+                local mode = (other.fullscreen == 2) and "fullscreen" or "maximized"
+                hl.dispatch(hl.dsp.window.fullscreen({ mode = mode, action = "unset", window = other }))
+            end
+        end
+    end
+    hl.dispatch(hl.dsp.window.alter_zorder({ mode = "top", window = w }))
+end
+
+hl.on("window.active", function(w)
+    pcall(raise_active_window, w)
+end)
+
+-- Normalize any pre-existing tiled windows on config load/reload so no window
+-- remains trapped beneath floating windows in Hyprland's tiled layer.
+pcall(function()
+    for _, w in ipairs(hl.get_windows()) do
+        pcall(ensure_window_floating, w)
+    end
+    local active = hl.get_active_window()
+    if active then
+        pcall(raise_active_window, active)
+    end
+end)
 
 -- ============================================================================
 -- Window size memory (disk-backed, per app class)
@@ -293,27 +342,31 @@ end, { timeout = 15000, type = "repeat" })
 
 hl.on("window.open", function(w)
     pcall(function()
-        if not w or not w.class or w.class == "" or not w.floating then return end
+        if not w or not w.class or w.class == "" then return end
+        ensure_window_floating(w)
         local e = size_memory[w.class]
-        if not e then return end
-        local mon = size_memory_monitor(e.mon) or w.monitor
-        if not mon then return end
-        local ww, wh = e.w, e.h
-        if mon.width and mon.height then
-            ww = math.min(ww, mon.width - 24)
-            wh = math.min(wh, mon.height - 72)
-        end
-        hl.dispatch(hl.dsp.window.resize({ x = ww, y = wh, window = w }))
-        local ws = w.workspace
-        if e.x and e.y and not (ws and ws.special)
-           and mon.x and mon.y and mon.width and mon.height then
-            -- Only restore the saved origin when it still lies on that monitor.
-            if e.x >= mon.x - 40 and e.y >= mon.y - 40
-               and e.x <= mon.x + mon.width - 80
-               and e.y <= mon.y + mon.height - 80 then
-                hl.dispatch(hl.dsp.window.move({ x = e.x, y = e.y, window = w }))
+        if e then
+            local mon = size_memory_monitor(e.mon) or w.monitor
+            if mon then
+                local ww, wh = e.w, e.h
+                if mon.width and mon.height then
+                    ww = math.min(ww, mon.width - 24)
+                    wh = math.min(wh, mon.height - 72)
+                end
+                hl.dispatch(hl.dsp.window.resize({ x = ww, y = wh, window = w }))
+                local ws = w.workspace
+                if e.x and e.y and not (ws and ws.special)
+                   and mon.x and mon.y and mon.width and mon.height then
+                    -- Only restore the saved origin when it still lies on that monitor.
+                    if e.x >= mon.x - 40 and e.y >= mon.y - 40
+                       and e.x <= mon.x + mon.width - 80
+                       and e.y <= mon.y + mon.height - 80 then
+                        hl.dispatch(hl.dsp.window.move({ x = e.x, y = e.y, window = w }))
+                    end
+                end
             end
         end
+        hl.dispatch(hl.dsp.window.alter_zorder({ mode = "top", window = w }))
     end)
 end)
 
@@ -376,28 +429,28 @@ hl.layer_rule({
 -- It is opt-in: every class gets no_bar, kitty re-enables it, so GTK/Electron
 -- apps keep their own CSD title bar instead of getting a second one.
 -- ============================================================================
-hl.config({
-    plugin = {
-        hyprbars = {
-            bar_height = 24,
-            bar_blur = true,
-            bar_color = "rgba(141822d9)",
-            ["col.text"] = "rgba(e8eef7ff)",
-            bar_text_font = "Inter",
-            bar_text_size = 11,
-            bar_text_weight = "medium",
-            bar_text_align = "center",
-            bar_buttons_alignment = "left",
-            bar_padding = 10,
-            bar_button_padding = 6,
-            bar_part_of_window = true,
-            inactive_button_color = "rgba(8a8f98ff)",
-            on_double_click = "hyprctl dispatch 'hl.dsp.window.fullscreen({mode=\"maximized\",action=\"toggle\"})'",
-        },
-    },
-})
-
 if hl.plugin and hl.plugin.hyprbars then
+    hl.config({
+        plugin = {
+            hyprbars = {
+                bar_height = 24,
+                bar_blur = true,
+                bar_color = "rgba(141822d9)",
+                ["col.text"] = "rgba(e8eef7ff)",
+                bar_text_font = "Inter",
+                bar_text_size = 11,
+                bar_text_weight = "medium",
+                bar_text_align = "center",
+                bar_buttons_alignment = "left",
+                bar_padding = 10,
+                bar_button_padding = 6,
+                bar_part_of_window = true,
+                inactive_button_color = "rgba(8a8f98ff)",
+                on_double_click = "hyprctl dispatch 'hl.dsp.window.fullscreen({mode=\"maximized\",action=\"toggle\"})'",
+            },
+        },
+    })
+
     -- Buttons are rendered in config order (left to right when the alignment
     -- is left): close, minimize, maximize — macOS traffic lights.
     hl.plugin.hyprbars.add_button({
@@ -412,18 +465,18 @@ if hl.plugin and hl.plugin.hyprbars then
         bg_color = "rgb(28c840)", fg_color = "rgb(064012)", size = 11, icon = "□",
         action = "hyprctl dispatch 'hl.dsp.window.fullscreen({mode=\"maximized\",action=\"toggle\"})'",
     })
-end
 
-hl.window_rule({
-    name = "hyprbars-optin",
-    match = { class = ".*" },
-    ["hyprbars:no_bar"] = 1,
-})
-hl.window_rule({
-    name = "hyprbars-kitty-only",
-    match = { class = "^(kitty)$" },
-    ["hyprbars:no_bar"] = 0,
-})
+    hl.window_rule({
+        name = "hyprbars-optin",
+        match = { class = ".*" },
+        ["hyprbars:no_bar"] = 1,
+    })
+    hl.window_rule({
+        name = "hyprbars-kitty-only",
+        match = { class = "^(kitty)$" },
+        ["hyprbars:no_bar"] = 0,
+    })
+end
 
 -- ============================================================================
 -- macOS Shortcut Suite
@@ -513,9 +566,9 @@ hl.bind("CTRL + " .. cmd .. " + SHIFT + Q", hl.dsp.exec_cmd("hyprlock"), { descr
 -- uses the same IPC action, so the UI and the shortcut cannot drift apart.
 hl.bind("CTRL + ALT + Delete", hl.dsp.exec_cmd("qs -c clarity-shell ipc call session logout"), { description = "Log out" })
 
--- Free Mouse Drag & Resize
-hl.bind(cmd .. " + mouse:272", hl.dsp.window.drag(),   { mouse = true, description = "Drag floating window" })
-hl.bind(cmd .. " + mouse:273", hl.dsp.window.resize(), { mouse = true, description = "Resize floating window" })
+-- Mouse Drag & Resize
+hl.bind(cmd .. " + mouse:272", hl.dsp.window.drag(),   { mouse = true, description = "Move/drag window" })
+hl.bind(cmd .. " + mouse:273", hl.dsp.window.resize(), { mouse = true, description = "Resize window" })
 
 -- --- macOS In-App Editing Shortcuts (Terminal-Safe, preserves Ctrl+C) -------
 hl.bind(cmd .. " + C", hl.dsp.send_shortcut({ mods = "CTRL",  key = "INSERT" }), { repeating = true })

@@ -280,6 +280,7 @@ Item {
     // after minimizing its last window — Windows/macOS keep the item and use a
     // click on it to restore the window.
     property var minimizedClients: []
+    property var allClients: []
     property string _minimizedJson: ""
     // Normalised addresses (no 0x prefix) of the windows currently parked on
     // special:minimized. Raw Hyprland events carry the address without 0x, so
@@ -287,7 +288,16 @@ Item {
     // ours: a restore moves the window to a normal workspace, and that
     // movewindow event does not mention special:minimized at all.
     property var _minimizedAddrs: ({})
+    // Last known normal workspace id (> 0) for each window address so
+    // minimized windows stay bound to their own workspace and never stack onto
+    // another workspace when restored or clicked from elsewhere.
+    property var _windowWs: ({})
     property bool _minRefreshQueued: false
+
+    function activeWorkspaceId() {
+        return (Hyprland.focusedWorkspace && Hyprland.focusedWorkspace.id > 0)
+            ? Number(Hyprland.focusedWorkspace.id) : 0;
+    }
 
     function _normalizedAddress(a) {
         var s = String(a || "");
@@ -307,20 +317,47 @@ Item {
         if (!all || all.length === undefined)
             return;
         var out = [];
+        var allList = [];
         var addrs = {};
+        var liveAddrs = {};
         for (var i = 0; i < all.length; i++) {
             var c = all[i];
-            if (!c || !c.workspace || c.workspace.name !== "special:minimized")
+            if (!c || !c.address)
                 continue;
-            out.push({ address: c.address, class: c.class, title: c.title });
+            liveAddrs[c.address] = true;
+            var wsName = (c.workspace && c.workspace.name) ? String(c.workspace.name) : "";
+            var wsId = (c.workspace && c.workspace.id) ? Number(c.workspace.id) : 0;
+            var isMin = (wsName === "special:minimized");
+            if (!isMin && wsId > 0)
+                root._windowWs[c.address] = wsId;
+            var origWs = isMin ? (root._windowWs[c.address] || 0) : wsId;
+            allList.push({
+                address: c.address,
+                class: c.class,
+                title: c.title,
+                workspaceId: isMin ? 0 : wsId,
+                workspaceName: wsName,
+                minimized: isMin,
+                origWs: origWs
+            });
+            if (!isMin)
+                continue;
+            out.push({ address: c.address, class: c.class, title: c.title, origWs: origWs });
             var a = root._normalizedAddress(c.address);
             if (a !== "")
                 addrs[a] = true;
         }
+        // Drop closed window addresses from _windowWs.
+        var nextWs = {};
+        for (var k in root._windowWs) {
+            if (liveAddrs[k])
+                nextWs[k] = root._windowWs[k];
+        }
+        root._windowWs = nextWs;
+        root.allClients = allList;
         var s = JSON.stringify(out);
-        // Re-assigning an identical array would rebuild the dock's restore
-        // chips and the dynamic-app delegates, resetting hover state. Only
-        // commit a real change (the address map is cheap to refresh).
+        // Re-assigning an identical array would rebuild dynamic-app delegates
+        // and reset hover state. Only commit a real change.
         if (s !== root._minimizedJson) {
             root._minimizedJson = s;
             root.minimizedClients = out;
@@ -341,33 +378,30 @@ Item {
         onExited: function (code) { root._applyMinimizedClients(code, minOut.text); }
     }
 
-    // Refresh when the compositor says something relevant changed. Hyprland
-    // writes a special-workspace move as `movewindow(v2)>>ADDR,WORKSPACE,...`;
-    // both entering and leaving name the window address, so a tracked address
-    // is enough. Normal window moves and unrelated closes cost no process.
+    // Refresh when the compositor says window/workspace state changed so
+    // allClients and _windowWs stay accurate for workspace isolation.
     Connections {
         target: Hyprland
         function onRawEvent(event) {
             var name = String(event.name || "");
             var data = String(event.data || "");
             var relevant = false;
-            if (name === "movewindow" || name === "movewindowv2") {
-                relevant = data.indexOf("special:minimized") !== -1
-                        || root._eventWindowIsMinimized(data);
-            } else if (name === "closewindow" || name === "destroywindow") {
-                relevant = root._eventWindowIsMinimized(data);
+            var settle = false;
+            if (name === "openwindow" || name === "closewindow" || name === "destroywindow"
+                    || name === "movewindow" || name === "movewindowv2") {
+                relevant = true;
+                settle = data.indexOf("special:minimized") !== -1
+                      || root._eventWindowIsMinimized(data);
             } else if (name === "createworkspace" || name === "createworkspacev2"
                     || name === "destroyworkspace" || name === "destroyworkspacev2"
                     || name === "activespecial" || name === "activespecialv2") {
                 relevant = data.indexOf("special:minimized") !== -1;
+                settle = relevant;
             }
             if (relevant) {
                 minRefreshTimer.restart();
-                // Hyprland can broadcast the move before the new workspace is
-                // visible over the request socket, so the quick refresh may
-                // still see the old state. Re-check once the compositor has
-                // settled; this is still far cheaper than polling.
-                minSettleTimer.restart();
+                if (settle)
+                    minSettleTimer.restart();
             }
         }
     }
@@ -376,7 +410,7 @@ Item {
     // coalesce them into one refresh.
     Timer {
         id: minRefreshTimer
-        interval: 120
+        interval: 40
         repeat: false
         onTriggered: root.refreshMinimized()
     }
@@ -704,7 +738,10 @@ Item {
     function restoreMinimized(addr) {
         if (!addr || addr === "")
             return false;
-        var cmd = "ws=$(hyprctl activeworkspace -j | jq -r .id); "
+        var origWs = root._windowWs[addr] || 0;
+        var wsExpr = origWs > 0 ? String(origWs) : "$(hyprctl activeworkspace -j | jq -r .id)";
+        var cmd = "ws=" + wsExpr + "; "
+            + "hyprctl dispatch \"hl.dsp.focus({workspace = \\\"$ws\\\"})\" >/dev/null; "
             + "hyprctl dispatch \"hl.dsp.window.move({window = \\\"address:" + addr + "\\\", "
             + "workspace = \\\"$ws\\\", follow = false})\" >/dev/null; "
             + "hyprctl dispatch \"hl.dsp.focus({window = \\\"address:" + addr + "\\\"})\" >/dev/null; "
@@ -716,22 +753,173 @@ Item {
         return true;
     }
 
-    // Dock/taskbar click semantics: focus a visible window if there is one;
-    // otherwise restore a minimized window. Never moves the pointer.
+    // Track recent minimizeAll() calls by class + workspace so rapid
+    // click-to-toggle on the same workspace still restores immediately.
+    property var _pendingMinimizeUntil: ({})
+
+    function _wasJustMinimized(app, wsId) {
+        var cls = root._classFor(app).toLowerCase();
+        if (cls === "")
+            return false;
+        var entry = root._pendingMinimizeUntil[cls];
+        if (!entry || Date.now() >= entry.until)
+            return false;
+        return wsId <= 0 || entry.ws <= 0 || entry.ws === wsId;
+    }
+
+    function _clearPendingMinimize(app) {
+        var cls = root._classFor(app).toLowerCase();
+        if (cls !== "" && root._pendingMinimizeUntil[cls])
+            delete root._pendingMinimizeUntil[cls];
+    }
+
+    // Restore minimized windows of `app` strictly onto `targetWs` (never
+    // pulling minimized windows that belong to a different workspace).
+    function restoreAllMinimized(app, targetWs) {
+        if (!app)
+            return false;
+        root._clearPendingMinimize(app);
+        var ws = (targetWs && targetWs > 0) ? Number(targetWs) : root.activeWorkspaceId();
+        var addrs = [];
+        for (var i = 0; i < root.minimizedClients.length; i++) {
+            var m = root.minimizedClients[i];
+            if (!m || !m.address || !root._matches(m.class, app))
+                continue;
+            if (ws > 0 && m.origWs > 0 && m.origWs !== ws)
+                continue;
+            addrs.push(m.address);
+        }
+        if (addrs.length > 0) {
+            var wsAssign = ws > 0 ? ("ws=" + ws) : "ws=$(hyprctl activeworkspace -j | jq -r .id)";
+            var lines = [wsAssign];
+            for (var j = 0; j < addrs.length; j++) {
+                var a = addrs[j];
+                lines.push("hyprctl dispatch \"hl.dsp.window.move({window = \\\"address:" + a + "\\\", "
+                    + "workspace = \\\"$ws\\\", follow = false})\" >/dev/null");
+            }
+            var last = addrs[addrs.length - 1];
+            lines.push("hyprctl dispatch \"hl.dsp.focus({window = \\\"address:" + last + "\\\"})\" >/dev/null");
+            lines.push("hyprctl dispatch \"hl.dsp.window.alter_zorder({window = \\\"address:" + last + "\\\", "
+                + "mode = \\\"top\\\"})\" >/dev/null");
+            var cmd = lines.join("; ");
+            root.lastRestoreCmd = cmd;
+            Quickshell.execDetached(["sh", "-c", cmd]);
+
+            // Optimistically drop restored entries so the very next click can
+            // toggle back to minimize without waiting on the async poll.
+            var kept = [];
+            var keptAddrs = {};
+            for (var k = 0; k < root.minimizedClients.length; k++) {
+                var mc = root.minimizedClients[k];
+                if (mc && addrs.indexOf(mc.address) === -1) {
+                    kept.push(mc);
+                    var na = root._normalizedAddress(mc.address);
+                    if (na !== "")
+                        keptAddrs[na] = true;
+                }
+            }
+            root._minimizedJson = JSON.stringify(kept);
+            root.minimizedClients = kept;
+            root._minimizedAddrs = keptAddrs;
+            minRefreshTimer.restart();
+            return true;
+        }
+
+        // Rapid double-click fallback before minimizedClients refreshed.
+        var cls = root._classFor(app);
+        if (cls === "")
+            return false;
+        var fbWs = ws > 0 ? ("ws=" + ws) : "ws=$(hyprctl activeworkspace -j | jq -r .id)";
+        var fb = fbWs + "; last=''; "
+            + "for a in $(hyprctl clients -j | jq -r '.[] | select(.workspace.name==\"special:minimized\" and .class==\""
+            + cls + "\") | .address'); do "
+            + "hyprctl dispatch \"hl.dsp.window.move({window = \\\"address:$a\\\", workspace = \\\"$ws\\\", follow = false})\" >/dev/null; "
+            + "last=$a; done; "
+            + "if [ -n \"$last\" ]; then "
+            + "hyprctl dispatch \"hl.dsp.focus({window = \\\"address:$last\\\"})\" >/dev/null; "
+            + "hyprctl dispatch \"hl.dsp.window.alter_zorder({window = \\\"address:$last\\\", mode = \\\"top\\\"})\" >/dev/null; fi";
+        root.lastRestoreCmd = fb;
+        Quickshell.execDetached(["sh", "-c", fb]);
+        minRefreshTimer.restart();
+        return true;
+    }
+
+    // Focus and raise a specific window on the current workspace (no warp).
+    function focusAddress(addr) {
+        if (!addr || addr === "")
+            return false;
+        var cmd = "hyprctl dispatch \"hl.dsp.focus({window = \\\"address:" + addr + "\\\"})\" >/dev/null; "
+            + "hyprctl dispatch \"hl.dsp.window.alter_zorder({window = \\\"address:" + addr + "\\\", "
+            + "mode = \\\"top\\\"})\" >/dev/null";
+        Quickshell.execDetached(["sh", "-c", cmd]);
+        return true;
+    }
+
+    // Workspace-isolated Windows-style taskbar click semantics:
+    //   1. If `app` only exists on ANOTHER workspace -> switch directly to that
+    //      workspace ONLY (do not minimize, do not restore/open UI, do not
+    //      pull windows across workspaces). Subsequent clicks on that workspace
+    //      follow the normal toggle loop below.
+    //   2. On current workspace, all windows minimized -> restore onto current
+    //      workspace & focus.
+    //   3. On current workspace, currently focused -> minimize only this app's
+    //      windows on the current workspace.
+    //   4. On current workspace, visible & unfocused -> focus & raise.
     function activateApp(app) {
         if (!app)
             return false;
+        var curWs = root.activeWorkspaceId();
+        var onCurVisible = [];
+        var onCurMin = [];
+        var otherVisible = [];
+        var otherMin = [];
+
+        for (var i = 0; i < root.allClients.length; i++) {
+            var c = root.allClients[i];
+            if (!c || !root._matches(c.class, app))
+                continue;
+            if (c.minimized) {
+                if (curWs <= 0 || c.origWs <= 0 || c.origWs === curWs)
+                    onCurMin.push(c);
+                else
+                    otherMin.push(c);
+            } else if (c.workspaceId > 0) {
+                if (curWs <= 0 || c.workspaceId === curWs)
+                    onCurVisible.push(c);
+                else
+                    otherVisible.push(c);
+            }
+        }
+
+        // Cross-workspace click: switch workspace only, never mix layers or
+        // trigger minimize/restore UI during the switch.
+        if (onCurVisible.length === 0 && onCurMin.length === 0
+                && !root._wasJustMinimized(app, curWs)
+                && (otherVisible.length > 0 || otherMin.length > 0)) {
+            var targetWs = otherVisible.length > 0 ? otherVisible[0].workspaceId : otherMin[0].origWs;
+            Quickshell.execDetached(["hyprctl", "dispatch",
+                "hl.dsp.focus({workspace = \"" + targetWs + "\"})"]);
+            return true;
+        }
+
+        // Same workspace: normal Windows-style toggle loop.
+        if (root._wasJustMinimized(app, curWs)
+                || (onCurVisible.length === 0 && onCurMin.length > 0))
+            return root.restoreAllMinimized(app, curWs);
+        if (root.isFocused(app))
+            return root.minimizeAll(app, curWs);
+        if (onCurVisible.length > 0)
+            return root.focusAddress(onCurVisible[0].address);
+
+        // Fallback if allClients has not finished initial poll yet.
         var w = root.windowsFor(app);
         var m = root.minimizedFor(app);
-        // Every window is parked in special:minimized and ToplevelManager may
-        // still list it (Hyprland does not report that as `minimized`), so a
-        // plain activate() would "focus" an invisible window. Restore first.
         if (m && w.length <= root.minimizedCountFor(app))
-            return root.restoreMinimized(m.address);
+            return root.restoreAllMinimized(app, curWs);
         if (w.length > 0)
             return root.activateWindow(w[0]);
         if (m)
-            return root.restoreMinimized(m.address);
+            return root.restoreAllMinimized(app, curWs);
         return false;
     }
 
@@ -823,6 +1011,11 @@ Item {
         var w = root.windowsFor(app);
         if (w.length > 0)
             return String(w[0].appId || "");
+        for (var i = 0; i < root.allClients.length; i++) {
+            var c = root.allClients[i];
+            if (c && c.class && root._matches(c.class, app))
+                return String(c.class);
+        }
         // Dynamic entries know their class even when only minimized windows
         // remain (ToplevelManager may have dropped the toplevel already).
         if (app && app.appId)
@@ -855,15 +1048,21 @@ Item {
     // A single class: selector only moves the FIRST matching window (measured:
     // 4 Thunar windows -> only 1 landed in special:minimized), so iterate the
     // addresses from hyprctl clients -j instead.
-    function minimizeAll(app) {
+    function minimizeAll(app, onlyWs) {
         var cls = root._classFor(app);
         if (cls === "")
             return false;
+        var ws = (onlyWs && onlyWs > 0) ? Number(onlyWs) : 0;
+        root._pendingMinimizeUntil[cls.toLowerCase()] = { until: Date.now() + 450, ws: ws };
         root.bounce(app.name);
+        var filter = ws > 0
+            ? (".class==\"" + cls + "\" and .workspace.id==" + ws)
+            : (".class==\"" + cls + "\"");
         Quickshell.execDetached(["sh", "-c",
-            "hyprctl clients -j | jq -r '.[] | select(.class==\"" + cls + "\") | .address' | "
+            "hyprctl clients -j | jq -r '.[] | select(" + filter + ") | .address' | "
             + "while read a; do hyprctl dispatch \"hl.dsp.window.move({window = \\\"address:$a\\\", "
             + "workspace = \\\"special:minimized\\\", follow = false})\" >/dev/null; done"]);
+        minRefreshTimer.restart();
         return true;
     }
 

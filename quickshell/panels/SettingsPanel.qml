@@ -535,7 +535,7 @@ PanelWindow {
 
                             SettingsGroup {
                                 SettingsRow { Layout.fillWidth: true; title: "Clarity Shell"; subtitle: "桌面外壳 · Quickshell"; valueText: "v4.3"; divider: true }
-                                SettingsRow { Layout.fillWidth: true; title: "窗口管理"; subtitle: "浮动优先 · hyprbars 仅用于 kitty"; valueText: "Hyprland 0.57.2" }
+                                SettingsRow { Layout.fillWidth: true; title: "窗口管理"; subtitle: "自由重叠窗口 · 点击聚焦 · hyprbars 仅用于 kitty"; valueText: "Hyprland 0.57.2" }
                             }
 
                             SettingsGroup {

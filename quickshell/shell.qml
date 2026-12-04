@@ -148,9 +148,10 @@ ShellRoot {
     // set_title(nil) damages every bar, so open windows repaint immediately.
     function syncBarTheme() {
         Quickshell.execDetached(["hyprctl", "eval",
-            "hl.config({plugin={hyprbars={bar_color=\"" + KittyTheme.barColor +
-            "\", [\"col.text\"]=\"" + KittyTheme.barText + "\"}}}) "
-            + "pcall(function() hl.plugin.hyprbars.set_title(\"class:kitty\") end)"]);
+            "if hl.plugin and hl.plugin.hyprbars then "
+            + "hl.config({plugin={hyprbars={bar_color=\"" + KittyTheme.barColor +
+            "\", [\"col.text\"]=\"" + KittyTheme.barText + "\"}}}); "
+            + "pcall(function() hl.plugin.hyprbars.set_title(\"class:kitty\") end) end"]);
     }
 
     Component.onCompleted: root.syncBarTheme()
