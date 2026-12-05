@@ -297,10 +297,11 @@ PanelWindow {
                     anchors.fill: parent
                     cursorShape: Qt.PointingHandCursor
                     onClicked: {
+                        var targetApp = DockState.previewApp;
                         ShellState.closeAll();
-                        if (DockState.previewApp)
-                            DockState.activateApp(DockState.previewApp);
                         DockState.clearPreview();
+                        if (targetApp)
+                            DockState.activateApp(targetApp);
                     }
                 }
             }

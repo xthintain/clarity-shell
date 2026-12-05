@@ -5,7 +5,6 @@ import QtQuick
 import QtQuick.Layouts
 import Quickshell
 import Quickshell.Wayland
-import Quickshell.Hyprland
 import ".."
 import "../components"
 
@@ -37,11 +36,10 @@ PanelWindow {
     implicitHeight: 68 + launcher.visibleRows * launcher.rowHeight + 24
     color: "transparent"
 
-    HyprlandFocusGrab {
-        windows: [launcher]
-        active: launcher.visible
-        onCleared: ShellState.launcherOpen = false
-    }
+    // Outside clicks are dismissed by MenuCatcher (ShellState.anyPopoverOpen).
+    // Do not combine HyprlandFocusGrab with WlrKeyboardFocus.Exclusive: on
+    // workspace switches and with fcitx5 IME, focus grab races wl_keyboard.enter
+    // and leaves the TextInput unable to receive keystrokes.
 
     function close() {
         ShellState.launcherOpen = false;
@@ -68,6 +66,12 @@ PanelWindow {
 
     property bool _openInitialized: false
 
+    function _focusSearch() {
+        if (!launcher.visible)
+            return;
+        search.forceActiveFocus();
+    }
+
     function _onOpened() {
         if (launcher._openInitialized)
             return;
@@ -76,19 +80,30 @@ PanelWindow {
         LauncherState.setQuery("");
         search.text = "";
         listFlick.contentY = 0;
-        search.forceActiveFocus();
+        launcher._focusSearch();
+        Qt.callLater(launcher._focusSearch);
+        focusRetry.restart();
     }
 
     onVisibleChanged: {
         if (visible)
             launcher._onOpened();
-        else
+        else {
+            focusRetry.stop();
             launcher._openInitialized = false;
+        }
     }
 
     Component.onCompleted: {
         if (launcher.visible)
             launcher._onOpened();
+    }
+
+    Timer {
+        id: focusRetry
+        interval: 40
+        repeat: false
+        onTriggered: launcher._focusSearch()
     }
 
     Timer {
@@ -104,7 +119,6 @@ PanelWindow {
     Item {
         id: focusSink
         anchors.fill: parent
-        focus: true
         Keys.onEscapePressed: launcher.close()
     }
 
@@ -128,6 +142,15 @@ PanelWindow {
                 border.color: search.activeFocus ? Theme.accentBorder : Theme.border
                 Behavior on border.color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
 
+                MouseArea {
+                    anchors.fill: parent
+                    cursorShape: Qt.IBeamCursor
+                    onPressed: function (ev) {
+                        search.forceActiveFocus();
+                        ev.accepted = false;
+                    }
+                }
+
                 RowLayout {
                     anchors { fill: parent; leftMargin: 14; rightMargin: 14 }
                     spacing: 10
@@ -144,6 +167,7 @@ PanelWindow {
                     TextInput {
                         id: search
                         Layout.fillWidth: true
+                        focus: true
                         color: Theme.textPrimary
                         font.family: Theme.fontFamily
                         font.pixelSize: Theme.fontXl

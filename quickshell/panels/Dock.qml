@@ -65,9 +65,9 @@ PanelWindow {
         Quickshell.execDetached(["sh", "-c", cmd]);
     }
 
-    // Hyprland 0.57+ Lua-safe dispatcher helper (replaces broken legacy hyprlang strings)
+    // Hyprland 0.57+ Lua-safe direct socket dispatcher (zero fork/exec)
     function dispatchLua(expr) {
-        Quickshell.execDetached(["hyprctl", "dispatch", expr]);
+        Hyprland.dispatch(expr);
     }
 
     function focusWorkspace(wsId) {
@@ -238,8 +238,8 @@ PanelWindow {
                                 TrayMenuState.closeMenu();
                                 DockState.closeMenu();
                                 if (appSlot.running) {
-                                    DockState.activateApp(modelData);
                                     DockState.suppressPreview();
+                                    DockState.activateApp(modelData);
                                 } else {
                                     // User-pinned entries carry an appId, not
                                     // an executable; launchApp resolves it.
@@ -419,8 +419,8 @@ PanelWindow {
                                 ShellState.closeAll();
                                 TrayMenuState.closeMenu();
                                 DockState.closeMenu();
-                                DockState.activateApp(modelData);
                                 DockState.suppressPreview();
+                                DockState.activateApp(modelData);
                             }
                         }
 

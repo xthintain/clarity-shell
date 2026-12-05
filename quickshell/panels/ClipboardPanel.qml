@@ -6,7 +6,6 @@ import QtQuick
 import QtQuick.Layouts
 import Quickshell
 import Quickshell.Wayland
-import Quickshell.Hyprland
 import ".."
 import "../components"
 
@@ -21,7 +20,7 @@ PanelWindow {
     visible: ShellState.clipboardOpen
     WlrLayershell.namespace: "clarity-clipboard"
     WlrLayershell.layer: WlrLayer.Overlay
-    WlrLayershell.keyboardFocus: WlrKeyboardFocus.OnDemand
+    WlrLayershell.keyboardFocus: WlrKeyboardFocus.Exclusive
 
     anchors { top: true; left: true }
     margins {
@@ -31,12 +30,6 @@ PanelWindow {
     implicitWidth: panel.panelWidth
     implicitHeight: panel.panelHeight
     color: "transparent"
-
-    HyprlandFocusGrab {
-        windows: [panel]
-        active: panel.visible
-        onCleared: ShellState.clipboardOpen = false
-    }
 
     function close() {
         ShellState.clipboardOpen = false;
@@ -69,6 +62,12 @@ PanelWindow {
 
     property bool _openInitialized: false
 
+    function _focusSearch() {
+        if (!panel.visible)
+            return;
+        search.forceActiveFocus();
+    }
+
     function _onOpened() {
         if (panel._openInitialized)
             return;
@@ -78,7 +77,9 @@ PanelWindow {
         ClipboardState.setQuery("");
         ClipboardState.refresh();
         listFlick.contentY = 0;
-        search.forceActiveFocus();
+        panel._focusSearch();
+        Qt.callLater(panel._focusSearch);
+        focusRetry.restart();
     }
 
     // Refresh & reset search each time the panel becomes visible (and on
@@ -86,13 +87,22 @@ PanelWindow {
     onVisibleChanged: {
         if (visible)
             panel._onOpened();
-        else
+        else {
+            focusRetry.stop();
             panel._openInitialized = false;
+        }
     }
 
     Component.onCompleted: {
         if (panel.visible)
             panel._onOpened();
+    }
+
+    Timer {
+        id: focusRetry
+        interval: 40
+        repeat: false
+        onTriggered: panel._focusSearch()
     }
 
     // Debounced filter so typing does not rebuild the list on every key.
@@ -106,7 +116,6 @@ PanelWindow {
     Item {
         id: focusSink
         anchors.fill: parent
-        focus: true
         Keys.onEscapePressed: panel.close()
     }
 

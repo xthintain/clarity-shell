@@ -1,0 +1,939 @@
+#!/usr/bin/env python3
+"""clarity-term — Dedicated native Wayland CSD terminal shell for Clarity Shell.
+
+Built on GTK4 + Libadwaita + VTE 3.91 so the entire window (titlebar, traffic
+lights, tabs, and terminal canvas) renders atomically inside a single client
+Wayland surface — completely eliminating Hyprland decoration/blur flicker
+during SSH handshakes, blinking cursors, and rapid title updates.
+
+Features:
+  - Live Clarity Shell theme sync (dark / light / warm) from settings.json
+  - Auto-inherits ~/.config/kitty/kitty.conf font, palette, and background_image
+  - macOS traffic lights (close / minimize / maximize), native drag & double-click
+  - Multi-tab bar with CWD inheritance and SSH indicator pill
+  - Terminal-safe Super+C/V (Ctrl+Insert / Shift+Insert) & Ctrl+Shift+C/V/T/W
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+from typing import Dict, List, Optional
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+gi.require_version("Vte", "3.91")
+
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango, Vte  # noqa: E402
+
+APP_ID = "io.clarity.Terminal"
+CONFIG_BASE = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+SETTINGS_DIR = CONFIG_BASE / "clarity-shell"
+SETTINGS_FILE = SETTINGS_DIR / "settings.json"
+KITTY_CONF = CONFIG_BASE / "kitty" / "kitty.conf"
+
+# Clarity Shell theme palettes matching quickshell/Theme.qml
+CLARITY_THEMES: Dict[str, Dict[str, str]] = {
+    "dark": {
+        "bar_bg": "#181d28",
+        "bar_bg_inactive": "#141822",
+        "bar_border": "rgba(255, 255, 255, 0.08)",
+        "text": "#f1f5f9",
+        "text_muted": "#94a3b8",
+        "accent": "#5b9bf8",
+        "accent_soft": "rgba(91, 155, 248, 0.22)",
+        "tab_bg": "rgba(255, 255, 255, 0.06)",
+        "tab_active_bg": "rgba(255, 255, 255, 0.14)",
+        "btn_hover": "rgba(255, 255, 255, 0.14)",
+        "dot_inactive": "#6c7380",
+        "term_bg": "#11151e",
+        "term_fg": "#e8eef7",
+        "term_cursor": "#5b9bf8",
+        "term_sel_bg": "#2b426b",
+        "term_sel_fg": "#ffffff",
+        "dark_scheme": "1",
+    },
+    "light": {
+        "bar_bg": "#f4f6fa",
+        "bar_bg_inactive": "#ebeef4",
+        "bar_border": "rgba(16, 24, 40, 0.10)",
+        "text": "#101828",
+        "text_muted": "#667085",
+        "accent": "#2f6feb",
+        "accent_soft": "rgba(47, 111, 235, 0.16)",
+        "tab_bg": "rgba(16, 24, 40, 0.05)",
+        "tab_active_bg": "rgba(16, 24, 40, 0.11)",
+        "btn_hover": "rgba(16, 24, 40, 0.10)",
+        "dot_inactive": "#b8c0cc",
+        "term_bg": "#fafcff",
+        "term_fg": "#101828",
+        "term_cursor": "#2f6feb",
+        "term_sel_bg": "#c7ddff",
+        "term_sel_fg": "#101828",
+        "dark_scheme": "0",
+    },
+    "warm": {
+        "bar_bg": "#faf3e6",
+        "bar_bg_inactive": "#f2e8d8",
+        "bar_border": "rgba(42, 26, 8, 0.12)",
+        "text": "#2a2118",
+        "text_muted": "#7e6c59",
+        "accent": "#c05621",
+        "accent_soft": "rgba(192, 86, 33, 0.16)",
+        "tab_bg": "rgba(42, 26, 8, 0.05)",
+        "tab_active_bg": "rgba(42, 26, 8, 0.12)",
+        "btn_hover": "rgba(42, 26, 8, 0.10)",
+        "dot_inactive": "#c4b49e",
+        "term_bg": "#f7f0e4",
+        "term_fg": "#1c1b1f",
+        "term_cursor": "#e8953a",
+        "term_sel_bg": "#ffd6a8",
+        "term_sel_fg": "#1c1b1f",
+        "dark_scheme": "0",
+    },
+}
+
+DEFAULT_ANSI_DARK = [
+    "#1e2430", "#f87171", "#34d399", "#fbbf24",
+    "#60a5fa", "#c084fc", "#22d3ee", "#e2e8f0",
+    "#64748b", "#fca5a5", "#6ee7b7", "#fde68a",
+    "#93c5fd", "#d8b4fe", "#67e8f9", "#ffffff",
+]
+
+DEFAULT_ANSI_LIGHT = [
+    "#1c1b1f", "#ba1a1a", "#3d6b2f", "#c9741a",
+    "#1a5fb4", "#813d9c", "#0d7377", "#e8dfd2",
+    "#7e7265", "#e01b24", "#2e9a59", "#d9921e",
+    "#3584e4", "#9141ac", "#169c90", "#fff8ef",
+]
+
+
+def parse_rgba(spec: str, fallback: str = "#000000") -> Gdk.RGBA:
+    rgba = Gdk.RGBA()
+    if spec and rgba.parse(spec):
+        return rgba
+    rgba.parse(fallback)
+    return rgba
+
+
+def read_clarity_theme() -> str:
+    try:
+        data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+        v = str(data.get("themeVariant", "dark")).strip().lower()
+        if v in CLARITY_THEMES:
+            return v
+    except Exception:
+        pass
+    return "dark"
+
+
+def read_kitty_profile() -> Dict[str, object]:
+    """Read optional font, color palette, and background image from kitty.conf."""
+    cfg: Dict[str, object] = {}
+    if not KITTY_CONF.is_file():
+        return cfg
+
+    colors: Dict[int, str] = {}
+    try:
+        for raw_line in KITTY_CONF.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split(None, 1)
+            if len(parts) != 2:
+                continue
+            key, val = parts[0].strip(), parts[1].strip()
+            if key in {
+                "font_family",
+                "foreground",
+                "background",
+                "cursor",
+                "selection_foreground",
+                "selection_background",
+            }:
+                cfg[key] = val
+            elif key == "font_size":
+                try:
+                    cfg["font_size"] = float(val)
+                except ValueError:
+                    pass
+            elif key == "background_image":
+                if val.lower() not in {"none", ""}:
+                    p = Path(os.path.expanduser(val))
+                    if p.is_file():
+                        cfg["background_image"] = str(p)
+            elif key.startswith("color") and key[5:].isdigit():
+                idx = int(key[5:])
+                if 0 <= idx < 16:
+                    colors[idx] = val
+    except Exception:
+        pass
+
+    if colors:
+        cfg["colors"] = colors
+    return cfg
+
+
+def get_child_cwd(pid: int) -> Optional[str]:
+    if pid <= 0:
+        return None
+    try:
+        return os.readlink(f"/proc/{pid}/cwd")
+    except OSError:
+        return None
+
+
+def is_ssh_title(title: str) -> bool:
+    t = title.strip().lower()
+    return t.startswith("ssh ") or t == "ssh" or ("@" in t and ":" in t)
+
+
+class TerminalTab:
+    def __init__(
+        self,
+        window: "ClarityTermWindow",
+        cwd: str,
+        command: Optional[List[str]] = None,
+    ) -> None:
+        self.window = window
+        self.child_pid: int = -1
+        self.title: str = "~"
+        self.zoom_scale: float = 1.0
+
+        self.term = Vte.Terminal()
+        self.term.set_hexpand(True)
+        self.term.set_vexpand(True)
+        self.term.set_scrollback_lines(10000)
+        self.term.set_audible_bell(False)
+        self.term.set_mouse_autohide(True)
+        self.term.set_allow_hyperlink(True)
+        self.term.set_enable_sixel(True)
+        self.term.set_cursor_shape(Vte.CursorShape.IBEAM)
+        self.term.set_cursor_blink_mode(Vte.CursorBlinkMode.SYSTEM)
+        self.term.add_css_class("clarity-vte")
+
+        # Wrap in ScrolledWindow so trackpad/wheel scrolling stays smooth
+        self.scroller = Gtk.ScrolledWindow()
+        self.scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.scroller.set_child(self.term)
+        self.scroller.set_hexpand(True)
+        self.scroller.set_vexpand(True)
+        self.scroller.add_css_class("clarity-scroller")
+
+        # Overlay: base background + optional wallpaper behind transparent VTE
+        self.bg_picture = Gtk.Picture()
+        self.bg_picture.set_content_fit(Gtk.ContentFit.COVER)
+        self.bg_picture.set_can_shrink(True)
+        self.bg_picture.set_hexpand(True)
+        self.bg_picture.set_vexpand(True)
+        self.bg_picture.set_visible(False)
+
+        self.overlay = Gtk.Overlay()
+        self.overlay.set_hexpand(True)
+        self.overlay.set_vexpand(True)
+        self.overlay.add_css_class("clarity-term-canvas")
+        self.overlay.set_child(self.bg_picture)
+        self.overlay.add_overlay(self.scroller)
+
+        # Keyboard shortcuts on the terminal canvas (capture phase so VTE does
+        # not swallow Ctrl+Shift+C/V/T/W or Super+C/V mapped Ctrl/Shift+Insert)
+        key_ctrl = Gtk.EventControllerKey()
+        key_ctrl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        key_ctrl.connect("key-pressed", self._on_key_pressed)
+        self.term.add_controller(key_ctrl)
+
+        # Right-click context menu
+        right_click = Gtk.GestureClick()
+        right_click.set_button(3)
+        right_click.connect("pressed", self._on_right_click)
+        self.term.add_controller(right_click)
+
+        # Ctrl+click hyperlink open
+        left_click = Gtk.GestureClick()
+        left_click.set_button(1)
+        left_click.connect("pressed", self._on_left_click)
+        self.term.add_controller(left_click)
+
+        # Signals
+        self.term.connect("window-title-changed", self._on_title_changed)
+        self.term.connect("child-exited", self._on_child_exited)
+
+        # Tab pill button (shown when >1 tab)
+        self.pill = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.pill.add_css_class("clarity-tab-pill")
+        self.pill.set_valign(Gtk.Align.CENTER)
+
+        self.pill_label = Gtk.Label(label="~")
+        self.pill_label.set_ellipsize(Pango.EllipsizeMode.END)
+        self.pill_label.set_max_width_chars(22)
+        self.pill_label.add_css_class("clarity-tab-label")
+        self.pill.append(self.pill_label)
+
+        close_btn = Gtk.Button(label="×")
+        close_btn.add_css_class("clarity-tab-close")
+        close_btn.set_focusable(False)
+        close_btn.connect("clicked", lambda _b: self.window.close_tab(self))
+        self.pill.append(close_btn)
+
+        pill_click = Gtk.GestureClick()
+        pill_click.set_button(1)
+        pill_click.connect("pressed", lambda _g, _n, _x, _y: self.window.select_tab(self))
+        self.pill.add_controller(pill_click)
+
+        self.apply_style(self.window.theme_name, self.window.kitty_cfg)
+        self._spawn(cwd, command)
+
+    def _spawn(self, cwd: str, command: Optional[List[str]]) -> None:
+        shell = os.environ.get("SHELL") or "/bin/bash"
+        argv = command if command else [shell]
+        env_map = dict(os.environ)
+        env_map["TERM"] = "xterm-256color"
+        env_map["COLORTERM"] = "truecolor"
+        env_map.setdefault("TERM_PROGRAM", "clarity-term")
+        envv = [f"{k}={v}" for k, v in env_map.items()]
+        workdir = cwd if (cwd and os.path.isdir(cwd)) else str(Path.home())
+
+        self.term.spawn_async(
+            Vte.PtyFlags.DEFAULT,
+            workdir,
+            argv,
+            envv,
+            GLib.SpawnFlags.DEFAULT,
+            None,
+            None,
+            -1,
+            None,
+            self._on_spawn_done,
+        )
+
+    def _on_spawn_done(self, _term: Vte.Terminal, pid: int, err: Optional[GLib.Error]) -> None:
+        if err is not None:
+            self.term.feed(f"\r\n[clarity-term] Failed to launch shell: {err.message}\r\n".encode("utf-8"))
+            return
+        self.child_pid = pid
+
+    def current_cwd(self) -> str:
+        # Prefer OSC 7 URI if shell reported it, else read /proc/<pid>/cwd
+        uri = self.term.get_current_directory_uri()
+        if uri:
+            try:
+                path, _host = GLib.filename_from_uri(uri)
+                if path and os.path.isdir(path):
+                    return path
+            except Exception:
+                pass
+        proc_cwd = get_child_cwd(self.child_pid)
+        if proc_cwd and os.path.isdir(proc_cwd):
+            return proc_cwd
+        return str(Path.home())
+
+    def apply_style(self, theme_name: str, kitty_cfg: Dict[str, object]) -> None:
+        pal = CLARITY_THEMES.get(theme_name, CLARITY_THEMES["dark"])
+        is_dark = pal["dark_scheme"] == "1"
+
+        # Font (inherit kitty.conf or default Noto Sans Mono 11)
+        family = str(kitty_cfg.get("font_family") or "Noto Sans Mono")
+        size = float(kitty_cfg.get("font_size") or 11.0)
+        desc = Pango.FontDescription()
+        desc.set_family(family)
+        desc.set_size(int(round(size * Pango.SCALE)))
+        self.term.set_font(desc)
+        self.term.set_font_scale(self.zoom_scale)
+
+        # Colors: inherit kitty.conf palette if present, else Clarity theme
+        fg_hex = str(kitty_cfg.get("foreground") or pal["term_fg"])
+        bg_hex = str(kitty_cfg.get("background") or pal["term_bg"])
+        cur_hex = str(kitty_cfg.get("cursor") or pal["term_cursor"])
+        sel_bg_hex = str(kitty_cfg.get("selection_background") or pal["term_sel_bg"])
+        sel_fg_hex = str(kitty_cfg.get("selection_foreground") or pal["term_sel_fg"])
+
+        base_ansi = list(DEFAULT_ANSI_DARK if is_dark else DEFAULT_ANSI_LIGHT)
+        kcolors = kitty_cfg.get("colors")
+        if isinstance(kcolors, dict):
+            for idx, hex_col in kcolors.items():
+                if isinstance(idx, int) and 0 <= idx < 16:
+                    base_ansi[idx] = str(hex_col)
+
+        fg_rgba = parse_rgba(fg_hex, pal["term_fg"])
+        bg_rgba = parse_rgba(bg_hex, pal["term_bg"])
+        palette = [parse_rgba(c) for c in base_ansi]
+
+        bg_img = kitty_cfg.get("background_image")
+        if isinstance(bg_img, str) and os.path.isfile(bg_img):
+            self.bg_picture.set_filename(bg_img)
+            self.bg_picture.set_visible(True)
+            # Transparent VTE fill lets the wallpaper + CSS base background show
+            # cleanly with zero compositor blur flicker.
+            bg_rgba.alpha = 0.0
+        else:
+            self.bg_picture.set_visible(False)
+            bg_rgba.alpha = 1.0
+
+        self.term.set_colors(fg_rgba, bg_rgba, palette)
+        self.term.set_color_cursor(parse_rgba(cur_hex, pal["term_cursor"]))
+        self.term.set_color_highlight(parse_rgba(sel_bg_hex, pal["term_sel_bg"]))
+        self.term.set_color_highlight_foreground(parse_rgba(sel_fg_hex, pal["term_sel_fg"]))
+
+    def _on_title_changed(self, _term: Vte.Terminal) -> None:
+        raw = (self.term.get_window_title() or "").strip()
+        self.title = raw if raw else "~"
+        self.pill_label.set_text(self.title)
+        self.window.refresh_titlebar()
+
+    def _on_child_exited(self, _term: Vte.Terminal, _status: int) -> None:
+        self.window.close_tab(self)
+
+    def _on_left_click(self, _gesture: Gtk.GestureClick, _n: int, x: float, y: float) -> None:
+        self.term.grab_focus()
+        state = _gesture.get_current_event_state()
+        if state & Gdk.ModifierType.CONTROL_MASK:
+            url = self.term.check_hyperlink_at(x, y)
+            if url:
+                subprocess.Popen(
+                    ["xdg-open", url],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+
+    def _on_right_click(self, _gesture: Gtk.GestureClick, _n: int, x: float, y: float) -> None:
+        menu = Gio.Menu()
+        menu.append("复制", "win.copy")
+        menu.append("粘贴", "win.paste")
+        menu.append("新建标签页", "win.new-tab")
+        menu.append("清屏", "win.clear")
+        menu.append("重置缩放", "win.zoom-reset")
+
+        pop = Gtk.PopoverMenu.new_from_model(menu)
+        pop.set_parent(self.term)
+        rect = Gdk.Rectangle()
+        rect.x = int(x)
+        rect.y = int(y)
+        rect.width = 1
+        rect.height = 1
+        pop.set_pointing_to(rect)
+        pop.connect("closed", lambda p: p.unparent())
+        pop.popup()
+
+    def _on_key_pressed(
+        self,
+        _ctrl: Gtk.EventControllerKey,
+        keyval: int,
+        _keycode: int,
+        state: Gdk.ModifierType,
+    ) -> bool:
+        mods = state & Gtk.accelerator_get_default_mod_mask()
+        ctrl = bool(mods & Gdk.ModifierType.CONTROL_MASK)
+        shift = bool(mods & Gdk.ModifierType.SHIFT_MASK)
+        alt = bool(mods & Gdk.ModifierType.ALT_MASK)
+
+        # Terminal-safe copy/paste (matches Hyprland Super+C -> Ctrl+Insert,
+        # Super+V -> Shift+Insert, plus standard Linux Ctrl+Shift+C/V)
+        if (ctrl and not shift and keyval == Gdk.KEY_Insert) or (
+            ctrl and shift and keyval in (Gdk.KEY_C, Gdk.KEY_c)
+        ):
+            if self.term.get_has_selection():
+                self.term.copy_clipboard_format(Vte.Format.TEXT)
+                return True
+            # When nothing is selected, only intercept Ctrl+Shift+C (not Ctrl+C)
+            return shift
+
+        if (shift and not ctrl and keyval == Gdk.KEY_Insert) or (
+            ctrl and shift and keyval in (Gdk.KEY_V, Gdk.KEY_v)
+        ):
+            self.term.paste_clipboard()
+            return True
+
+        # Tab management
+        if ctrl and shift and keyval in (Gdk.KEY_T, Gdk.KEY_t):
+            self.window.add_tab(self.current_cwd())
+            return True
+        if ctrl and shift and keyval in (Gdk.KEY_W, Gdk.KEY_w):
+            self.window.close_tab(self)
+            return True
+        if ctrl and shift and keyval in (Gdk.KEY_N, Gdk.KEY_n):
+            self.window.open_new_window(self.current_cwd())
+            return True
+        if ctrl and keyval == Gdk.KEY_Tab:
+            self.window.cycle_tab(1)
+            return True
+        if ctrl and keyval == Gdk.KEY_ISO_Left_Tab:
+            self.window.cycle_tab(-1)
+            return True
+        if alt and Gdk.KEY_1 <= keyval <= Gdk.KEY_9:
+            idx = keyval - Gdk.KEY_1
+            self.window.select_tab_index(idx)
+            return True
+
+        # Font zoom
+        if ctrl and keyval in (Gdk.KEY_plus, Gdk.KEY_equal, Gdk.KEY_KP_Add):
+            self.adjust_zoom(0.1)
+            return True
+        if ctrl and keyval in (Gdk.KEY_minus, Gdk.KEY_KP_Subtract):
+            self.adjust_zoom(-0.1)
+            return True
+        if ctrl and keyval in (Gdk.KEY_0, Gdk.KEY_KP_0):
+            self.reset_zoom()
+            return True
+
+        return False
+
+    def adjust_zoom(self, delta: float) -> None:
+        self.zoom_scale = max(0.6, min(2.4, round(self.zoom_scale + delta, 2)))
+        self.term.set_font_scale(self.zoom_scale)
+
+    def reset_zoom(self) -> None:
+        self.zoom_scale = 1.0
+        self.term.set_font_scale(1.0)
+
+
+class ClarityTermWindow(Adw.ApplicationWindow):
+    def __init__(
+        self,
+        app: "ClarityTermApp",
+        cwd: str,
+        command: Optional[List[str]] = None,
+    ) -> None:
+        super().__init__(application=app)
+        self.app = app
+        self.theme_name: str = read_clarity_theme()
+        self.kitty_cfg: Dict[str, object] = read_kitty_profile()
+        self.tabs: List[TerminalTab] = []
+        self.active_tab: Optional[TerminalTab] = None
+
+        self.set_title("Clarity Terminal")
+        self.set_default_size(1020, 620)
+        self.set_resizable(True)
+        self.add_css_class("clarity-window")
+
+        # Window actions for right-click popover
+        self._register_action("copy", self._act_copy)
+        self._register_action("paste", self._act_paste)
+        self._register_action("new-tab", lambda: self.add_tab(self._active_cwd()))
+        self._register_action("clear", self._act_clear)
+        self._register_action("zoom-reset", self._act_zoom_reset)
+
+        # ---- Root layout ---------------------------------------------------
+        root_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        root_box.add_css_class("clarity-root")
+
+        # Native Wayland WindowHandle titlebar (provides atomic drag + double-click
+        # maximize/restore with zero Hyprland decoration plugin involvement)
+        self.handle = Gtk.WindowHandle()
+        self.handle.add_css_class("clarity-titlebar")
+        self.handle.set_size_request(-1, 34)
+
+        bar_box = Gtk.CenterBox()
+        bar_box.set_hexpand(True)
+        bar_box.add_css_class("clarity-titlebar-inner")
+
+        # Left: macOS traffic lights
+        lights = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        lights.set_valign(Gtk.Align.CENTER)
+        lights.add_css_class("clarity-lights")
+
+        btn_close = Gtk.Button()
+        btn_close.set_size_request(12, 12)
+        btn_close.set_valign(Gtk.Align.CENTER)
+        btn_close.set_focusable(False)
+        btn_close.set_tooltip_text("关闭")
+        btn_close.add_css_class("clarity-dot")
+        btn_close.add_css_class("clarity-dot-close")
+        btn_close.connect("clicked", lambda _b: self.close())
+
+        btn_min = Gtk.Button()
+        btn_min.set_size_request(12, 12)
+        btn_min.set_valign(Gtk.Align.CENTER)
+        btn_min.set_focusable(False)
+        btn_min.set_tooltip_text("最小化")
+        btn_min.add_css_class("clarity-dot")
+        btn_min.add_css_class("clarity-dot-min")
+        btn_min.connect("clicked", lambda _b: self.minimize())
+
+        btn_max = Gtk.Button()
+        btn_max.set_size_request(12, 12)
+        btn_max.set_valign(Gtk.Align.CENTER)
+        btn_max.set_focusable(False)
+        btn_max.set_tooltip_text("最大化 / 还原")
+        btn_max.add_css_class("clarity-dot")
+        btn_max.add_css_class("clarity-dot-max")
+        btn_max.connect("clicked", lambda _b: self.toggle_maximize())
+
+        lights.append(btn_close)
+        lights.append(btn_min)
+        lights.append(btn_max)
+        bar_box.set_start_widget(lights)
+
+        # Center: single-tab title (+ SSH badge) OR multi-tab strip
+        center_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        center_box.set_valign(Gtk.Align.CENTER)
+
+        self.ssh_badge = Gtk.Label(label="SSH")
+        self.ssh_badge.add_css_class("clarity-ssh-badge")
+        self.ssh_badge.set_visible(False)
+        center_box.append(self.ssh_badge)
+
+        self.title_label = Gtk.Label(label="~")
+        self.title_label.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+        self.title_label.set_max_width_chars(56)
+        self.title_label.add_css_class("clarity-title")
+        center_box.append(self.title_label)
+
+        self.tab_strip = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.tab_strip.set_valign(Gtk.Align.CENTER)
+        self.tab_strip.set_visible(False)
+        center_box.append(self.tab_strip)
+
+        bar_box.set_center_widget(center_box)
+
+        # Right: "+" new tab button
+        right_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        right_box.set_valign(Gtk.Align.CENTER)
+        right_box.add_css_class("clarity-bar-right")
+
+        btn_new = Gtk.Button(label="+")
+        btn_new.set_focusable(False)
+        btn_new.set_tooltip_text("新建标签页 (Ctrl+Shift+T)")
+        btn_new.add_css_class("clarity-new-tab")
+        btn_new.connect("clicked", lambda _b: self.add_tab(self._active_cwd()))
+        right_box.append(btn_new)
+        bar_box.set_end_widget(right_box)
+
+        self.handle.set_child(bar_box)
+        root_box.append(self.handle)
+
+        # Stack holding terminal tabs
+        self.stack = Gtk.Stack()
+        self.stack.set_transition_type(Gtk.StackTransitionType.NONE)
+        self.stack.set_hexpand(True)
+        self.stack.set_vexpand(True)
+        root_box.append(self.stack)
+
+        self.set_content(root_box)
+
+        # Per-window active focus class for subtle inactive dimming
+        self.connect("notify::is-active", self._on_active_changed)
+
+        # CSS provider for dynamic Clarity theme sync
+        self.css_provider = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(),
+            self.css_provider,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+        )
+        self.apply_theme()
+
+        # Watch Clarity Shell settings.json & kitty.conf for live reload
+        self._monitors: List[Gio.FileMonitor] = []
+        self._setup_file_watch(SETTINGS_DIR, self._on_settings_fs_event)
+        self._setup_file_watch(KITTY_CONF.parent, self._on_kitty_fs_event)
+
+        # Initial tab
+        self.add_tab(cwd, command)
+
+    def _register_action(self, name: str, fn) -> None:
+        act = Gio.SimpleAction.new(name, None)
+        act.connect("activate", lambda _a, _p: fn())
+        self.add_action(act)
+
+    def _act_copy(self) -> None:
+        if self.active_tab and self.active_tab.term.get_has_selection():
+            self.active_tab.term.copy_clipboard_format(Vte.Format.TEXT)
+
+    def _act_paste(self) -> None:
+        if self.active_tab:
+            self.active_tab.term.paste_clipboard()
+
+    def _act_clear(self) -> None:
+        if self.active_tab:
+            self.active_tab.term.reset(True, True)
+
+    def _act_zoom_reset(self) -> None:
+        if self.active_tab:
+            self.active_tab.reset_zoom()
+
+    def _active_cwd(self) -> str:
+        if self.active_tab:
+            return self.active_tab.current_cwd()
+        return str(Path.home())
+
+    def toggle_maximize(self) -> None:
+        if self.is_maximized():
+            self.unmaximize()
+        else:
+            self.maximize()
+
+    def _on_active_changed(self, _win: Gtk.Window, _pspec: object) -> None:
+        if self.is_active():
+            self.remove_css_class("clarity-inactive")
+            if self.active_tab:
+                self.active_tab.term.grab_focus()
+        else:
+            self.add_css_class("clarity-inactive")
+
+    def _setup_file_watch(self, directory: Path, callback) -> None:
+        if not directory.is_dir():
+            return
+        try:
+            gfile = Gio.File.new_for_path(str(directory))
+            mon = gfile.monitor_directory(Gio.FileMonitorFlags.NONE, None)
+            mon.connect("changed", callback)
+            self._monitors.append(mon)
+        except Exception:
+            pass
+
+    def _on_settings_fs_event(self, _mon, file_obj, _other, event_type) -> None:
+        if not file_obj or file_obj.get_basename() != SETTINGS_FILE.name:
+            return
+        if event_type in (
+            Gio.FileMonitorEvent.CHANGED,
+            Gio.FileMonitorEvent.CHANGES_DONE_HINT,
+            Gio.FileMonitorEvent.CREATED,
+            Gio.FileMonitorEvent.MOVED_IN,
+        ):
+            GLib.idle_add(self._reload_theme)
+
+    def _on_kitty_fs_event(self, _mon, file_obj, _other, event_type) -> None:
+        if not file_obj or file_obj.get_basename() != KITTY_CONF.name:
+            return
+        if event_type in (
+            Gio.FileMonitorEvent.CHANGED,
+            Gio.FileMonitorEvent.CHANGES_DONE_HINT,
+            Gio.FileMonitorEvent.CREATED,
+            Gio.FileMonitorEvent.MOVED_IN,
+        ):
+            GLib.idle_add(self._reload_theme)
+
+    def _reload_theme(self) -> bool:
+        self.theme_name = read_clarity_theme()
+        self.kitty_cfg = read_kitty_profile()
+        self.apply_theme()
+        for tab in self.tabs:
+            tab.apply_style(self.theme_name, self.kitty_cfg)
+        return False
+
+    def apply_theme(self) -> None:
+        pal = CLARITY_THEMES.get(self.theme_name, CLARITY_THEMES["dark"])
+        bg_canvas = str(self.kitty_cfg.get("background") or pal["term_bg"])
+
+        sm = Adw.StyleManager.get_default()
+        sm.set_color_scheme(
+            Adw.ColorScheme.FORCE_DARK if pal["dark_scheme"] == "1" else Adw.ColorScheme.FORCE_LIGHT
+        )
+
+        css = f"""
+        window.clarity-window {{
+            background-color: {bg_canvas};
+            color: {pal['text']};
+        }}
+        .clarity-titlebar {{
+            background-color: {pal['bar_bg']};
+            border-bottom: 1px solid {pal['bar_border']};
+            padding: 0 12px;
+        }}
+        window.clarity-inactive .clarity-titlebar {{
+            background-color: {pal['bar_bg_inactive']};
+        }}
+        .clarity-lights {{
+            padding: 0 4px 0 2px;
+        }}
+        button.clarity-dot {{
+            min-width: 12px;
+            min-height: 12px;
+            padding: 0;
+            margin: 0;
+            border-radius: 999px;
+            border: none;
+            box-shadow: none;
+        }}
+        button.clarity-dot-close {{ background-color: #ff5f57; }}
+        button.clarity-dot-min   {{ background-color: #febc2e; }}
+        button.clarity-dot-max   {{ background-color: #28c840; }}
+        button.clarity-dot-close:hover {{ background-color: #ff736c; }}
+        button.clarity-dot-min:hover   {{ background-color: #ffca4d; }}
+        button.clarity-dot-max:hover   {{ background-color: #42db58; }}
+        window.clarity-inactive button.clarity-dot {{
+            background-color: {pal['dot_inactive']};
+        }}
+        window.clarity-inactive .clarity-lights:hover button.clarity-dot-close {{ background-color: #ff5f57; }}
+        window.clarity-inactive .clarity-lights:hover button.clarity-dot-min   {{ background-color: #febc2e; }}
+        window.clarity-inactive .clarity-lights:hover button.clarity-dot-max   {{ background-color: #28c840; }}
+
+        label.clarity-title {{
+            color: {pal['text']};
+            font-size: 12px;
+            font-weight: 500;
+        }}
+        window.clarity-inactive label.clarity-title {{
+            color: {pal['text_muted']};
+        }}
+        label.clarity-ssh-badge {{
+            background-color: {pal['accent_soft']};
+            color: {pal['accent']};
+            border-radius: 5px;
+            padding: 1px 6px;
+            font-size: 10px;
+            font-weight: 700;
+        }}
+        .clarity-tab-pill {{
+            background-color: {pal['tab_bg']};
+            border-radius: 7px;
+            padding: 2px 6px 2px 10px;
+            min-height: 22px;
+        }}
+        .clarity-tab-pill.active {{
+            background-color: {pal['tab_active_bg']};
+        }}
+        label.clarity-tab-label {{
+            color: {pal['text_muted']};
+            font-size: 11.5px;
+            font-weight: 500;
+        }}
+        .clarity-tab-pill.active label.clarity-tab-label {{
+            color: {pal['text']};
+            font-weight: 600;
+        }}
+        button.clarity-tab-close {{
+            min-width: 16px;
+            min-height: 16px;
+            padding: 0;
+            border: none;
+            box-shadow: none;
+            background: transparent;
+            color: {pal['text_muted']};
+            border-radius: 4px;
+            font-size: 12px;
+        }}
+        button.clarity-tab-close:hover {{
+            background-color: {pal['btn_hover']};
+            color: {pal['text']};
+        }}
+        button.clarity-new-tab {{
+            min-width: 24px;
+            min-height: 24px;
+            padding: 0;
+            border: none;
+            box-shadow: none;
+            background: transparent;
+            color: {pal['text_muted']};
+            border-radius: 6px;
+            font-size: 15px;
+            font-weight: 500;
+        }}
+        button.clarity-new-tab:hover {{
+            background-color: {pal['btn_hover']};
+            color: {pal['text']};
+        }}
+        .clarity-term-canvas {{
+            background-color: {bg_canvas};
+        }}
+        .clarity-scroller, .clarity-scroller viewport, .clarity-vte {{
+            background-color: transparent;
+        }}
+        .clarity-vte {{
+            padding: 6px 10px 8px 10px;
+        }}
+        """
+        self.css_provider.load_from_string(css)
+
+    def add_tab(self, cwd: str, command: Optional[List[str]] = None) -> TerminalTab:
+        tab = TerminalTab(self, cwd=cwd, command=command)
+        self.tabs.append(tab)
+        self.stack.add_child(tab.overlay)
+        self.tab_strip.append(tab.pill)
+        self.select_tab(tab)
+        return tab
+
+    def select_tab(self, tab: TerminalTab) -> None:
+        if tab not in self.tabs:
+            return
+        self.active_tab = tab
+        self.stack.set_visible_child(tab.overlay)
+        for t in self.tabs:
+            if t is tab:
+                t.pill.add_css_class("active")
+            else:
+                t.pill.remove_css_class("active")
+        self.refresh_titlebar()
+        GLib.idle_add(lambda: (tab.term.grab_focus(), False)[1])
+
+    def select_tab_index(self, idx: int) -> None:
+        if 0 <= idx < len(self.tabs):
+            self.select_tab(self.tabs[idx])
+
+    def cycle_tab(self, delta: int) -> None:
+        if len(self.tabs) < 2 or self.active_tab is None:
+            return
+        i = self.tabs.index(self.active_tab)
+        self.select_tab(self.tabs[(i + delta) % len(self.tabs)])
+
+    def close_tab(self, tab: TerminalTab) -> None:
+        if tab not in self.tabs:
+            return
+        idx = self.tabs.index(tab)
+        self.tabs.remove(tab)
+        self.stack.remove(tab.overlay)
+        self.tab_strip.remove(tab.pill)
+        if not self.tabs:
+            self.close()
+            return
+        next_idx = min(idx, len(self.tabs) - 1)
+        self.select_tab(self.tabs[next_idx])
+
+    def refresh_titlebar(self) -> None:
+        multi = len(self.tabs) > 1
+        self.tab_strip.set_visible(multi)
+        self.title_label.set_visible(not multi)
+        active_title = self.active_tab.title if self.active_tab else "~"
+        self.title_label.set_text(active_title)
+        self.set_title(active_title)
+        self.ssh_badge.set_visible(is_ssh_title(active_title))
+
+    def open_new_window(self, cwd: str) -> None:
+        subprocess.Popen(
+            [sys.argv[0], "--working-directory", cwd],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+
+
+class ClarityTermApp(Adw.Application):
+    def __init__(self, cwd: str, command: Optional[List[str]]) -> None:
+        super().__init__(
+            application_id=APP_ID,
+            flags=Gio.ApplicationFlags.NON_UNIQUE,
+        )
+        self.initial_cwd = cwd
+        self.initial_command = command
+
+    def do_activate(self) -> None:
+        win = ClarityTermWindow(self, cwd=self.initial_cwd, command=self.initial_command)
+        win.present()
+
+
+def parse_args(argv: List[str]) -> argparse.Namespace:
+    p = argparse.ArgumentParser(prog="clarity-term", description="Clarity Shell native terminal")
+    p.add_argument("-d", "--working-directory", default=os.getcwd(), help="Initial working directory")
+    p.add_argument("-e", "--command", nargs=argparse.REMAINDER, default=None, help="Command to run")
+    return p.parse_args(argv)
+
+
+def main() -> int:
+    args = parse_args(sys.argv[1:])
+    cmd = args.command if (args.command and len(args.command) > 0) else None
+    app = ClarityTermApp(cwd=args.working_directory, command=cmd)
+    return app.run([])
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -209,6 +209,70 @@ namespace Clarity::Snap {
         return true;
     }
 
+    // Windows 11-style directional Aero Snap state machine (Win + Arrow):
+    //   left:  RIGHT/TR/BR -> restore; NONE/MAX/TL/BL/LEFT -> LEFT
+    //   right: LEFT/TL/BL  -> restore; NONE/MAX/TR/BR/RIGHT -> RIGHT
+    //   up:    LEFT->TL, RIGHT->TR, BL->LEFT, BR->RIGHT, NONE/TL/TR/MAX->MAX
+    //   down:  MAX->restore, TL->LEFT, TR->RIGHT, LEFT->BL, RIGHT->BR,
+    //          BL/BR->restore, NONE->minimize
+    bool snapStep(PHLWINDOW win, std::string_view dir) {
+        if (!WM::isManagedWindow(win))
+            return false;
+        auto* entry = WM::ensureEntry(win);
+        if (!entry)
+            return false;
+
+        const eSnapZone cur = entry->maximized ? eSnapZone::MAXIMIZE : entry->snappedZone;
+
+        if (dir == "left" || dir == "l") {
+            switch (cur) {
+                case eSnapZone::RIGHT:
+                case eSnapZone::TOP_RIGHT:
+                case eSnapZone::BOTTOM_RIGHT:
+                    return snapWindow(win, eSnapZone::NONE);
+                default:
+                    return snapWindow(win, eSnapZone::LEFT);
+            }
+        }
+
+        if (dir == "right" || dir == "r") {
+            switch (cur) {
+                case eSnapZone::LEFT:
+                case eSnapZone::TOP_LEFT:
+                case eSnapZone::BOTTOM_LEFT:
+                    return snapWindow(win, eSnapZone::NONE);
+                default:
+                    return snapWindow(win, eSnapZone::RIGHT);
+            }
+        }
+
+        if (dir == "up" || dir == "u") {
+            switch (cur) {
+                case eSnapZone::LEFT:         return snapWindow(win, eSnapZone::TOP_LEFT);
+                case eSnapZone::RIGHT:        return snapWindow(win, eSnapZone::TOP_RIGHT);
+                case eSnapZone::BOTTOM_LEFT:  return snapWindow(win, eSnapZone::LEFT);
+                case eSnapZone::BOTTOM_RIGHT: return snapWindow(win, eSnapZone::RIGHT);
+                default:                      return snapWindow(win, eSnapZone::MAXIMIZE);
+            }
+        }
+
+        if (dir == "down" || dir == "d") {
+            switch (cur) {
+                case eSnapZone::MAXIMIZE:     return snapWindow(win, eSnapZone::NONE);
+                case eSnapZone::TOP_LEFT:     return snapWindow(win, eSnapZone::LEFT);
+                case eSnapZone::TOP_RIGHT:    return snapWindow(win, eSnapZone::RIGHT);
+                case eSnapZone::LEFT:         return snapWindow(win, eSnapZone::BOTTOM_LEFT);
+                case eSnapZone::RIGHT:        return snapWindow(win, eSnapZone::BOTTOM_RIGHT);
+                case eSnapZone::BOTTOM_LEFT:
+                case eSnapZone::BOTTOM_RIGHT: return snapWindow(win, eSnapZone::NONE);
+                case eSnapZone::NONE:
+                default:                      return WM::minimize(win);
+            }
+        }
+
+        return false;
+    }
+
     void commitPreviewOnDragEnd() {
         const eSnapZone zone = g_state.snap.zone;
         auto            win  = g_state.snap.window.lock();

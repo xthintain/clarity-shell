@@ -15,6 +15,7 @@ namespace Clarity::Snap {
     void      renderPreview(const Event::SRenderStageEvent& ev);
 
     bool      snapWindow(PHLWINDOW win, eSnapZone zone);
+    bool      snapStep(PHLWINDOW win, std::string_view dir);
     eSnapZone parseZoneName(std::string_view name);
 
 } // namespace Clarity::Snap

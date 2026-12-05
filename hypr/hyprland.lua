@@ -6,7 +6,7 @@
 -- Mac keyboard: keep "SUPER" (⌘). Standard PC keyboard: switch to "ALT" if desired.
 local cmd      = "SUPER"
 local home     = os.getenv("HOME") or ""
-local terminal = "kitty"
+local terminal = (home ~= "") and (home .. "/.local/bin/clarity-term") or "clarity-term"
 local launcher = "vicinae toggle"
 local files    = "thunar"
 
@@ -187,7 +187,10 @@ hl.animation({ leaf = "borderangle",   enabled = true, speed = 8.0,  bezier = "m
 hl.animation({ leaf = "fade",          enabled = true, speed = 3.5,  bezier = "mac_ease" })
 hl.animation({ leaf = "fadeIn",        enabled = true, speed = 3.5,  bezier = "mac_ease" })
 hl.animation({ leaf = "fadeOut",       enabled = true, speed = 3.5,  bezier = "mac_ease" })
-hl.animation({ leaf = "workspaces",    enabled = true, speed = 4.5,  bezier = "mac_ease",   style = "slidefade 18%" })
+-- Use clean opaque `slide` (not `slidefade`): `slidefade` temporarily lowers
+-- every window's alpha < 1.0 during the transition, triggering full-screen
+-- multi-pass Kawase blur on all windows simultaneously when blur.xray = false.
+hl.animation({ leaf = "workspaces",    enabled = true, speed = 3.2,  bezier = "mac_ease",   style = "slide" })
 hl.animation({ leaf = "layers",        enabled = true, speed = 3.2,  spring = "mac_spring", style = "slide" })
 hl.animation({ leaf = "layersIn",      enabled = true, speed = 3.2,  spring = "mac_spring", style = "slide" })
 hl.animation({ leaf = "layersOut",     enabled = true, speed = 3.0,  bezier = "mac_ease",   style = "slide" })
@@ -249,7 +252,18 @@ hl.window_rule({
     rounding = 0,
 })
 
--- 2. Terminals (kitty / ghostty / foot / Alacritty):
+-- 2. Dedicated Clarity Terminal (native GTK4+VTE4 Wayland CSD — zero flicker)
+hl.window_rule({
+    name = "clarity-term-default",
+    match = { class = "^io\\.clarity\\.Terminal$" },
+    float = true,
+    size = { "monitor_w * 0.56", "monitor_h * 0.60" },
+    center = true,
+    fullscreen_state = "0 0",
+    persistent_size = false,
+})
+
+-- 2b. Legacy/external terminals (kitty / ghostty / foot / Alacritty):
 --    Fixes kitty always opening maximized by forcing fullscreen_state = "0 0",
 --    disabling persistent_size, and assigning a crisp centered 54% x 58% default size.
 hl.window_rule({
@@ -300,7 +314,7 @@ hl.layer_rule({
 -- so the compositor's layer animation is the only thing left that slides.
 hl.layer_rule({
     name = "clarity-menus-no-anim",
-    match = { namespace = "^clarity-(tray-menu|tray-submenu|tray-popup|dock-menu)$" },
+    match = { namespace = "^clarity-(tray-menu|tray-submenu|tray-popup|dock-menu|dock-preview)$" },
     no_anim = true,
 })
 
@@ -393,7 +407,23 @@ hl.bind("CTRL + " .. cmd .. " + SHIFT + F", hl.dsp.window.fullscreen({ mode = "f
     description = "True Fullscreen",
 })
 
--- ⌘ + Option + Arrow : Native Aero Snap (left / right / maximize / restore)
+-- ⌘ + Arrow : Windows-style Aero Snap state machine (left/right split,
+-- quarter snap on left/right + up/down, maximize on up, restore/minimize on down)
+local function bind_snap_step(key, fn_name, dir, desc)
+    hl.bind(cmd .. " + " .. key, function()
+        if hl.plugin and hl.plugin.clarity and hl.plugin.clarity[fn_name] then
+            pcall(hl.plugin.clarity[fn_name])
+        else
+            hl.dispatch(hl.dsp.exec_cmd("hyprctl clarity snap step " .. dir))
+        end
+    end, { description = desc })
+end
+bind_snap_step("Left",  "snap_left",  "left",  "Snap window left / restore from right")
+bind_snap_step("Right", "snap_right", "right", "Snap window right / restore from left")
+bind_snap_step("Up",    "snap_up",    "up",    "Maximize or quarter-snap up")
+bind_snap_step("Down",  "snap_down",  "down",  "Quarter-snap down, restore, or minimize")
+
+-- ⌘ + Option + Arrow : Direct Aero Snap (left / right / maximize / restore)
 hl.bind(cmd .. " + ALT + Left",  hl.dsp.exec_cmd("hyprctl clarity snap left"),    { description = "Snap window left half" })
 hl.bind(cmd .. " + ALT + Right", hl.dsp.exec_cmd("hyprctl clarity snap right"),   { description = "Snap window right half" })
 hl.bind(cmd .. " + ALT + Up",    hl.dsp.exec_cmd("hyprctl clarity snap top"),     { description = "Snap window maximized" })

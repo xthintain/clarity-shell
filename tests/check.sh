@@ -69,6 +69,7 @@ echo "4. Syntax"
 if bash -n "$ROOT/install.sh"; then pass "install.sh (bash -n)"; else fail "install.sh syntax"; fi
 if bash -n "$ROOT/scripts/clarity-wm-ensure.sh"; then pass "clarity-wm-ensure.sh (bash -n)"; else fail "clarity-wm-ensure.sh syntax"; fi
 if sh -n "$ROOT/hypr/scripts/touchpad-toggle.sh"; then pass "touchpad-toggle.sh (sh -n)"; else fail "touchpad-toggle.sh syntax"; fi
+if python3 -m py_compile "$ROOT/apps/clarity-term/clarity-term" 2>/dev/null; then pass "clarity-term (python3 py_compile)"; else fail "clarity-term syntax"; fi
 if [[ -f "$ROOT/hyprpm.toml" && -f "$ROOT/plugins/clarity-wm/Makefile" ]]; then
     pass "clarity-wm hyprpm manifest & plugin Makefile present"
 else

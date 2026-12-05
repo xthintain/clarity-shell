@@ -29,8 +29,8 @@ Item {
           match: ["firefox", "org.mozilla.firefox"] },
         { name: "Cursor",   cmd: "cursor",  icon: "co.anysphere.cursor",
           match: ["cursor", "co.anysphere.cursor"] },
-        { name: "Terminal", cmd: "kitty",   icon: "kitty",
-          match: ["kitty", "foot", "alacritty", "com.mitchellh.ghostty"] }
+        { name: "Terminal", cmd: "clarity-term", icon: "utilities-terminal",
+          match: ["io.clarity.terminal", "clarity-term", "kitty", "foot", "alacritty", "com.mitchellh.ghostty"] }
     ]
 
     // Screen object from the Dock instance that triggered the active hover
@@ -516,6 +516,7 @@ Item {
     // Falls back gracefully to `hyprctl clients -j` if clarity-wm.so is not loaded.
     property var minimizedClients: []
     property var allClients: []
+    property string _allClientsJson: ""
     property string _minimizedJson: ""
     property bool _clientsLoaded: false
     property bool _clarityWmAvailable: false
@@ -596,7 +597,11 @@ Item {
                 addrs[a] = true;
         }
         root._clientsLoaded = true;
-        root.allClients = allList;
+        var allJson = JSON.stringify(allList);
+        if (allJson !== root._allClientsJson) {
+            root._allClientsJson = allJson;
+            root.allClients = allList;
+        }
         var s = JSON.stringify(out);
         if (s !== root._minimizedJson) {
             root._minimizedJson = s;
@@ -644,7 +649,11 @@ Item {
             });
         }
         root._clientsLoaded = true;
-        root.allClients = allList;
+        var allJson = JSON.stringify(allList);
+        if (allJson !== root._allClientsJson) {
+            root._allClientsJson = allJson;
+            root.allClients = allList;
+        }
         if (root._minimizedJson !== "[]") {
             root._minimizedJson = "[]";
             root.minimizedClients = [];
@@ -681,22 +690,33 @@ Item {
                     || name === "closewindow"
                     || name === "destroywindow"
                     || name === "movewindow"
-                    || name === "movewindowv2"
-                    || name === "activewindow"
+                    || name === "movewindowv2") {
+                minRefreshTimer.restart();
+            } else if (name === "activewindow"
                     || name === "activewindowv2"
                     || name === "windowtitlev2") {
-                minRefreshTimer.restart();
+                // Defer non-structural focus/title refreshes until after the
+                // workspace slide animation settles so we don't spawn hyprctl
+                // mid-frame.
+                settledRefreshTimer.restart();
             }
         }
         function onFocusedWorkspaceChanged() {
             root.syncPreview();
-            minRefreshTimer.restart();
+            settledRefreshTimer.restart();
         }
     }
 
     Timer {
         id: minRefreshTimer
         interval: 35
+        repeat: false
+        onTriggered: root.refreshMinimized()
+    }
+
+    Timer {
+        id: settledRefreshTimer
+        interval: 260
         repeat: false
         onTriggered: root.refreshMinimized()
     }
@@ -1292,6 +1312,7 @@ Item {
                 nextAll.push(c);
             }
         }
+        root._allClientsJson = JSON.stringify(nextAll);
         root.allClients = nextAll;
 
         var nextMin = [];
@@ -1355,6 +1376,7 @@ Item {
                 });
             }
         }
+        root._allClientsJson = JSON.stringify(nextAll);
         root.allClients = nextAll;
 
         var kept = [];
@@ -1550,7 +1572,8 @@ Item {
             }
         }
 
-        // Cross-workspace click: switch workspace only, never mix layers or
+        // Cross-workspace click: switch workspace directly over Hyprland's
+        // native UNIX IPC socket (zero fork/exec latency), never mix layers or
         // trigger minimize/restore UI during the switch.
         if (onCurVisible.length === 0 && onCurMin.length === 0
                 && !root._wasJustMinimized(app, curWs)
@@ -1558,8 +1581,7 @@ Item {
             var targetWs = otherVisible.length > 0 ? Number(otherVisible[0].workspaceId) : Number(otherMin[0].origWs);
             if (isNaN(targetWs) || targetWs <= 0)
                 return false;
-            root._enqueueHypr(["hyprctl", "dispatch",
-                "hl.dsp.focus({workspace = \"" + targetWs + "\"})"]);
+            Hyprland.dispatch("hl.dsp.focus({workspace = \"" + targetWs + "\"})");
             return true;
         }
 

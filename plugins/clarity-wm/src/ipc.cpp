@@ -145,6 +145,12 @@ namespace Clarity::IPCBridge {
                     Snap::clearPreview();
                     return {"ok"};
                 }
+                if (tokens[2] == "step") {
+                    if (tokens.size() < 4)
+                        return {"error: usage clarity snap step <left|right|up|down> [addr]"};
+                    auto win = WM::findWindowByAddr(tokens.size() >= 5 ? tokens[4] : "active");
+                    return {Snap::snapStep(win, tokens[3]) ? "ok" : "noop"};
+                }
                 auto            win  = WM::findWindowByAddr(tokens.size() >= 4 ? tokens[3] : "active");
                 const eSnapZone zone = (tokens[2] == "restore" || tokens[2] == "none") ? eSnapZone::NONE : Snap::parseZoneName(tokens[2]);
                 return {Snap::snapWindow(win, zone) ? "ok" : "noop"};
@@ -236,9 +242,23 @@ namespace Clarity::IPCBridge {
             auto tokens = splitWhitespace(arg);
             if (tokens.empty())
                 return {};
+            if (tokens[0] == "step" && tokens.size() >= 2) {
+                auto win = WM::findWindowByAddr(tokens.size() >= 3 ? tokens[2] : "active");
+                Snap::snapStep(win, tokens[1]);
+                return {};
+            }
             auto            win  = WM::findWindowByAddr(tokens.size() >= 2 ? tokens[1] : "active");
             const eSnapZone zone = (tokens[0] == "restore" || tokens[0] == "none") ? eSnapZone::NONE : Snap::parseZoneName(tokens[0]);
             Snap::snapWindow(win, zone);
+            return {};
+        });
+
+        HyprlandAPI::addDispatcherV2(g_state.handle, "clarity:snap-step", [](std::string arg) -> SDispatchResult {
+            auto tokens = splitWhitespace(arg);
+            if (tokens.empty())
+                return {};
+            auto win = WM::findWindowByAddr(tokens.size() >= 2 ? tokens[1] : "active");
+            Snap::snapStep(win, tokens[0]);
             return {};
         });
 
@@ -256,6 +276,26 @@ namespace Clarity::IPCBridge {
             WM::toggleMaximize(Compat::activeWindow());
             return 0;
         });
+
+        HyprlandAPI::addLuaFunction(g_state.handle, "clarity", "snap_left", [](lua_State*) -> int {
+            Snap::snapStep(Compat::activeWindow(), "left");
+            return 0;
+        });
+
+        HyprlandAPI::addLuaFunction(g_state.handle, "clarity", "snap_right", [](lua_State*) -> int {
+            Snap::snapStep(Compat::activeWindow(), "right");
+            return 0;
+        });
+
+        HyprlandAPI::addLuaFunction(g_state.handle, "clarity", "snap_up", [](lua_State*) -> int {
+            Snap::snapStep(Compat::activeWindow(), "up");
+            return 0;
+        });
+
+        HyprlandAPI::addLuaFunction(g_state.handle, "clarity", "snap_down", [](lua_State*) -> int {
+            Snap::snapStep(Compat::activeWindow(), "down");
+            return 0;
+        });
     }
 
     void unregisterAll() {
@@ -269,10 +309,15 @@ namespace Clarity::IPCBridge {
         HyprlandAPI::removeDispatcher(g_state.handle, "clarity:restore-last");
         HyprlandAPI::removeDispatcher(g_state.handle, "clarity:maximize");
         HyprlandAPI::removeDispatcher(g_state.handle, "clarity:snap");
+        HyprlandAPI::removeDispatcher(g_state.handle, "clarity:snap-step");
 
         HyprlandAPI::removeLuaFunction(g_state.handle, "clarity", "minimize");
         HyprlandAPI::removeLuaFunction(g_state.handle, "clarity", "restore_last");
         HyprlandAPI::removeLuaFunction(g_state.handle, "clarity", "maximize");
+        HyprlandAPI::removeLuaFunction(g_state.handle, "clarity", "snap_left");
+        HyprlandAPI::removeLuaFunction(g_state.handle, "clarity", "snap_right");
+        HyprlandAPI::removeLuaFunction(g_state.handle, "clarity", "snap_up");
+        HyprlandAPI::removeLuaFunction(g_state.handle, "clarity", "snap_down");
     }
 
 } // namespace Clarity::IPCBridge

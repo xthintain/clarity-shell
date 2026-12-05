@@ -375,7 +375,7 @@ arch_packages() {
     local pkgs=(
         hyprland hyprpm hyprpaper hyprlock hyprsunset hyprland-guiutils
         quickshell
-        kitty thunar
+        kitty thunar gtk4 libadwaita vte4 python-gobject
         grim wl-clipboard cliphist imagemagick libnotify
         jq brightnessctl curl
         pipewire pipewire-pulse wireplumber
@@ -396,7 +396,7 @@ fedora_packages() {
     local pkgs=(
         hyprland hyprland-devel hyprpaper hyprlock hyprsunset hyprland-guiutils
         quickshell
-        kitty Thunar
+        kitty Thunar gtk4 libadwaita vte291-gtk4 python3-gobject
         grim wl-clipboard cliphist ImageMagick libnotify
         jq brightnessctl curl dbus-tools
         pipewire pipewire-pulseaudio wireplumber
@@ -848,6 +848,18 @@ install_wm_rebuild_hooks() {
 # ---------------------------------------------------------------------------
 HYPR_DIR="$HOME/.config/hypr"
 QS_DIR="$HOME/.config/quickshell/clarity-shell"
+
+deploy_clarity_term() {
+    local bin_src="$SCRIPT_DIR/apps/clarity-term/clarity-term"
+    local desk_src="$SCRIPT_DIR/apps/clarity-term/io.clarity.Terminal.desktop"
+    [[ -f "$bin_src" ]] || return
+    log "Installing Clarity Terminal to $HOME/.local/bin/clarity-term"
+    run mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications"
+    run install -Dm755 "$bin_src" "$HOME/.local/bin/clarity-term"
+    if [[ -f "$desk_src" ]]; then
+        run install -Dm644 "$desk_src" "$HOME/.local/share/applications/io.clarity.Terminal.desktop"
+    fi
+}
 
 deploy_hypr() {
     log "Deploying Hyprland configuration to $HYPR_DIR"
@@ -1418,6 +1430,7 @@ main() {
 
     deploy_hypr
     deploy_quickshell
+    deploy_clarity_term
     if [[ "$USER_ONLY" != "true" ]]; then
         deploy_keyd
         deploy_udev_rule

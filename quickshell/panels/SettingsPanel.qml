@@ -1194,6 +1194,7 @@ PanelWindow {
                                         ["⌘ Tab / ⌘ ⇧ Tab", "窗口切换器"],
                                         ["⌃ ← / ⌃ →", "上一个 / 下一个工作区"],
                                         ["⌘ 1–4", "切换到工作区 1–4"],
+                                        ["⌘ ← / → / ↑ / ↓", "左右分屏 / 四分屏 / 最大化 / 还原"],
                                         ["⌃ ⌘ F", "最大化（保留 Dock）"],
                                         ["⌃ ⌘ ⇧ F", "真全屏"],
                                         ["⌘ ⇧ 3 / ⌘ ⇧ 4", "全屏截图 / 区域截图"],
@@ -1209,7 +1210,7 @@ PanelWindow {
                                         title: modelData[0]
                                         monoTitle: true
                                         valueText: modelData[1]
-                                        divider: index < 15
+                                        divider: index < 16
                                     }
                                 }
                             }
