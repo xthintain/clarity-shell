@@ -545,11 +545,13 @@ Item {
             var appId = String(rawId || "").trim();
             if (appId === "")
                 return;
+            var key = appId.toLowerCase();
+            if (key === "fcitx" || key === "fcitx5" || key === "ibus-ui-gtk3")
+                return;
             for (var p = 0; p < pinned.length; p++) {
                 if (root._matches(appId, pinned[p]))
                     return;
             }
-            var key = appId.toLowerCase();
             if (byKey[key])
                 return;
             byKey[key] = root._dynamicEntry(appId);

@@ -878,9 +878,10 @@ retire_legacy_services() {
 
     local unit
     for unit in waybar.service hypridle.service swaync.service dunst.service mako.service; do
-        if systemctl --user is-enabled "$unit" >/dev/null 2>&1; then
-            log "Disabling user unit ${unit}"
-            try systemctl --user disable --now "$unit"
+        if systemctl --user list-unit-files "$unit" >/dev/null 2>&1 \
+                && systemctl --user list-unit-files "$unit" 2>/dev/null | grep -q "^${unit}[[:space:]]"; then
+            log "Masking legacy user unit ${unit} (blocks D-Bus auto-activation)"
+            try systemctl --user mask --now "$unit"
         fi
     done
 }

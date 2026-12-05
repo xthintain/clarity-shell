@@ -20,15 +20,15 @@ hl.monitor({
 
 -- --- Autostart (true exec-once semantics via hyprland.start; won't re-run on reload) ---
 hl.on("hyprland.start", function()
-    hl.exec_cmd("quickshell -p " .. home .. "/.config/quickshell/clarity-shell/shell.qml")
+    -- Propagate WAYLAND_DISPLAY / XDG_CURRENT_DESKTOP into systemd/D-Bus BEFORE
+    -- launching quickshell; otherwise Qt's synchronous portal lookup hits a 25s
+    -- D-Bus timeout and delays the Dock at login.
+    hl.exec_cmd("sh -c 'dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP HYPRLAND_INSTANCE_SIGNATURE; exec quickshell -p \"" .. home .. "/.config/quickshell/clarity-shell/shell.qml\"'")
     hl.exec_cmd("hyprpaper")
-    hl.exec_cmd("hyprpm reload -n")
-    -- Honors xdg_toplevel.set_minimized (CSD minimize buttons): parks the
-    -- window on special:minimized, where the dock shows a restore chip.
-    -- install.sh builds this from hypr/clarity-minimize-plugin/ and installs
-    -- it here. Rebuild after a Hyprland upgrade (the plugin refuses to load
-    -- when built against different headers).
-    hl.exec_cmd("hyprctl plugin load " .. home .. "/.local/lib/clarity-minimize.so >/dev/null 2>&1")
+    -- Run hyprpm reload strictly before loading clarity-minimize.so: hyprpm
+    -- unloads plugins it does not manage, so running both in parallel raced
+    -- and could unload clarity-minimize at boot.
+    hl.exec_cmd("sh -c 'hyprpm reload -n >/dev/null 2>&1 || true; hyprctl plugin load \"" .. home .. "/.local/lib/clarity-minimize.so\" >/dev/null 2>&1 || true'")
     hl.exec_cmd("wl-paste --type text --watch cliphist store")
     -- Input method: the fcitx5 XDG autostart entry is honoured by some
     -- sessions but not by Hyprland, so start it explicitly here.
@@ -36,7 +36,6 @@ hl.on("hyprland.start", function()
     -- Snipaste republishes its own clipboard image; the user service restarts
     -- itself, this only makes sure it is up after login. Optional.
     hl.exec_cmd("systemctl --user start --no-block snipaste-clipboard.service 2>/dev/null || true")
-    hl.exec_cmd("dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP")
 end)
 
 -- --- Environment ------------------------------------------------------------
@@ -95,7 +94,7 @@ hl.config({
             xray = true,
             vibrancy = 0.20,
             noise = 0.015,
-            popups = true,
+            popups = false,
             popups_ignorealpha = 0.25,
         },
     },
@@ -169,16 +168,32 @@ hl.animation({ leaf = "zoomFactor",    enabled = true, speed = 6.0,  bezier = "m
 -- IMPORTANT: Intentionally NO `suppress_event = "maximize"` so CSD □ works!
 -- ============================================================================
 -- 1. Global floating default size & centered placement (responsive to any monitor!)
+--    Excludes IME candidate popups (fcitx/ibus) and empty-class XWayland popups
+--    so tiny input-method windows are never stretched to 72% x 78%.
 --    max_size reserves 72px vertically so floating windows never hide under the bottom Dock.
 hl.window_rule({
     name = "clarity-floating-first",
-    match = { class = ".*" },
+    match = { class = "negative:^(fcitx|fcitx5|ibus-ui-gtk3|)$" },
     float = true,
     size = { "monitor_w * 0.72", "monitor_h * 0.78" },
     min_size = { 420, 300 },
     max_size = { "monitor_w - 24", "monitor_h - 72" },
     center = true,
     persistent_size = true,
+})
+
+-- IME candidate popups (fcitx5 / ibus): preserve natural size & cursor anchor,
+-- disable blur/shadow/rounding/animation/border, and never steal focus.
+hl.window_rule({
+    name = "clarity-ime-popup",
+    match = { class = "^(fcitx|fcitx5|ibus-ui-gtk3)$" },
+    float = true,
+    no_blur = true,
+    no_shadow = true,
+    no_anim = true,
+    no_focus = true,
+    border_size = 0,
+    rounding = 0,
 })
 
 -- 2. Terminals (kitty / ghostty / foot / Alacritty):
@@ -212,13 +227,20 @@ hl.window_rule({
 -- occlusion from other windows on the same workspace, and calling alter_zorder
 -- ("top") on every activation keeps the active window reliably on top.
 -- ============================================================================
+local function is_ignored_popup(w)
+    if not w then return true end
+    local cls = w.class or ""
+    if cls == "" then return true end
+    return cls == "fcitx" or cls == "fcitx5" or cls == "ibus-ui-gtk3"
+end
+
 local function ensure_window_floating(w)
-    if not w or w.floating or w.fullscreen ~= 0 then return end
+    if is_ignored_popup(w) or w.floating or w.fullscreen ~= 0 then return end
     hl.dispatch(hl.dsp.window.float({ mode = "float", window = w }))
 end
 
 local function raise_active_window(w)
-    if not w then return end
+    if is_ignored_popup(w) then return end
     ensure_window_floating(w)
     local ws = w.workspace
     if ws and not ws.special then
@@ -305,7 +327,7 @@ local function size_memory_monitor(name)
 end
 
 local function size_memory_capture(w)
-    if not w or not w.class or w.class == "" or not w.floating then return end
+    if is_ignored_popup(w) or not w.floating then return end
     -- Maximized/fullscreen geometry is not the size the user picked for the app.
     if w.fullscreen ~= 0 or w.pinned then return end
     local e   = { w = w.size.x, h = w.size.y }
@@ -342,7 +364,7 @@ end, { timeout = 15000, type = "repeat" })
 
 hl.on("window.open", function(w)
     pcall(function()
-        if not w or not w.class or w.class == "" then return end
+        if is_ignored_popup(w) then return end
         ensure_window_floating(w)
         local e = size_memory[w.class]
         if e then
