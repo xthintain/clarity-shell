@@ -62,6 +62,9 @@ for c in hyprctl hyprpm hyprpaper hyprlock hyprsunset kitty thunar grim wl-copy 
     fi
 done
 
+UT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/clarity-check-ut.XXXXXX")"
+trap '[[ -n "${UT_DIR:-}" && -d "$UT_DIR" ]] && rm -rf -- "$UT_DIR"' EXIT
+
 echo "4. Syntax"
 if bash -n "$ROOT/install.sh"; then pass "install.sh (bash -n)"; else fail "install.sh syntax"; fi
 if sh -n "$ROOT/hypr/scripts/touchpad-toggle.sh"; then pass "touchpad-toggle.sh (sh -n)"; else fail "touchpad-toggle.sh syntax"; fi
@@ -69,6 +72,47 @@ if command -v luac >/dev/null 2>&1; then
     if luac -p "$ROOT/hypr/hyprland.lua"; then pass "hyprland.lua (luac -p)"; else fail "hyprland.lua syntax"; fi
 else
     skip "luac not installed"
+fi
+if command -v lua >/dev/null 2>&1; then
+    if CLARITY_LUA="$ROOT/hypr/hyprland.lua" \
+       CLARITY_OUTER="$UT_DIR/start-outer.sh" \
+       CLARITY_INNER="$UT_DIR/start-inner.sh" \
+       lua -e '
+        local start_cb, exec_arg
+        local noop = function() end
+        local dsp_mt = { __index = function() return function() return {} end end }
+        local dsp = setmetatable({ window = setmetatable({}, dsp_mt), workspace = setmetatable({}, dsp_mt) }, dsp_mt)
+        hl = {
+            monitor = noop, env = noop, config = noop, curve = noop, animation = noop,
+            window_rule = noop, layer_rule = noop, bind = noop, timer = noop, dispatch = noop,
+            dsp = dsp, get_windows = function() return {} end, get_active_window = function() return nil end,
+            on = function(ev, fn) if ev == "hyprland.start" then start_cb = fn end end,
+            exec_cmd = function(cmd) exec_arg = cmd end,
+        }
+        dofile(os.getenv("CLARITY_LUA"))
+        assert(type(start_cb) == "function", "missing hyprland.start handler")
+        start_cb()
+        assert(type(exec_arg) == "string" and #exec_arg > 0, "hyprland.start emitted no exec_cmd")
+        local out_outer = assert(io.open(os.getenv("CLARITY_OUTER"), "w"))
+        out_outer:write(exec_arg, "\n")
+        out_outer:close()
+        local q = string.char(39)
+        local inner = exec_arg:match("^sh %-c " .. q .. "(.*)" .. q .. "$")
+        if inner then
+            inner = inner:gsub(q .. "\\" .. q .. q, q)
+            local out_inner = assert(io.open(os.getenv("CLARITY_INNER"), "w"))
+            out_inner:write(inner, "\n")
+            out_inner:close()
+        end
+    ' \
+    && sh -n "$UT_DIR/start-outer.sh" \
+    && { [[ ! -f "$UT_DIR/start-inner.sh" ]] || sh -n "$UT_DIR/start-inner.sh"; }; then
+        pass "hyprland.start shell command (sh -n)"
+    else
+        fail "hyprland.start shell command syntax"
+    fi
+else
+    skip "lua not installed"
 fi
 if command -v shellcheck >/dev/null 2>&1; then
     if shellcheck -x "$ROOT/install.sh" "$ROOT/hypr/scripts/touchpad-toggle.sh"; then
@@ -91,8 +135,6 @@ else
 fi
 
 echo "6. Installer unit tests"
-UT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/clarity-check-ut.XXXXXX")"
-trap '[[ -n "${UT_DIR:-}" && -d "$UT_DIR" ]] && rm -rf -- "$UT_DIR"' EXIT
 
 # 6a. detect_distro (Arch, Manjaro, Fedora)
 ut_detect_distro() {

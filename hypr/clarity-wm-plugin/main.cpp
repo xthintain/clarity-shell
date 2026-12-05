@@ -24,10 +24,15 @@
 #include <hyprland/src/event/EventBus.hpp>
 #include <hyprland/src/ipc/s1/S1.hpp>
 #include <hyprland/src/ipc/s2/S2.hpp>
+#include <hyprland/src/layout/LayoutManager.hpp>
+#include <hyprland/src/layout/supplementary/DragController.hpp>
 #include <hyprland/src/layout/target/Target.hpp>
 #include <hyprland/src/managers/fullscreen/FullscreenController.hpp>
+#include <hyprland/src/managers/input/InputManager.hpp>
 #include <hyprland/src/output/Monitor.hpp>
 #include <hyprland/src/plugins/PluginAPI.hpp>
+#include <hyprland/src/protocols/XDGShell.hpp>
+#include <hyprland/src/protocols/core/Compositor.hpp>
 #include <hyprland/src/render/Renderer.hpp>
 #include <hyprland/src/workspace/HLWorkspace.hpp>
 
@@ -299,6 +304,34 @@ namespace {
         return true;
     }
 
+    void applyFloatingGeometry(const PHLWINDOW& win, const CBox& box) {
+        if (!win)
+            return;
+        if (auto target = win->layoutTarget()) {
+            if (g_layoutManager)
+                g_layoutManager->setTargetGeom(box, target);
+            else
+                target->setPositionGlobal(box);
+        }
+    }
+
+    // Hyprland's CWaylandBackend::setMaximized() is currently a no-op, so
+    // Wayland CSD clients never flip their □/❐ icon unless we also notify
+    // their CXDGToplevelResource directly (without entering FSMODE_MAXIMIZED).
+    void syncClientMaximizedState(const PHLWINDOW& win, bool maximized) {
+        if (!win)
+            return;
+        win->backend().setMaximized(maximized);
+        if (auto surf = win->backend().surface(); surf && surf->m_role &&
+            surf->m_role->role() == SURFACE_ROLE_XDG_SHELL) {
+            auto* xdgRole = static_cast<CXDGSurfaceRole*>(surf->m_role.get());
+            if (auto xdgSurf = xdgRole->m_xdgSurface.lock()) {
+                if (auto toplevel = xdgSurf->m_toplevel.lock(); toplevel && toplevel->good())
+                    toplevel->setMaximized(maximized);
+            }
+        }
+    }
+
     bool claritySetMaximized(PHLWINDOW win, bool wantMax) {
         if (!isManagedWindow(win))
             return false;
@@ -318,7 +351,8 @@ namespace {
                 target->setFloating(true);
 
             if (!entry->maximized) {
-                CBox cur = win->getWindowMainSurfaceBox();
+                auto target = win->layoutTarget();
+                CBox cur    = target ? target->position() : win->getWindowMainSurfaceBox();
                 if (cur.width >= 120.0 && cur.height >= 80.0) {
                     entry->savedBox = cur;
                     if (auto mon = win->m_monitor.lock())
@@ -326,14 +360,14 @@ namespace {
                 }
             }
 
-            const CBox maxBox          = computeMaxBox(win);
-            entry->suppressResizeReset = true;
-            entry->maximized           = true;
-            if (auto target = win->layoutTarget())
-                target->setPositionGlobal(maxBox);
+            const CBox maxBox            = computeMaxBox(win);
+            entry->suppressResizeReset   = true;
+            entry->maximized             = true;
+            entry->lastMaximizeChangeAt  = std::chrono::steady_clock::now();
+            applyFloatingGeometry(win, maxBox);
+            syncClientMaximizedState(win, true);
             win->sendWindowSize(true);
-            win->backend().setMaximized(true);
-            entry->suppressResizeReset = false;
+            entry->suppressResizeReset   = false;
 
             if (auto& wstate = Desktop::windowState())
                 wstate->raise(win);
@@ -349,21 +383,92 @@ namespace {
         if (!entry->maximized) {
             if (auto& fc = Fullscreen::controller(); fc && fc->isFullscreen(win, Fullscreen::FSMODE_MAXIMIZED))
                 fc->setFullscreenMode(win, Fullscreen::FSMODE_NONE, Fullscreen::FSMODE_NONE);
-            win->backend().setMaximized(false);
+            syncClientMaximizedState(win, false);
             return true;
         }
 
-        const CBox restoreBox      = clampBoxToMonitor(entry->savedBox, win);
-        entry->suppressResizeReset = true;
-        entry->maximized           = false;
-        if (auto target = win->layoutTarget())
-            target->setPositionGlobal(restoreBox);
+        const CBox restoreBox        = clampBoxToMonitor(entry->savedBox, win);
+        entry->suppressResizeReset   = true;
+        entry->maximized             = false;
+        entry->lastMaximizeChangeAt  = std::chrono::steady_clock::now();
+        applyFloatingGeometry(win, restoreBox);
+        syncClientMaximizedState(win, false);
         win->sendWindowSize(true);
-        win->backend().setMaximized(false);
-        entry->suppressResizeReset = false;
+        entry->suppressResizeReset   = false;
 
         damageWindowAndMonitor(win);
         postClarityEvent(std::format("maximize,{},0", addrHex(win)));
+        return true;
+    }
+
+    // Unmaximize a window while preserving a smooth active drag anchored under
+    // the current cursor position (handles both CSD titlebar moveRequest and
+    // SUPER+Left-Click drag without leaving stale drag geometry).
+    bool clarityUnmaximizeForDrag(PHLWINDOW win) {
+        if (g_inDragUnmaximize || !isManagedWindow(win))
+            return false;
+
+        auto it = g_windowEntries.find(win.get());
+        if (it == g_windowEntries.end() || !it->second.maximized)
+            return false;
+
+        auto target = win->layoutTarget();
+        if (!target)
+            return claritySetMaximized(win, false);
+
+        g_inDragUnmaximize = true;
+
+        CBox restoreBox = clampBoxToMonitor(it->second.savedBox, win);
+        if (g_pInputManager) {
+            const Vector2D mousePos = g_pInputManager->getMouseCoordsInternal();
+            const CBox     curBox   = target->position();
+            double         ratioX   = 0.5;
+            if (curBox.width > 1.0)
+                ratioX = std::clamp((mousePos.x - curBox.x) / curBox.width, 0.08, 0.92);
+            const double offsetY = std::clamp(mousePos.y - curBox.y, 10.0, 36.0);
+
+            restoreBox.x = std::floor(mousePos.x - ratioX * restoreBox.width);
+            restoreBox.y = std::floor(mousePos.y - offsetY);
+
+            auto mon = win->m_monitor.lock();
+            if (!mon) {
+                auto fs = Desktop::focusState();
+                mon     = fs ? fs->monitor() : nullptr;
+            }
+            if (mon) {
+                const CBox area = mon->logicalBoxMinusReserved();
+                restoreBox.y    = std::max(area.y, std::min(restoreBox.y, area.y + area.height - 48.0));
+                restoreBox.x    = std::max(area.x - restoreBox.width + 80.0,
+                                           std::min(restoreBox.x, area.x + area.width - 80.0));
+            }
+        }
+
+        bool wasDragging  = false;
+        bool wasExclusive = false;
+        if (g_layoutManager && g_layoutManager->dragController()) {
+            auto& dc = g_layoutManager->dragController();
+            if (dc->target() == target && dc->mode() == MBIND_MOVE) {
+                wasDragging  = true;
+                wasExclusive = dc->exclusiveDeviceGrab();
+                g_layoutManager->endDragTarget();
+            }
+        }
+
+        it->second.suppressResizeReset  = true;
+        it->second.maximized            = false;
+        it->second.lastMaximizeChangeAt = std::chrono::steady_clock::now();
+        applyFloatingGeometry(win, restoreBox);
+        syncClientMaximizedState(win, false);
+        win->sendWindowSize(true);
+        it->second.suppressResizeReset  = false;
+
+        if (wasDragging && g_layoutManager)
+            g_layoutManager->beginDragTarget(target, MBIND_MOVE, std::nullopt, wasExclusive);
+
+        damageWindowAndMonitor(win);
+        postClarityEvent(std::format("maximize,{},0", addrHex(win)));
+
+        g_inDragUnmaximize = false;
         return true;
     }
 
@@ -445,21 +550,31 @@ namespace {
                     return;
                 }
                 if (req.maximized.has_value()) {
-                    claritySetMaximized(w, *req.maximized);
+                    auto* cur  = ensureEntry(w);
+                    bool  want = *req.maximized;
+                    const auto now = std::chrono::steady_clock::now();
+                    const auto elapsedMs = cur
+                        ? std::chrono::duration_cast<std::chrono::milliseconds>(now - cur->lastMaximizeChangeAt).count()
+                        : 1000LL;
+                    if (want && cur && cur->maximized) {
+                        // XWayland / some toolkits emit back-to-back HORZ+VERT maximize
+                        // messages within a few ms; ignore duplicates, but treat a later
+                        // user double-click / □ click (>= 180ms) as a restore toggle.
+                        if (elapsedMs < 180)
+                            return;
+                        want = false;
+                    } else if (!want && cur && !cur->maximized) {
+                        // If a client sends unset_maximized while the window still fills
+                        // the maximized workarea, still run the restore path.
+                        auto target    = w->layoutTarget();
+                        const CBox box = target ? target->position() : w->getWindowMainSurfaceBox();
+                        const CBox max = computeMaxBox(w);
+                        if (std::abs(box.width - max.width) <= 32.0 && std::abs(box.height - max.height) <= 32.0)
+                            cur->maximized = true;
+                    }
+                    claritySetMaximized(w, want);
                 }
             });
-
-        // Dragging the titlebar of a maximized window restores its saved size
-        // cleanly, matching Windows/macOS drag-to-unmaximize behavior.
-        auto moveReqListener = win->backend().m_events.moveRequest.listen([weakWin]() {
-            auto w = weakWin.lock();
-            if (!isManagedWindow(w))
-                return;
-            auto it = g_windowEntries.find(w.get());
-            if (it == g_windowEntries.end() || !it->second.maximized)
-                return;
-            claritySetMaximized(w, false);
-        });
 
         // Resizing any border/corner of a maximized window automatically clears
         // the maximized flag so the window scales freely and updates CSD icons.
@@ -478,7 +593,7 @@ namespace {
             const CBox max = computeMaxBox(w);
             if (std::abs(cur.width - max.width) > 24.0 || std::abs(cur.height - max.height) > 24.0) {
                 it->second.maximized = false;
-                w->backend().setMaximized(false);
+                syncClientMaximizedState(w, false);
                 postClarityEvent(std::format("maximize,{},0", addrHex(w)));
             }
         });
@@ -486,16 +601,16 @@ namespace {
         auto [it, _] = g_windowEntries.emplace(
             key,
             SClarityWindowEntry{
-                .window              = weakWin,
-                .stateReqListener    = std::move(stateReqListener),
-                .moveReqListener     = std::move(moveReqListener),
-                .resizeListener      = std::move(resizeListener),
-                .minimized           = win->isHidden(),
-                .minimizedSeq        = 0,
-                .maximized           = false,
-                .suppressResizeReset = false,
-                .savedBox            = {},
-                .savedMonitorName    = {},
+                .window               = weakWin,
+                .stateReqListener     = std::move(stateReqListener),
+                .resizeListener       = std::move(resizeListener),
+                .minimized            = win->isHidden(),
+                .minimizedSeq         = 0,
+                .maximized            = false,
+                .suppressResizeReset  = false,
+                .savedBox             = {},
+                .savedMonitorName     = {},
+                .lastMaximizeChangeAt = {},
             });
         return &it->second;
     }
@@ -709,6 +824,51 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
                 clarityUnminimize(window, false);
         });
 
+    // Catch both CSD titlebar move drags and SUPER+Left-Click move drags (plus
+    // border resizes) on maximized windows via Hyprland's CDragStateController.
+    // Wait for >= 8px of pointer travel before unmaximizing a move drag so
+    // micro-jitter during a titlebar double-click never steals the restore click.
+    if (g_layoutManager && g_layoutManager->dragController()) {
+        g_pDragMotionListener = g_layoutManager->dragController()->m_events.motion.listen([]() {
+            if (g_inDragUnmaximize || !g_layoutManager || !g_layoutManager->dragController())
+                return;
+            auto& dc     = g_layoutManager->dragController();
+            auto  target = dc->target();
+            if (!target)
+                return;
+            auto w = target->window();
+            if (!isManagedWindow(w))
+                return;
+            auto it = g_windowEntries.find(w.get());
+            if (it == g_windowEntries.end() || !it->second.maximized)
+                return;
+            if (dc->mode() == MBIND_MOVE) {
+                if (g_pInputManager) {
+                    const Vector2D pos = g_pInputManager->getMouseCoordsInternal();
+                    if (g_dragTrackWindow.lock() != w) {
+                        g_dragTrackWindow = w;
+                        g_dragStartPos    = pos;
+                        return;
+                    }
+                    if (std::hypot(pos.x - g_dragStartPos.x, pos.y - g_dragStartPos.y) < 8.0)
+                        return;
+                }
+                g_dragTrackWindow.reset();
+                clarityUnmaximizeForDrag(w);
+            } else if (dc->mode() == MBIND_RESIZE || dc->mode() == MBIND_RESIZE_BLOCK_RATIO ||
+                       dc->mode() == MBIND_RESIZE_FORCE_RATIO) {
+                g_dragTrackWindow.reset();
+                it->second.maximized = false;
+                syncClientMaximizedState(w, false);
+                postClarityEvent(std::format("maximize,{},0", addrHex(w)));
+            }
+        });
+
+        g_pDragEndedListener = g_layoutManager->dragController()->m_events.ended.listen([]() {
+            g_dragTrackWindow.reset();
+        });
+    }
+
     if (auto& ws = Desktop::windowState()) {
         for (const auto& win : ws->windows())
             ensureEntry(win);
@@ -805,8 +965,12 @@ APICALL EXPORT void PLUGIN_EXIT() {
     HyprlandAPI::removeLuaFunction(PHANDLE, "clarity", "restore_last");
     HyprlandAPI::removeLuaFunction(PHANDLE, "clarity", "maximize");
 
+    g_pDragMotionListener.reset();
+    g_pDragEndedListener.reset();
+    g_dragTrackWindow.reset();
     g_pWindowOpenListener.reset();
     g_pWindowDestroyListener.reset();
     g_pWindowActiveListener.reset();
     g_windowEntries.clear();
+    g_inDragUnmaximize = false;
 }

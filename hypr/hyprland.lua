@@ -52,7 +52,9 @@ hl.on("hyprland.start", function()
     if home ~= "" then
         steps[#steps + 1] = "exec quickshell -p " .. shell_quote(home .. "/.config/quickshell/clarity-shell/shell.qml")
     end
-    hl.exec_cmd("sh -c " .. shell_quote(table.concat(steps, "; ")))
+    -- Join with newlines, NOT "; ": backgrounded lines end with "&", and "&;"
+    -- is a POSIX sh syntax error that aborts the entire startup sequence.
+    hl.exec_cmd("sh -c " .. shell_quote(table.concat(steps, "\n")))
 end)
 
 -- --- Environment ------------------------------------------------------------
@@ -67,6 +69,10 @@ hl.env("XCURSOR_SIZE", "24")
 hl.env("HYPRCURSOR_SIZE", "24")
 hl.env("QT_QPA_PLATFORM", "wayland;xcb")
 hl.env("GDK_BACKEND", "wayland,x11")
+-- Run Electron/Chromium apps (VS Code, Antigravity, etc.) natively on Wayland
+-- so CSD titlebar drag (xdg_toplevel.move) and crisp HiDPI text work; Hyprland's
+-- XWayland backend does not implement _NET_WM_MOVERESIZE titlebar drags.
+hl.env("ELECTRON_OZONE_PLATFORM_HINT", "auto")
 
 -- --- Core Compositor Configuration ------------------------------------------
 hl.config({

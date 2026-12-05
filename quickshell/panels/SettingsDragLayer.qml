@@ -42,6 +42,7 @@ PanelWindow {
     }
 
     property bool dragging: false
+    property bool dragMoved: false
     property real startWinX: 0
     property real startWinY: 0
     property real startMX: 0
@@ -54,7 +55,7 @@ PanelWindow {
     Timer {
         interval: 8
         repeat: true
-        running: layer.dragging
+        running: layer.dragging && layer.dragMoved
         onTriggered: {
             if (ShellState.settingsWinX !== layer.pendingX)
                 ShellState.settingsWinX = layer.pendingX;
@@ -92,6 +93,7 @@ PanelWindow {
 
         onPressed: function (m) {
             layer.dragging = true;
+            layer.dragMoved = false;
             layer.startWinX = ShellState.settingsWinX;
             layer.startWinY = ShellState.settingsWinY;
             layer.startMX = m.x;
@@ -103,16 +105,30 @@ PanelWindow {
         onPositionChanged: function (m) {
             if (!pressed)
                 return;
+            var dx = m.x - layer.startMX;
+            var dy = m.y - layer.startMY;
+            if (!layer.dragMoved && Math.abs(dx) < 4 && Math.abs(dy) < 4)
+                return;
+            layer.dragMoved = true;
             layer.pendingX = Math.round(Math.max(0, Math.min(layer.screenW - ShellState.settingsWinW,
-                    layer.startWinX + (m.x - layer.startMX))));
+                    layer.startWinX + dx)));
             layer.pendingY = Math.round(Math.max(0, Math.min(layer.screenH - ShellState.settingsWinH,
-                    layer.startWinY + (m.y - layer.startMY))));
+                    layer.startWinY + dy)));
         }
 
         onReleased: {
-            ShellState.settingsWinX = layer.pendingX;
-            ShellState.settingsWinY = layer.pendingY;
+            if (layer.dragMoved) {
+                ShellState.settingsWinX = layer.pendingX;
+                ShellState.settingsWinY = layer.pendingY;
+            }
             layer.dragging = false;
+            layer.dragMoved = false;
+        }
+
+        onDoubleClicked: {
+            layer.dragging = false;
+            layer.dragMoved = false;
+            layer.toggleMaximize();
         }
     }
 
