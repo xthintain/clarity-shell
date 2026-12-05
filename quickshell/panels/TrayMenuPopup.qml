@@ -51,7 +51,12 @@ PanelWindow {
     visible: popup.shown
     WlrLayershell.namespace: "clarity-tray-menu"
     WlrLayershell.layer: WlrLayer.Overlay
-    WlrLayershell.keyboardFocus: WlrKeyboardFocus.OnDemand
+    WlrLayershell.keyboardFocus: WlrKeyboardFocus.Exclusive
+
+    onVisibleChanged: {
+        if (visible)
+            focusSink.forceActiveFocus();
+    }
 
     readonly property real screenW: popup.screen ? popup.screen.width : 1920
     readonly property real screenH: popup.screen ? popup.screen.height : 1200
@@ -222,7 +227,7 @@ PanelWindow {
                                 if (rowHover.hovered && modelData.hasChildren) {
                                     TrayMenuState.hoveredRowY = row.mapToItem(null, 0, 0).y;
                                     TrayMenuState.hoveredEntry = modelData;
-                                } else if (!modelData.hasChildren) {
+                                } else if (rowHover.hovered && !modelData.hasChildren) {
                                     TrayMenuState.hoveredEntry = null;
                                     TrayMenuState.hoveredRowY = 0;
                                 }

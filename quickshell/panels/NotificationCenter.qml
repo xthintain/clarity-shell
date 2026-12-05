@@ -40,6 +40,11 @@ PanelWindow {
         ShellState.notificationCenterOpen = false;
     }
 
+    onVisibleChanged: {
+        if (visible)
+            focusSink.forceActiveFocus();
+    }
+
     // Focus sink for Escape. Sits under the panel content so the reply field
     // can take focus on top of it.
     Item {

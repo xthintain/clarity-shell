@@ -107,17 +107,49 @@ PanelWindow {
                         Behavior on color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
                     }
 
-                    Text {
+                    RowLayout {
                         visible: !(modelData && modelData.isSeparator)
-                        anchors {
-                            verticalCenter: parent.verticalCenter
-                            left: parent.left; leftMargin: 10
-                            right: parent.right; rightMargin: 10
+                        anchors { fill: parent; leftMargin: 10; rightMargin: 10 }
+                        spacing: 8
+
+                        // Check / radio toggle indicator column (aligns all submenu labels).
+                        Item {
+                            Layout.preferredWidth: 12
+                            Layout.preferredHeight: 12
+
+                            Rectangle {
+                                anchors.centerIn: parent
+                                width: 6
+                                height: 6
+                                radius: 3
+                                color: Theme.textPrimary
+                                opacity: 0.85
+                                visible: !!(modelData
+                                            && modelData.checkState === Qt.Checked
+                                            && modelData.buttonType === QsMenuButtonType.RadioButton)
+                            }
+
+                            Image {
+                                anchors.fill: parent
+                                visible: !!(modelData
+                                            && modelData.checkState === Qt.Checked
+                                            && modelData.buttonType !== QsMenuButtonType.RadioButton)
+                                sourceSize.width: 24
+                                sourceSize.height: 24
+                                fillMode: Image.PreserveAspectFit
+                                opacity: 0.8
+                                source: Theme.themedIcon("object-select-symbolic",
+                                        "/usr/share/icons/Adwaita/symbolic/actions/object-select-symbolic.svg")
+                            }
                         }
-                        elide: Text.ElideRight
-                        text: modelData ? modelData.text : ""
-                        color: modelData && modelData.enabled ? Theme.textPrimary : Theme.textMuted
-                        font.pixelSize: Theme.fontMd
+
+                        Text {
+                            Layout.fillWidth: true
+                            elide: Text.ElideRight
+                            text: modelData ? modelData.text : ""
+                            color: modelData && modelData.enabled ? Theme.textPrimary : Theme.textMuted
+                            font.pixelSize: Theme.fontMd
+                        }
                     }
 
                     HoverHandler { id: subHover }

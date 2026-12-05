@@ -21,32 +21,8 @@ PanelWindow {
     implicitHeight: 440
     color: "transparent"
 
-    readonly property var streamList: AudioState.streams()
+    readonly property var streamNodes: AudioState.streamNodes
     readonly property var sinkList: AudioState.sinks()
-
-    // Local draft values so dragging is smooth. A Binding restores them from
-    // PipeWire whenever the user is NOT holding the handle; while dragging the
-    // Binding is suspended so it cannot fight the pointer.
-    property real sinkDraft: 0
-    property real sourceDraft: 0
-    property bool draggingSink: false
-    property bool draggingSource: false
-
-    Binding {
-        target: panel
-        property: "sinkDraft"
-        value: AudioState.sinkVolume
-        when: !panel.draggingSink
-        restoreMode: Binding.RestoreNone
-    }
-
-    Binding {
-        target: panel
-        property: "sourceDraft"
-        value: AudioState.sourceVolume
-        when: !panel.draggingSource
-        restoreMode: Binding.RestoreNone
-    }
 
     function close() {
         ShellState.audioOpen = false;
@@ -130,10 +106,8 @@ PanelWindow {
                     label: "Output"
                     iconSource: Theme.themedIcon("audio-volume-high-symbolic",
                             "/usr/share/icons/Adwaita/symbolic/status/audio-volume-high-symbolic.svg")
-                    value: panel.sinkDraft
+                    value: AudioState.sinkVolume
                     muted: AudioState.sinkMuted
-                    dragging: panel.draggingSink
-                    onDraggingChanged: panel.draggingSink = dragging
                     onCommit: function (v) { AudioBus.setSinkVolume(v); }
                 }
 
@@ -166,10 +140,8 @@ PanelWindow {
                     label: "Input"
                     iconSource: Theme.themedIcon("audio-input-microphone-symbolic",
                             "/usr/share/icons/Adwaita/symbolic/devices/audio-input-microphone-symbolic.svg")
-                    value: panel.sourceDraft
+                    value: AudioState.sourceVolume
                     muted: AudioState.sourceMuted
-                    dragging: panel.draggingSource
-                    onDraggingChanged: panel.draggingSource = dragging
                     onCommit: function (v) { AudioBus.setSourceVolume(v); }
                 }
 
@@ -186,18 +158,18 @@ PanelWindow {
                 Layout.fillWidth: true
                 height: 1
                 color: Theme.separator
-                visible: panel.streamList.length > 0
+                visible: panel.streamNodes.length > 0
             }
 
             SectionHeader {
                 section: "Applications"
-                visible: panel.streamList.length > 0
+                visible: panel.streamNodes.length > 0
             }
 
             Flickable {
                 Layout.fillWidth: true
                 Layout.preferredHeight: Math.min(120, streamCol.implicitHeight)
-                visible: panel.streamList.length > 0
+                visible: panel.streamNodes.length > 0
                 clip: true
                 contentWidth: width
                 contentHeight: streamCol.implicitHeight
@@ -209,16 +181,19 @@ PanelWindow {
                     spacing: Theme.spaceXs
 
                     Repeater {
-                        model: panel.streamList
+                        model: panel.streamNodes
 
                         SliderRow {
                             Layout.fillWidth: true
-                            label: modelData.label
+                            label: AudioState.streamLabel(modelData)
                             iconSource: Theme.themedIcon("audio-x-generic-symbolic",
                                     "/usr/share/icons/Adwaita/symbolic/mimetypes/audio-x-generic-symbolic.svg")
-                            value: modelData.volume
-                            muted: modelData.muted === true
-                            onCommit: function (v) { AudioBus.setStreamVolume(modelData.id, v); }
+                            value: (modelData && modelData.audio) ? modelData.audio.volume : 0
+                            muted: (modelData && modelData.audio) ? (modelData.audio.muted === true) : false
+                            onCommit: function (v) {
+                                if (modelData)
+                                    AudioBus.setStreamVolume(modelData.id, v);
+                            }
                         }
                     }
                 }

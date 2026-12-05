@@ -125,26 +125,51 @@ Item {
         var i = (index === undefined || index === null) ? root.selectedIndex : index;
         if (i < 0 || i >= list.length)
             return false;
-        index = i;
-        var e = list[index];
+        var e = list[i];
+        if (!e || typeof e.id !== "number" || !isFinite(e.id))
+            return false;
         copier.targetId = e.id;
+        // Decode to a temp file first so a failed cliphist decode never feeds
+        // 0 bytes into wl-copy and wipes the user's clipboard.
         copier.command = ["sh", "-c",
-            "cliphist decode " + e.id + " | wl-copy"];
+            "tmp=$(mktemp /tmp/clarity-clip.XXXXXX) || exit 1; "
+            + "trap 'rm -f \"$tmp\"' EXIT; "
+            + "cliphist decode \"$1\" > \"$tmp\" && wl-copy < \"$tmp\"",
+            "_", String(e.id)];
         copier.running = false;
         copier.running = true;
         root.lastCopied = e.preview;
         return true;
     }
 
+    property var _deleteQueue: []
+
     Process {
         id: deleter
         property int targetId: -1
         command: ["sh", "-c", "true"]
         onExited: function (code) {
-            root.lastAction = code === 0 ? "delete:" + deleter.targetId
-                                         : "delete-failed:" + deleter.targetId;
-            root.refresh();
+            var id = deleter.targetId;
+            deleter.targetId = -1;
+            root.lastAction = code === 0 ? "delete:" + id
+                                         : "delete-failed:" + id;
+            if (root._deleteQueue.length > 0) {
+                root._drainDeleteQueue();
+            } else {
+                root.refresh();
+            }
         }
+    }
+
+    function _drainDeleteQueue() {
+        if (deleter.running || root._deleteQueue.length === 0)
+            return;
+        var id = root._deleteQueue.shift();
+        deleter.targetId = id;
+        deleter.command = ["sh", "-c",
+            "cliphist list | awk -F'\\t' -v id=\"$1\" '$1 == id' | cliphist delete",
+            "_", String(id)];
+        deleter.running = true;
     }
 
     function remove(index) {
@@ -152,11 +177,19 @@ Item {
         if (index < 0 || index >= list.length)
             return false;
         var e = list[index];
-        deleter.targetId = e.id;
-        deleter.command = ["sh", "-c",
-            "cliphist list | awk -F'\\t' '$1==" + e.id + "' | cliphist delete"];
-        deleter.running = false;
-        deleter.running = true;
+        if (!e || typeof e.id !== "number" || !isFinite(e.id))
+            return false;
+        var id = e.id;
+        // Optimistically remove from the UI list so rapid deletes target the next row.
+        var nextEntries = [];
+        for (var i = 0; i < root.entries.length; i++) {
+            if (root.entries[i] && root.entries[i].id !== id)
+                nextEntries.push(root.entries[i]);
+        }
+        root.entries = nextEntries;
+        if (deleter.targetId !== id && root._deleteQueue.indexOf(id) === -1)
+            root._deleteQueue.push(id);
+        root._drainDeleteQueue();
         return true;
     }
 

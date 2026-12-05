@@ -20,19 +20,8 @@ PanelWindow {
     anchors { bottom: true; right: true }
     margins { bottom: 64; right: 16 }
     implicitWidth: 340
-    implicitHeight: 372
+    implicitHeight: bodyCol.implicitHeight + Theme.spaceLg * 2
     color: "transparent"
-
-    property real brightDraft: 0
-    property bool draggingBright: false
-
-    Binding {
-        target: panel
-        property: "brightDraft"
-        value: PowerState.brightness
-        when: !panel.draggingBright
-        restoreMode: Binding.RestoreNone
-    }
 
     function close() {
         ShellState.powerOpen = false;
@@ -52,7 +41,8 @@ PanelWindow {
         showHighlight: false
 
         ColumnLayout {
-            anchors { fill: parent; margins: Theme.spaceLg }
+            id: bodyCol
+            anchors { top: parent.top; left: parent.left; right: parent.right; margins: Theme.spaceLg }
             spacing: Theme.spaceMd
 
             // ---- header ------------------------------------------------------
@@ -171,6 +161,7 @@ PanelWindow {
             ColumnLayout {
                 Layout.fillWidth: true
                 spacing: Theme.spaceXs
+                visible: PowerState.hasPpd
 
                 Text {
                     text: "Power mode"
@@ -239,21 +230,30 @@ PanelWindow {
                 }
             }
 
-            Rectangle { Layout.fillWidth: true; height: 1; color: Theme.separator }
+            Rectangle {
+                Layout.fillWidth: true
+                height: 1
+                color: Theme.separator
+                visible: PowerState.hasPpd
+            }
 
             // ---- brightness ---------------------------------------------------
             SliderRow {
                 Layout.fillWidth: true
+                visible: PowerState.hasBacklight
                 label: "Brightness"
                 iconSource: Theme.themedIcon("display-brightness-symbolic",
                         "/usr/share/icons/Adwaita/symbolic/status/display-brightness-symbolic.svg")
-                value: panel.brightDraft
-                dragging: panel.draggingBright
-                onDraggingChanged: panel.draggingBright = dragging
+                value: PowerState.brightness
                 onCommit: function (v) { PowerBus.setBrightness(v); }
             }
 
-            Rectangle { Layout.fillWidth: true; height: 1; color: Theme.separator }
+            Rectangle {
+                Layout.fillWidth: true
+                height: 1
+                color: Theme.separator
+                visible: PowerState.hasBacklight
+            }
 
             // ---- quick toggles ------------------------------------------------
             GridLayout {
@@ -284,15 +284,23 @@ PanelWindow {
                         height: 34
                         radius: Theme.radiusCard
 
+                        readonly property bool available: {
+                            if (modelData.key === "wifi")
+                                return NetState.hasWifi;
+                            if (modelData.key === "bt")
+                                return NetState.hasBt;
+                            return true;
+                        }
+
                         readonly property bool on: {
                             if (modelData.key === "wifi")
-                                return NetState.wifiEnabled;
+                                return NetState.hasWifi && NetState.wifiEnabled;
                             if (modelData.key === "bt")
-                                return NetState.btEnabled;
+                                return NetState.hasBt && NetState.btEnabled;
                             if (modelData.key === "dnd")
                                 return ShellState.dndEnabled;
                             if (modelData.key === "audio")
-                                return AudioState.sinkMuted;
+                                return !AudioState.sinkMuted;
                             if (modelData.key === "night")
                                 return PowerBus.nightLightOn;
                             if (modelData.key === "airplane")
@@ -300,8 +308,25 @@ PanelWindow {
                             return false;
                         }
 
+                        readonly property string tileIcon: {
+                            if (modelData.key === "audio")
+                                return AudioState.sinkMuted
+                                       ? "audio-volume-muted-symbolic"
+                                       : "audio-volume-high-symbolic";
+                            return modelData.icon;
+                        }
+
+                        readonly property string tileIconFb: {
+                            if (modelData.key === "audio")
+                                return AudioState.sinkMuted
+                                       ? "/usr/share/icons/Adwaita/symbolic/status/audio-volume-muted-symbolic.svg"
+                                       : "/usr/share/icons/Adwaita/symbolic/status/audio-volume-high-symbolic.svg";
+                            return modelData.fb;
+                        }
+
+                        opacity: tile.available ? 1.0 : 0.42
                         color: on ? Theme.accentSoft
-                                  : (tileHover.hovered ? Theme.overlay1E : Theme.overlay12)
+                                  : ((tile.available && tileHover.hovered) ? Theme.overlay1E : Theme.overlay12)
                         border.width: 1
                         border.color: on ? Theme.accentBorder : Theme.border
 
@@ -320,7 +345,7 @@ PanelWindow {
                                 fillMode: Image.PreserveAspectFit
                                 smooth: true
                                 opacity: tile.on ? 1.0 : 0.6
-                                source: Theme.themedIcon(modelData.icon, modelData.fb)
+                                source: Theme.themedIcon(tile.tileIcon, tile.tileIconFb)
                             }
 
                             Text {
@@ -333,13 +358,16 @@ PanelWindow {
 
                         MouseArea {
                             anchors.fill: parent
-                            cursorShape: Qt.PointingHandCursor
+                            enabled: tile.available
+                            cursorShape: tile.available ? Qt.PointingHandCursor : Qt.ArrowCursor
                             onClicked: {
-                                if (modelData.key === "wifi")
-                                    NetState.wifiEnabled ? NetBus.wifiOff() : NetBus.wifiOn();
-                                else if (modelData.key === "bt")
-                                    NetBus.btPower(!NetState.btEnabled);
-                                else if (modelData.key === "dnd")
+                                if (modelData.key === "wifi") {
+                                    if (NetState.hasWifi)
+                                        NetState.wifiEnabled ? NetBus.wifiOff() : NetBus.wifiOn();
+                                } else if (modelData.key === "bt") {
+                                    if (NetState.hasBt)
+                                        NetBus.btPower(!NetState.btEnabled);
+                                } else if (modelData.key === "dnd")
                                     ShellState.dndEnabled = !ShellState.dndEnabled;
                                 else if (modelData.key === "audio")
                                     AudioBus.toggleSinkMute();

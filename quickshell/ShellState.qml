@@ -41,6 +41,7 @@ QtObject {
     property bool finderShowHidden: false
     property int keyRepeatRate: 25       // keys/sec
     property int keyRepeatDelay: 600     // ms before repeat starts
+    property bool hasCustomKeyRepeat: false
     // JSON array of dock entries; "" = never customized (DockState defaults).
     property string pinnedDockApps: ""
 
@@ -60,6 +61,8 @@ QtObject {
         clipboardOpen = false;
         launcherOpen = false;
         settingsOpen = false;
+        TrayMenuState.closeMenu();
+        DockState.closeMenu();
     }
 
     function openOnly(panelKey) {

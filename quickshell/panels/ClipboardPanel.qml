@@ -13,6 +13,8 @@ import "../components"
 PanelWindow {
     id: panel
 
+    readonly property real screenW: panel.screen ? panel.screen.width : 1920
+    readonly property real screenH: panel.screen ? panel.screen.height : 1200
     readonly property int panelWidth: 460
     readonly property int panelHeight: 560
 
@@ -22,7 +24,10 @@ PanelWindow {
     WlrLayershell.keyboardFocus: WlrKeyboardFocus.OnDemand
 
     anchors { top: true; left: true }
-    margins { top: 150; left: 730 }
+    margins {
+        top: Math.max(48, Math.round((panel.screenH - panel.panelHeight) * 0.25))
+        left: Math.max(16, Math.round((panel.screenW - panel.panelWidth) / 2))
+    }
     implicitWidth: panel.panelWidth
     implicitHeight: panel.panelHeight
     color: "transparent"
@@ -39,7 +44,16 @@ PanelWindow {
 
     function openAndRefresh() {
         ClipboardState.refresh();
-        ShellState.clipboardOpen = true;
+        ShellState.openOnly("clipboard");
+    }
+
+    function commitCopy() {
+        if (filterDebounce.running) {
+            filterDebounce.stop();
+            ClipboardState.setQuery(search.text);
+        }
+        if (ClipboardState.copy(ClipboardState.selectedIndex))
+            panel.close();
     }
 
     // Scrolls the list so the highlighted row is visible.
@@ -53,9 +67,33 @@ PanelWindow {
             listFlick.contentY = bottom - listFlick.height;
     }
 
-    // Refresh each time the panel becomes visible so entries copied while it
-    // was closed show up.
-    onVisibleChanged: if (visible) ClipboardState.refresh()
+    property bool _openInitialized: false
+
+    function _onOpened() {
+        if (panel._openInitialized)
+            return;
+        panel._openInitialized = true;
+        filterDebounce.stop();
+        search.text = "";
+        ClipboardState.setQuery("");
+        ClipboardState.refresh();
+        listFlick.contentY = 0;
+        search.forceActiveFocus();
+    }
+
+    // Refresh & reset search each time the panel becomes visible (and on
+    // Component.onCompleted when instantiated via LazyLoader while already open).
+    onVisibleChanged: {
+        if (visible)
+            panel._onOpened();
+        else
+            panel._openInitialized = false;
+    }
+
+    Component.onCompleted: {
+        if (panel.visible)
+            panel._onOpened();
+    }
 
     // Debounced filter so typing does not rebuild the list on every key.
     Timer {
@@ -203,11 +241,9 @@ PanelWindow {
                                 panel.close();
                             }
                         }
-                        // Return copies the highlighted row (not the newest one).
-                        Keys.onReturnPressed: {
-                            if (ClipboardState.copy(ClipboardState.selectedIndex))
-                                panel.close();
-                        }
+                        // Return / keypad Enter flushes pending filter debounce then copies the highlighted row.
+                        Keys.onReturnPressed: panel.commitCopy()
+                        Keys.onEnterPressed: panel.commitCopy()
                         Keys.onDownPressed: {
                             ClipboardState.moveSelection(1);
                             panel.revealSelected();

@@ -32,6 +32,7 @@ Item {
     }
 
     function suspend(): bool {
+        LockState.lock();
         Quickshell.execDetached(["systemctl", "suspend"]);
         return true;
     }

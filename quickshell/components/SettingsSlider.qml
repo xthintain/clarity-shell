@@ -16,18 +16,6 @@ Item {
     implicitHeight: 60
     implicitWidth: 320
 
-    // Mirror the external value into the slider, but never while the user is
-    // dragging and never before the debounced commit has been delivered.
-    // (A `Binding { when: !dragging }` loses the value: release re-enables it
-    // before SliderRow's 180ms commit fires, snapping the thumb back.)
-    function syncFromExternal() {
-        if (!inner.dragging)
-            inner.value = root.value;
-    }
-
-    onValueChanged: root.syncFromExternal()
-    Component.onCompleted: root.syncFromExternal()
-
     ColumnLayout {
         anchors { fill: parent; leftMargin: 14; rightMargin: 14; topMargin: 8; bottomMargin: 8 }
         spacing: 4
@@ -54,7 +42,8 @@ Item {
         SliderRow {
             id: inner
             Layout.fillWidth: true
-            onCommit: function (v) { root.moved(v) }
+            value: root.value
+            onCommit: function (v) { root.moved(v); }
         }
     }
 }

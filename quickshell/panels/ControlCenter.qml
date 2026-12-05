@@ -5,6 +5,7 @@ import QtQuick
 import QtQuick.Layouts
 import Quickshell
 import Quickshell.Wayland
+import Quickshell.Hyprland
 import ".."
 import "../components"
 
@@ -19,11 +20,22 @@ PanelWindow {
     anchors { bottom: true; right: true }
     margins { bottom: Theme.dockHeight + 16; right: 16 }
     implicitWidth: 364
-    implicitHeight: 520
+    implicitHeight: contentCol.implicitHeight + Theme.spaceLg * 2
     color: "transparent"
+
+    HyprlandFocusGrab {
+        windows: [cc]
+        active: cc.visible
+        onCleared: ShellState.controlCenterOpen = false
+    }
 
     function close() {
         ShellState.controlCenterOpen = false;
+    }
+
+    onVisibleChanged: {
+        if (visible)
+            focusSink.forceActiveFocus();
     }
 
     Item {
@@ -40,6 +52,7 @@ PanelWindow {
         showHighlight: true
 
         ColumnLayout {
+            id: contentCol
             anchors { fill: parent; margins: Theme.spaceLg }
             spacing: Theme.spaceMd
 
@@ -53,7 +66,7 @@ PanelWindow {
 
                 // Opens the central settings window (SUPER+, does the same).
                 Rectangle {
-                    width: 24; height: 24; radius: Theme.radiusChip
+                    Layout.preferredWidth: 24; Layout.preferredHeight: 24; radius: Theme.radiusChip
                     color: gearHover.hovered ? Theme.overlay24 : Theme.overlay0A
                     Behavior on color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
                     HoverHandler { id: gearHover }
@@ -74,7 +87,7 @@ PanelWindow {
                 }
 
                 Rectangle {
-                    width: 24; height: 24; radius: Theme.radiusChip
+                    Layout.preferredWidth: 24; Layout.preferredHeight: 24; radius: Theme.radiusChip
                     color: xHover.hovered ? Theme.overlay24 : Theme.overlay0A
                     Behavior on color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
                     HoverHandler { id: xHover }
@@ -104,14 +117,18 @@ PanelWindow {
 
                 // Wi-Fi tile
                 Rectangle {
+                    id: wifiTile
+                    readonly property bool active: NetState.hasWifi && NetState.wifiEnabled
+                    readonly property bool online: NetState.hasWifi && NetState.wifiConnected
                     Layout.fillWidth: true
-                    height: 58
+                    Layout.preferredHeight: 58
                     radius: Theme.radiusCard
-                    color: NetState.wifiEnabled
+                    opacity: NetState.hasWifi ? 1.0 : 0.55
+                    color: wifiTile.active
                            ? (wifiHover.hovered ? Theme.accentSoft33 : Theme.accentTile)
                            : (wifiHover.hovered ? Theme.cardHover : Theme.cardSurface)
                     border.width: 1
-                    border.color: NetState.wifiEnabled ? Theme.accentBorder : Theme.border
+                    border.color: wifiTile.active ? Theme.accentBorder : Theme.border
                     Behavior on color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
                     HoverHandler { id: wifiHover }
 
@@ -121,7 +138,7 @@ PanelWindow {
 
                         Rectangle {
                             Layout.preferredWidth: 30; Layout.preferredHeight: 30; radius: 15
-                            color: NetState.wifiEnabled ? Theme.accent : Theme.overlay16
+                            color: wifiTile.active ? Theme.accent : Theme.overlay16
                             Image {
                                 anchors.centerIn: parent
                                 width: 15; height: 15
@@ -146,9 +163,9 @@ PanelWindow {
                             Text {
                                 Layout.fillWidth: true
                                 text: !NetState.hasWifi ? "No adapter"
-                                      : (NetState.wifiConnected ? NetState.currentSsid()
-                                                                : (NetState.wifiEnabled ? "On" : "Off"))
-                                color: NetState.wifiConnected ? Theme.accentHi : Theme.textMuted
+                                      : (wifiTile.online ? NetState.currentSsid()
+                                                         : (wifiTile.active ? "On" : "Off"))
+                                color: wifiTile.online ? Theme.accentHi : Theme.textMuted
                                 font.family: Theme.fontFamily
                                 font.pixelSize: Theme.fontXs
                                 elide: Text.ElideRight
@@ -158,21 +175,25 @@ PanelWindow {
 
                     MouseArea {
                         anchors.fill: parent
-                        cursorShape: Qt.PointingHandCursor
+                        enabled: NetState.hasWifi
+                        cursorShape: NetState.hasWifi ? Qt.PointingHandCursor : Qt.ArrowCursor
                         onClicked: ShellState.openOnly("network")
                     }
                 }
 
                 // Bluetooth tile
                 Rectangle {
+                    id: btTile
+                    readonly property bool active: NetState.hasBt && NetState.btEnabled
                     Layout.fillWidth: true
-                    height: 58
+                    Layout.preferredHeight: 58
                     radius: Theme.radiusCard
-                    color: NetState.btEnabled
+                    opacity: NetState.hasBt ? 1.0 : 0.55
+                    color: btTile.active
                            ? (btHover.hovered ? Theme.accentSoft33 : Theme.accentTile)
                            : (btHover.hovered ? Theme.cardHover : Theme.cardSurface)
                     border.width: 1
-                    border.color: NetState.btEnabled ? Theme.accentBorder : Theme.border
+                    border.color: btTile.active ? Theme.accentBorder : Theme.border
                     Behavior on color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
                     HoverHandler { id: btHover }
 
@@ -182,7 +203,7 @@ PanelWindow {
 
                         Rectangle {
                             Layout.preferredWidth: 30; Layout.preferredHeight: 30; radius: 15
-                            color: NetState.btEnabled ? Theme.accent : Theme.overlay16
+                            color: btTile.active ? Theme.accent : Theme.overlay16
                             Image {
                                 anchors.centerIn: parent
                                 width: 15; height: 15
@@ -206,8 +227,8 @@ PanelWindow {
                             }
                             Text {
                                 Layout.fillWidth: true
-                                text: !NetState.hasBt ? "No adapter" : (NetState.btEnabled ? "On" : "Off")
-                                color: NetState.btEnabled ? Theme.accentHi : Theme.textMuted
+                                text: !NetState.hasBt ? "No adapter" : (btTile.active ? "On" : "Off")
+                                color: btTile.active ? Theme.accentHi : Theme.textMuted
                                 font.family: Theme.fontFamily
                                 font.pixelSize: Theme.fontXs
                                 elide: Text.ElideRight
@@ -217,7 +238,8 @@ PanelWindow {
 
                     MouseArea {
                         anchors.fill: parent
-                        cursorShape: Qt.PointingHandCursor
+                        enabled: NetState.hasBt
+                        cursorShape: NetState.hasBt ? Qt.PointingHandCursor : Qt.ArrowCursor
                         onClicked: ShellState.openOnly("network")
                     }
                 }
@@ -225,7 +247,7 @@ PanelWindow {
                 // Power / Battery tile
                 Rectangle {
                     Layout.fillWidth: true
-                    height: 58
+                    Layout.preferredHeight: 58
                     radius: Theme.radiusCard
                     color: pwrHover.hovered ? Theme.cardHover : Theme.cardSurface
                     border.width: 1
@@ -285,7 +307,7 @@ PanelWindow {
                 // Focus / DND tile
                 Rectangle {
                     Layout.fillWidth: true
-                    height: 58
+                    Layout.preferredHeight: 58
                     radius: Theme.radiusCard
                     color: ShellState.dndEnabled
                            ? (dndHover.hovered ? Theme.accentSoft33 : Theme.accentTile)
@@ -345,7 +367,7 @@ PanelWindow {
             // ---- Live Sound Pill Slider (direct control without leaving CC) ---
             Rectangle {
                 Layout.fillWidth: true
-                height: 66
+                Layout.preferredHeight: 66
                 radius: Theme.radiusCard
                 color: Theme.cardSurface
                 border.width: 1
@@ -355,25 +377,20 @@ PanelWindow {
                     id: ccVolumeSlider
                     anchors { fill: parent; leftMargin: 12; rightMargin: 12; topMargin: 10; bottomMargin: 10 }
                     label: "Sound"
+                    value: AudioState.sinkVolume
                     muted: AudioState.sinkMuted
                     iconSource: Theme.themedIcon(
                         AudioState.sinkMuted ? "audio-volume-muted-symbolic" : "audio-volume-high-symbolic",
                         "/usr/share/icons/Adwaita/symbolic/status/audio-volume-high-symbolic.svg")
                     onCommit: function (v) { AudioBus.setSinkVolume(v); }
                 }
-
-                Binding {
-                    target: ccVolumeSlider
-                    property: "value"
-                    value: AudioState.sinkVolume
-                    when: !ccVolumeSlider.dragging
-                }
             }
 
             // ---- Segmented Power Profile Pill -------------------------------
             Rectangle {
+                visible: PowerState.hasPpd
                 Layout.fillWidth: true
-                height: 36
+                Layout.preferredHeight: 36
                 radius: Theme.radiusButton
                 color: Theme.overlay0A
                 border.width: 1
@@ -422,7 +439,7 @@ PanelWindow {
             // ---- Appearance: Dark / Light / Warm segmented pill --------------
             Rectangle {
                 Layout.fillWidth: true
-                height: 36
+                Layout.preferredHeight: 36
                 radius: Theme.radiusButton
                 color: Theme.overlay0A
                 border.width: 1
@@ -473,7 +490,7 @@ PanelWindow {
 
                 Rectangle {
                     Layout.fillWidth: true
-                    height: 36; radius: Theme.radiusCard
+                    Layout.preferredHeight: 36; radius: Theme.radiusCard
                     color: audHover.hovered ? Theme.cardHover : Theme.cardSurface
                     border.width: 1; border.color: Theme.border
                     Behavior on color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
@@ -495,7 +512,7 @@ PanelWindow {
 
                 Rectangle {
                     Layout.fillWidth: true
-                    height: 36; radius: Theme.radiusCard
+                    Layout.preferredHeight: 36; radius: Theme.radiusCard
                     color: notifHover.hovered ? Theme.cardHover : Theme.cardSurface
                     border.width: 1; border.color: Theme.border
                     Behavior on color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
@@ -517,7 +534,7 @@ PanelWindow {
 
                 Rectangle {
                     Layout.preferredWidth: 84
-                    height: 36; radius: Theme.radiusCard
+                    Layout.preferredHeight: 36; radius: Theme.radiusCard
                     color: lockHover.hovered ? Theme.dangerTint : Theme.cardSurface
                     border.width: 1
                     border.color: lockHover.hovered ? Theme.dangerBorder : Theme.border
@@ -558,7 +575,7 @@ PanelWindow {
             // ---- Log Out -----------------------------------------------------
             Rectangle {
                 Layout.fillWidth: true
-                height: 38
+                Layout.preferredHeight: 38
                 radius: Theme.radiusCard
                 color: logoutHover.hovered ? Theme.dangerTint : Theme.cardSurface
                 border.width: 1

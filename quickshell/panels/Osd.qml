@@ -21,6 +21,18 @@ PanelWindow {
     color: "transparent"
     exclusiveZone: 0
 
+    function fallbackIcon() {
+        if (OsdState.kind === "brightness")
+            return "/usr/share/icons/Adwaita/symbolic/status/display-brightness-symbolic.svg";
+        if (OsdState.kind === "mic")
+            return OsdState.muted
+                   ? "/usr/share/icons/Adwaita/symbolic/status/microphone-sensitivity-muted-symbolic.svg"
+                   : "/usr/share/icons/Adwaita/symbolic/devices/audio-input-microphone-symbolic.svg";
+        if (OsdState.muted || OsdState.value <= 0.001)
+            return "/usr/share/icons/Adwaita/symbolic/status/audio-volume-muted-symbolic.svg";
+        return "/usr/share/icons/Adwaita/symbolic/status/audio-volume-high-symbolic.svg";
+    }
+
     GlassPanel {
         id: panelRoot
         anchors.fill: parent
@@ -46,8 +58,7 @@ PanelWindow {
                     sourceSize.width: 32; sourceSize.height: 32
                     fillMode: Image.PreserveAspectFit
                     smooth: true
-                    source: Theme.themedIcon(OsdState.iconName,
-                            "/usr/share/icons/Adwaita/symbolic/status/audio-volume-high-symbolic.svg")
+                    source: Theme.themedIcon(OsdState.iconName, osd.fallbackIcon())
                 }
             }
 

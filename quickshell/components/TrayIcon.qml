@@ -70,6 +70,7 @@ Item {
         HoverHandler { id: hover }
 
         Image {
+            id: trayImg
             anchors.centerIn: parent
             width: root.iconSize
             height: root.iconSize
@@ -77,14 +78,14 @@ Item {
             sourceSize.height: root.iconSize * 2
             fillMode: Image.PreserveAspectFit
             smooth: true
-            visible: root.iconSource !== ""
+            opacity: status === Image.Ready ? 1 : 0
             source: root.iconSource
         }
 
-        // Letter fallback: only shown when the icon cannot be resolved.
+        // Letter fallback: shown whenever the icon URL is missing or failed to load.
         Text {
             anchors.centerIn: parent
-            visible: root.iconSource === ""
+            visible: trayImg.status !== Image.Ready
             text: TrayState.initial(root.item)
             color: Theme.textSecondary
             font.pixelSize: Theme.fontSm

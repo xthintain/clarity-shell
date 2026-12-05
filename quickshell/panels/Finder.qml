@@ -145,23 +145,23 @@ PanelWindow {
 
     function iconFor(e) {
         if (e.isDir)
-            return "/usr/share/icons/Adwaita/scalable/places/folder.svg";
+            return Theme.themedIcon("folder", "/usr/share/icons/Adwaita/scalable/places/folder.svg");
         var kind = finder.kindOf(e);
         if (kind === "图像")
-            return "/usr/share/icons/Adwaita/scalable/mimetypes/image-x-generic.svg";
+            return Theme.themedIcon("image-x-generic", "/usr/share/icons/Adwaita/scalable/mimetypes/image-x-generic.svg");
         if (kind === "影片")
-            return "/usr/share/icons/Adwaita/scalable/mimetypes/video-x-generic.svg";
+            return Theme.themedIcon("video-x-generic", "/usr/share/icons/Adwaita/scalable/mimetypes/video-x-generic.svg");
         if (kind === "音频")
-            return "/usr/share/icons/Adwaita/scalable/mimetypes/audio-x-generic.svg";
+            return Theme.themedIcon("audio-x-generic", "/usr/share/icons/Adwaita/scalable/mimetypes/audio-x-generic.svg");
         if (kind === "PDF 文稿" || kind === "文稿")
-            return "/usr/share/icons/Adwaita/scalable/mimetypes/x-office-document.svg";
+            return Theme.themedIcon("x-office-document", "/usr/share/icons/Adwaita/scalable/mimetypes/x-office-document.svg");
         if (kind === "电子表格")
-            return "/usr/share/icons/Adwaita/scalable/mimetypes/x-office-spreadsheet.svg";
+            return Theme.themedIcon("x-office-spreadsheet", "/usr/share/icons/Adwaita/scalable/mimetypes/x-office-spreadsheet.svg");
         if (kind === "归档")
-            return "/usr/share/icons/Adwaita/scalable/mimetypes/package-x-generic.svg";
+            return Theme.themedIcon("package-x-generic", "/usr/share/icons/Adwaita/scalable/mimetypes/package-x-generic.svg");
         if (kind === "应用" || kind === "可执行文件")
-            return "/usr/share/icons/Adwaita/scalable/mimetypes/application-x-executable.svg";
-        return "/usr/share/icons/Adwaita/scalable/mimetypes/text-x-generic.svg";
+            return Theme.themedIcon("application-x-executable", "/usr/share/icons/Adwaita/scalable/mimetypes/application-x-executable.svg");
+        return Theme.themedIcon("text-x-generic", "/usr/share/icons/Adwaita/scalable/mimetypes/text-x-generic.svg");
     }
 
     function humanSize(b) {
@@ -254,41 +254,51 @@ PanelWindow {
     // ---- processes ----------------------------------------------------------
     Process {
         id: listProc
+        property string requestedPath: ""
         command: ["sh", "-c", "true"]
         stdout: StdioCollector { id: listOut }
         function run(dir) {
+            if (!dir || dir === "")
+                return;
+            // Abort any in-flight scan so stale output cannot race with a new directory.
+            running = false;
+            requestedPath = dir;
             command = ["sh", "-c",
                 "d=\"$1\"; [ -d \"$d\" ] || exit 3; "
-                + "for f in \"$d\"/* \"$d\"/.[!.]* \"$d\"/..?*; do "
-                + "  if [ -e \"$f\" ] || [ -L \"$f\" ]; then "
-                + "    n=${f##*/}; t=f; s=0; "
-                + "    if [ -d \"$f\" ]; then t=d; else s=$(stat -c %s \"$f\" 2>/dev/null || echo 0); fi; "
-                + "    m=$(stat -c %Y \"$f\" 2>/dev/null || echo 0); "
-                + "    printf '%s\\037%s\\037%s\\037%s\\n' \"$t\" \"$s\" \"$m\" \"$n\"; "
-                + "  fi; "
-                + "done", "_", dir];
+                + "find \"$d\" -mindepth 1 -maxdepth 1 -printf '%Y\\037%s\\037%T@\\037%f\\n' 2>/dev/null",
+                "_", dir];
             running = true;
         }
         onExited: function (code) {
+            // Ignore stale results if the user navigated elsewhere before exit.
+            if (listProc.requestedPath !== finder.path)
+                return;
             if (code !== 0) {
                 finder.entries = [];
                 finder.freeSpace = "";
                 return;
             }
-            finder.parseListing(String(listOut.text || ""));
+            finder.parseListing(String(listOut.text || ""), listProc.requestedPath);
         }
     }
 
     Process {
         id: freeProc
+        property string requestedPath: ""
         command: ["sh", "-c", "true"]
         stdout: StdioCollector { id: freeOut }
         function run(dir) {
+            if (!dir || dir === "")
+                return;
+            running = false;
+            requestedPath = dir;
             command = ["sh", "-c", "df -B1 --output=avail -- \"$1\" | tail -1", "_", dir];
             running = true;
         }
         onExited: {
-            var b = parseInt(String(freeOut.text || "").trim());
+            if (freeProc.requestedPath !== finder.path)
+                return;
+            var b = parseInt(String(freeOut.text || "").trim(), 10);
             finder.freeSpace = isNaN(b) ? "" : finder.humanSize(b);
         }
     }
@@ -319,12 +329,13 @@ PanelWindow {
                 var p = lines[i].split("\u001f");
                 if (p.length < 2 || p[1] === "")
                     continue;
+                var iconName = icons[p[0]] || "folder-symbolic";
                 arr.push({
                     key: p[0],
                     label: labels[p[0]] || p[0],
                     path: p[1],
-                    icon: "/usr/share/icons/Adwaita/symbolic/places/"
-                          + (icons[p[0]] || "folder-symbolic") + ".svg",
+                    icon: Theme.themedIcon(iconName,
+                          "/usr/share/icons/Adwaita/symbolic/places/" + iconName + ".svg"),
                     color: colors[p[0]] || "#0A84FF"
                 });
             }
@@ -348,7 +359,8 @@ PanelWindow {
                 arr.push({
                     label: parts[parts.length - 1],
                     path: d,
-                    icon: "/usr/share/icons/Adwaita/symbolic/devices/drive-harddisk-symbolic.svg",
+                    icon: Theme.themedIcon("drive-harddisk-symbolic",
+                          "/usr/share/icons/Adwaita/symbolic/devices/drive-harddisk-symbolic.svg"),
                     color: "#8E8E93"
                 });
             }
@@ -356,7 +368,8 @@ PanelWindow {
         }
     }
 
-    function parseListing(text) {
+    function parseListing(text, dirPath) {
+        var baseDir = dirPath || finder.path;
         var lines = text.split("\n");
         var arr = [];
         for (var i = 0; i < lines.length; i++) {
@@ -374,9 +387,9 @@ PanelWindow {
             arr.push({
                 name: name,
                 isDir: p[0] === "d",
-                size: parseInt(p[1]) || 0,
-                mtime: parseInt(p[2]) || 0,
-                path: finder.joinPath(finder.path, name)
+                size: parseInt(p[1], 10) || 0,
+                mtime: parseInt(p[2], 10) || 0,
+                path: finder.joinPath(baseDir, name)
             });
         }
         arr.sort(function (a, b) {
@@ -389,14 +402,30 @@ PanelWindow {
         if (arr.length > finder.maxEntries)
             arr = arr.slice(0, finder.maxEntries);
         finder.entries = arr;
-        freeProc.run(finder.path);
+        freeProc.run(baseDir);
     }
 
     // ---- lifecycle ----------------------------------------------------------
+    property bool _openInitialized: false
+
+    function _onOpened() {
+        if (finder._openInitialized)
+            return;
+        finder._openInitialized = true;
+        if (ShellState.finderPath !== "" && ShellState.finderPath !== finder.path)
+            finder.path = ShellState.finderPath;
+        favProc.running = true;
+        volProc.running = true;
+        listProc.run(finder.path);
+    }
+
     onPathChanged: {
         finder.selected = "";
         finder.searchText = "";
-        listProc.run(finder.path);
+        if (typeof searchField !== "undefined" && searchField.text !== "")
+            searchField.text = "";
+        if (finder.visible)
+            listProc.run(finder.path);
     }
 
     Connections {
@@ -413,21 +442,15 @@ PanelWindow {
     }
 
     onVisibleChanged: {
-        if (visible) {
-            if (ShellState.finderPath !== "")
-                finder.path = ShellState.finderPath;
-            favProc.running = true;
-            volProc.running = true;
-            listProc.run(finder.path);
-        }
+        if (visible)
+            finder._onOpened();
+        else
+            finder._openInitialized = false;
     }
 
-
-
     Component.onCompleted: {
-        favProc.running = true;
-        volProc.running = true;
-        listProc.run(finder.path);
+        if (finder.visible)
+            finder._onOpened();
     }
 
     Item {
@@ -513,7 +536,8 @@ PanelWindow {
                                     TintedIcon {
                                         anchors { fill: parent; margins: 4 }
                                         tint: "white"
-                                        source: "/usr/share/icons/Adwaita/symbolic/places/user-home-symbolic.svg"
+                                        source: Theme.themedIcon("user-home-symbolic",
+                                                "/usr/share/icons/Adwaita/symbolic/places/user-home-symbolic.svg")
                                     }
                                 }
                                 Text {
@@ -609,7 +633,8 @@ PanelWindow {
                                     TintedIcon {
                                         anchors { fill: parent; margins: 4 }
                                         tint: "white"
-                                        source: "/usr/share/icons/Adwaita/symbolic/devices/drive-harddisk-symbolic.svg"
+                                        source: Theme.themedIcon("drive-harddisk-symbolic",
+                                                "/usr/share/icons/Adwaita/symbolic/devices/drive-harddisk-symbolic.svg")
                                     }
                                 }
                                 Text {
@@ -766,8 +791,12 @@ PanelWindow {
                                 selectByMouse: true
                                 onTextChanged: finder.searchText = text
                                 Keys.onEscapePressed: {
-                                    text = "";
-                                    finder.searchText = "";
+                                    if (text !== "") {
+                                        text = "";
+                                        finder.searchText = "";
+                                    } else {
+                                        finder.close();
+                                    }
                                 }
 
                                 Text {
@@ -976,7 +1005,7 @@ PanelWindow {
                                     sourceSize.height: 104
                                     fillMode: Image.PreserveAspectFit
                                     smooth: true
-                                    source: "file://" + finder.iconFor(modelData)
+                                    source: finder.iconFor(modelData)
                                 }
 
                                 Text {
@@ -1084,7 +1113,7 @@ PanelWindow {
                                             sourceSize.width: 32
                                             sourceSize.height: 32
                                             fillMode: Image.PreserveAspectFit
-                                            source: "file://" + finder.iconFor(modelData)
+                                            source: finder.iconFor(modelData)
                                         }
                                         Text {
                                             Layout.fillWidth: true

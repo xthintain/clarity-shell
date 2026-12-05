@@ -31,6 +31,7 @@ Item {
 
     readonly property bool hasWifi: wifiDevice !== null
     readonly property bool wifiConnected: hasWifi && wifiDevice.connected
+    readonly property string wifiName: hasWifi ? String(wifiDevice.name || "") : ""
     readonly property string wifiAddress: hasWifi ? (wifiDevice.address || "") : ""
 
     function _strengthIcon(s) {
@@ -135,6 +136,7 @@ Item {
             wifiEnabled: root.wifiEnabled,
             wifiHardwareEnabled: root.wifiHardwareEnabled,
             hasWifi: root.hasWifi,
+            wifiName: root.wifiName,
             wifiConnected: root.wifiConnected,
             ssid: root.currentSsid(),
             networks: root.networks().length,

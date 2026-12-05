@@ -17,13 +17,20 @@ Item {
     property bool active: false
     property bool busy: false
     property string frozenPath: ""
+    property var screenFrames: ({})
+    property string _sessionDir: ""
     property string errorText: ""
 
-    // Selection in screen coordinates (what grim -g understands).
+    // Selection in logical screen coordinates for the active screen.
     property int selX: 0
     property int selY: 0
     property int selW: 0
     property int selH: 0
+    property string selScreenName: ""
+    property real selScreenW: 0
+    property real selScreenH: 0
+    property real selImgW: 0
+    property real selImgH: 0
 
     readonly property bool hasSelection: root.selW > 1 && root.selH > 1
 
@@ -34,34 +41,71 @@ Item {
     // Where saved shots go when not copying.
     readonly property string saveDir: String(Quickshell.env("HOME") || "") + "/Pictures/Screenshots"
 
-    function _shellQuote(s) {
-        return "'" + String(s).replace(/'/g, "'\\''") + "'";
+    function _tmpDir() {
+        return "/tmp/clarity-shot-" + Date.now();
     }
 
-    function _tmpPath() {
-        return "/tmp/clarity-shot-" + Date.now() + ".png";
+    function _notifyError(msg) {
+        console.warn("ScreenshotState:", msg);
+        Quickshell.execDetached(["sh", "-c",
+            "command -v notify-send >/dev/null 2>&1 && "
+            + "notify-send -u critical -a 'Clarity Screenshot' 'Screenshot failed' \"$1\"",
+            "_", String(msg || "Unknown error")]);
     }
 
-    // ---- capture the frozen frame ------------------------------------------
+    function frameForScreen(name) {
+        if (name && root.screenFrames && root.screenFrames[name])
+            return root.screenFrames[name];
+        return root.frozenPath;
+    }
+
+    // ---- capture the frozen frame (per-output for multi-screen & HiDPI) ----
     Process {
         id: grabber
-        property string target: ""
+        property string targetDir: ""
+        property var expectedScreens: []
         command: ["sh", "-c", "true"]
         onExited: function (code) {
             root.busy = false;
-            if (code !== 0 || grabber.target === "") {
+            var dir = grabber.targetDir;
+            var names = grabber.expectedScreens;
+            grabber.targetDir = "";
+            grabber.expectedScreens = [];
+
+            if (code !== 0 || dir === "") {
                 root.errorText = "grim failed (exit " + code + ")";
-                if (grabber.target !== "")
-                    Quickshell.execDetached(["rm", "-f", grabber.target]);
-                grabber.target = "";
+                if (dir !== "")
+                    Quickshell.execDetached(["rm", "-rf", dir]);
                 root.active = false;
+                root._notifyError(root.errorText);
                 return;
             }
+            root._cleanup();
+            root._sessionDir = dir;
+            var frames = {};
+            var first = "";
+            if (names.length > 0) {
+                for (var i = 0; i < names.length; i++) {
+                    var p = dir + "/" + names[i] + ".png";
+                    frames[names[i]] = p;
+                    if (first === "")
+                        first = p;
+                }
+            } else {
+                first = dir + "/all.png";
+            }
             root.errorText = "";
+            root.selX = 0;
+            root.selY = 0;
             root.selW = 0;
             root.selH = 0;
-            root.frozenPath = grabber.target;
-            grabber.target = "";
+            root.selScreenName = "";
+            root.selScreenW = 0;
+            root.selScreenH = 0;
+            root.selImgW = 0;
+            root.selImgH = 0;
+            root.screenFrames = frames;
+            root.frozenPath = first;
             root.active = true;
         }
     }
@@ -72,32 +116,66 @@ Item {
         root.busy = true;
         root.errorText = "";
         root.lastAction = "none";
-        // Do NOT publish the path before grim has written the file: the overlay
-        // Image would try to open a missing file, fail, and never retry (the
-        // source URL does not change when the file later appears). Keep it in
-        // grabber.target and publish only after a successful exit.
-        grabber.target = root._tmpPath();
-        grabber.command = ["grim", grabber.target];
+
+        var dir = root._tmpDir();
+        var names = [];
+        var screens = Quickshell.screens;
+        if (screens) {
+            for (var i = 0; i < screens.length; i++) {
+                if (screens[i] && screens[i].name)
+                    names.push(String(screens[i].name));
+            }
+        }
+        grabber.targetDir = dir;
+        grabber.expectedScreens = names;
+        if (names.length > 0) {
+            grabber.command = ["sh", "-c",
+                "dir=\"$1\"; shift; mkdir -p \"$dir\" || exit 1; "
+                + "for m in \"$@\"; do grim -o \"$m\" \"$dir/$m.png\" || exit $?; done",
+                "_", dir].concat(names);
+        } else {
+            grabber.command = ["sh", "-c",
+                "mkdir -p \"$1\" && grim \"$1/all.png\"",
+                "_", dir];
+        }
         grabber.running = false;
         grabber.running = true;
     }
 
-    // Cancel must delete the frozen frame: otherwise every dismissed overlay
-    // leaves a /tmp/clarity-shot-*.png behind (the cropper's onExited is the
-    // only other cleanup path, and cancel never reaches it).
+    // Cancel must stop any in-flight grabber and delete frozen frames.
     function cancel() {
+        if (grabber.running) {
+            var pendingDir = grabber.targetDir;
+            grabber.targetDir = "";
+            grabber.expectedScreens = [];
+            grabber.running = false;
+            if (pendingDir !== "")
+                Quickshell.execDetached(["rm", "-rf", pendingDir]);
+            root.busy = false;
+        }
         root.active = false;
         root.selW = 0;
         root.selH = 0;
+        root.selScreenName = "";
         root.lastAction = "cancelled";
         root._cleanup();
     }
 
-    function setSelection(x, y, w, h) {
-        root.selX = Math.round(x);
-        root.selY = Math.round(y);
-        root.selW = Math.round(w);
-        root.selH = Math.round(h);
+    function setSelection(x, y, w, h, screenName, screenW, screenH, imgW, imgH) {
+        root.selX = Math.max(0, Math.round(x));
+        root.selY = Math.max(0, Math.round(y));
+        root.selW = Math.max(0, Math.round(w));
+        root.selH = Math.max(0, Math.round(h));
+        if (screenName !== undefined && screenName !== null)
+            root.selScreenName = String(screenName);
+        if (screenW !== undefined && screenW > 0)
+            root.selScreenW = screenW;
+        if (screenH !== undefined && screenH > 0)
+            root.selScreenH = screenH;
+        if (imgW !== undefined && imgW > 0)
+            root.selImgW = imgW;
+        if (imgH !== undefined && imgH > 0)
+            root.selImgH = imgH;
     }
 
     // ---- crop out of the frozen frame --------------------------------------
@@ -113,6 +191,7 @@ Item {
             if (code !== 0) {
                 root.errorText = "crop failed (exit " + code + ")";
                 root.lastAction = "failed";
+                root._notifyError(root.errorText);
             } else {
                 root.lastAction = cropper.mode === "save"
                     ? "save:" + cropper.outPath : "copy";
@@ -122,38 +201,86 @@ Item {
             root.active = false;
             root.selW = 0;
             root.selH = 0;
+            root.selScreenName = "";
             root._cleanup();
         }
     }
 
     function _cleanup() {
-        if (root.frozenPath === "")
-            return;
+        var dir = root._sessionDir;
         var p = root.frozenPath;
+        root._sessionDir = "";
         root.frozenPath = "";
-        Quickshell.execDetached(["rm", "-f", p]);
+        root.screenFrames = ({});
+        if (dir !== "")
+            Quickshell.execDetached(["rm", "-rf", dir]);
+        else if (p !== "")
+            Quickshell.execDetached(["rm", "-f", p]);
+    }
+
+    function _globalGrimGeometry() {
+        var ox = 0;
+        var oy = 0;
+        var screens = Quickshell.screens;
+        if (screens && root.selScreenName !== "") {
+            for (var i = 0; i < screens.length; i++) {
+                if (screens[i] && screens[i].name === root.selScreenName) {
+                    ox = screens[i].x || 0;
+                    oy = screens[i].y || 0;
+                    break;
+                }
+            }
+        }
+        return (ox + root.selX) + "," + (oy + root.selY) + " " + root.selW + "x" + root.selH;
     }
 
     function confirm(mode) {
-        if (!root.hasSelection || root.frozenPath === "")
+        if (root.busy || !root.hasSelection)
             return;
+        var srcPath = root.frameForScreen(root.selScreenName);
+        if (srcPath === "")
+            return;
+
         root.busy = true;
-        var geometry = root.selW + "x" + root.selH + "+" + root.selX + "+" + root.selY;
-        var src = root._shellQuote(root.frozenPath);
+
+        // Convert logical selection coordinates to physical image pixels for HiDPI.
+        var scaleX = (root.selImgW > 0 && root.selScreenW > 0) ? (root.selImgW / root.selScreenW) : 1.0;
+        var scaleY = (root.selImgH > 0 && root.selScreenH > 0) ? (root.selImgH / root.selScreenH) : 1.0;
+        var px = Math.max(0, Math.round(root.selX * scaleX));
+        var py = Math.max(0, Math.round(root.selY * scaleY));
+        var pw = Math.max(1, Math.round(root.selW * scaleX));
+        var ph = Math.max(1, Math.round(root.selH * scaleY));
+        if (root.selImgW > 0 && px + pw > root.selImgW)
+            pw = Math.max(1, Math.round(root.selImgW) - px);
+        if (root.selImgH > 0 && py + ph > root.selImgH)
+            ph = Math.max(1, Math.round(root.selImgH) - py);
+
+        var geometry = pw + "x" + ph + "+" + px + "+" + py;
+        var grimGeo = root._globalGrimGeometry();
+        var cropHelper =
+            "crop_img() { "
+            + "if command -v magick >/dev/null 2>&1; then magick \"$1\" -crop \"$2\" +repage \"$3\"; "
+            + "elif command -v convert >/dev/null 2>&1; then convert \"$1\" -crop \"$2\" +repage \"$3\"; "
+            + "elif command -v grim >/dev/null 2>&1; then grim -g \"$4\" \"$3\"; "
+            + "else return 127; fi; }; ";
 
         if (mode === "save") {
             var out = root.saveDir + "/shot-" + Date.now() + ".png";
             cropper.mode = "save";
             cropper.outPath = out;
             cropper.command = ["sh", "-c",
-                "mkdir -p " + root._shellQuote(root.saveDir)
-                + " && magick " + src + " -crop " + geometry + " +repage "
-                + root._shellQuote(out)];
+                cropHelper
+                + "mkdir -p \"$5\" && crop_img \"$1\" \"$2\" \"$3\" \"$4\" && [ -s \"$3\" ]",
+                "_", srcPath, geometry, out, grimGeo, root.saveDir];
         } else {
             cropper.mode = "copy";
             cropper.outPath = "";
             cropper.command = ["sh", "-c",
-                "magick " + src + " -crop " + geometry + " +repage png:- | wl-copy -t image/png"];
+                cropHelper
+                + "tmp=$(mktemp /tmp/clarity-crop.XXXXXX.png) || exit 1; "
+                + "trap 'rm -f \"$tmp\"' EXIT; "
+                + "crop_img \"$1\" \"$2\" \"$tmp\" \"$3\" && [ -s \"$tmp\" ] && wl-copy -t image/png < \"$tmp\"",
+                "_", srcPath, geometry, grimGeo];
         }
         cropper.running = false;
         cropper.running = true;

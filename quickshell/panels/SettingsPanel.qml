@@ -107,6 +107,13 @@ PanelWindow {
     // ---- wallpapers ---------------------------------------------------------
     property var wallpapers: []
 
+    function fileUrl(path) {
+        var parts = String(path || "").split("/");
+        for (var i = 0; i < parts.length; i++)
+            parts[i] = encodeURIComponent(parts[i]);
+        return "file://" + parts.join("/");
+    }
+
     Process {
         id: wpList
         command: ["sh", "-c", "ls -1 \"$HOME/.config/hypr/wallpapers\"/*.png \"$HOME/.config/hypr/wallpapers\"/*.jpg \"$HOME/.config/hypr/wallpapers\"/*.jpeg \"$HOME/.config/hypr/wallpapers\"/*.webp 2>/dev/null"]
@@ -125,13 +132,48 @@ PanelWindow {
 
     Process {
         id: wpApply
+        property string _pendingPath: ""
         command: ["sh", "-c", "true"]
         function applyTo(path) {
+            var p = String(path || "");
+            if (p === "")
+                return;
+            if (running) {
+                _pendingPath = p;
+                return;
+            }
+            _pendingPath = "";
             command = ["sh", "-c",
                 "for m in $(hyprctl monitors -j | jq -r '.[].name'); do "
                 + "hyprctl hyprpaper wallpaper \"$m,$1\" >/dev/null 2>&1; done",
-                "_", path];
+                "_", p];
             running = true;
+        }
+        onExited: {
+            if (_pendingPath !== "") {
+                var next = _pendingPath;
+                _pendingPath = "";
+                applyTo(next);
+            }
+        }
+    }
+
+    // ---- about / compositor version ----------------------------------------
+    property string hyprlandVersion: "Hyprland"
+
+    Process {
+        id: hyprVerProc
+        command: ["hyprctl", "version", "-j"]
+        stdout: StdioCollector { id: hyprVerOut }
+        onExited: function (code) {
+            if (code !== 0)
+                return;
+            try {
+                var d = JSON.parse(String(hyprVerOut.text || "{}"));
+                var v = d.version || (d.tag ? String(d.tag).replace(/^v/, "") : "");
+                if (v !== "")
+                    panel.hyprlandVersion = "Hyprland " + v;
+            } catch (e) {}
         }
     }
 
@@ -156,13 +198,12 @@ PanelWindow {
         }
     }
 
-    // ---- displays / brightness ---------------------------------------------
+    // ---- displays -----------------------------------------------------------
     property string monitorName: "—"
     property int monitorW: 0
     property int monitorH: 0
     property real monitorRefresh: 0
     property real monitorScale: 1
-    property int brightnessPct: 50
 
     Process {
         id: monGet
@@ -185,26 +226,6 @@ PanelWindow {
         }
     }
 
-    Process {
-        id: brightGet
-        command: ["brightnessctl", "-m", "info"]
-        stdout: StdioCollector { id: brightOut }
-        onExited: {
-            var parts = String(brightOut.text || "").split(",");
-            if (parts.length > 3)
-                panel.brightnessPct = parseInt(parts[3]);
-        }
-    }
-
-    Process {
-        id: brightSet
-        command: ["brightnessctl", "set", "50%"]
-        function setTo(pct) {
-            command = ["brightnessctl", "set", Math.round(pct) + "%"];
-            running = true;
-        }
-    }
-
     // ---- locale / timezone --------------------------------------------------
     property string localeLine: ""
     property string timezoneLine: ""
@@ -221,20 +242,49 @@ PanelWindow {
     }
 
     // ---- touchpad -----------------------------------------------------------
+    readonly property string homeDir: String(Quickshell.env("HOME") || "")
+    readonly property string cacheDir: {
+        var xdg = String(Quickshell.env("XDG_CACHE_HOME") || "");
+        return xdg !== "" ? xdg : (panel.homeDir + "/.cache");
+    }
+    readonly property string touchpadStatePath: panel.cacheDir + "/hypr_touchpad_state"
+
+    property bool hasTouchpad: false
     property bool touchpadEnabled: true
     property bool touchpadBusy: false
 
     Process {
+        id: tpDetect
+        command: ["hyprctl", "devices", "-j"]
+        stdout: StdioCollector { id: tpDetectOut }
+        onExited: function (code) {
+            if (code !== 0)
+                return;
+            try {
+                var d = JSON.parse(String(tpDetectOut.text || "{}"));
+                var mice = d.mice || [];
+                var found = false;
+                for (var i = 0; i < mice.length; i++) {
+                    if (mice[i] && /touchpad/i.test(String(mice[i].name || ""))) {
+                        found = true;
+                        break;
+                    }
+                }
+                panel.hasTouchpad = found;
+            } catch (e) {}
+        }
+    }
+
+    Process {
         id: tpRead
-        command: ["sh", "-c", "cat \"$HOME/.cache/hypr_touchpad_state\" 2>/dev/null"]
+        command: ["sh", "-c", "cat \"$1\" 2>/dev/null", "_", panel.touchpadStatePath]
         stdout: StdioCollector { id: tpReadOut }
         onExited: panel.touchpadEnabled = String(tpReadOut.text || "").trim() !== "off"
     }
 
     Process {
         id: touchpadToggle
-        command: ["sh", String(Quickshell.env("HOME") || "")
-                  + "/.config/hypr/scripts/touchpad-toggle.sh"]
+        command: ["sh", panel.homeDir + "/.config/hypr/scripts/touchpad-toggle.sh"]
         onStarted: panel.touchpadBusy = true
         onExited: {
             panel.touchpadBusy = false;
@@ -248,12 +298,15 @@ PanelWindow {
     // locale are one-shot; wallpaper listings and display state refresh on
     // each visit because they can change externally.
     function ensurePage(key) {
-        if (key === "wallpaper") {
+        if (key === "about") {
+            if (panel.hyprlandVersion === "Hyprland" && !hyprVerProc.running)
+                hyprVerProc.running = true;
+        } else if (key === "wallpaper") {
             wpList.running = true;
         } else if (key === "displays") {
             monGet.running = true;
-            brightGet.running = true;
         } else if (key === "touchpad") {
+            tpDetect.running = true;
             tpRead.running = true;
         } else if (key === "fonts") {
             if (panel.fontFamilies.length === 0)
@@ -535,7 +588,7 @@ PanelWindow {
 
                             SettingsGroup {
                                 SettingsRow { Layout.fillWidth: true; title: "Clarity Shell"; subtitle: "桌面外壳 · Quickshell"; valueText: "v4.3"; divider: true }
-                                SettingsRow { Layout.fillWidth: true; title: "窗口管理"; subtitle: "自由重叠窗口 · 点击聚焦 · hyprbars 仅用于 kitty"; valueText: "Hyprland 0.57.2" }
+                                SettingsRow { Layout.fillWidth: true; title: "窗口管理"; subtitle: "自由重叠窗口 · 点击聚焦 · hyprbars 仅用于 kitty"; valueText: panel.hyprlandVersion }
                             }
 
                             SettingsGroup {
@@ -588,8 +641,8 @@ PanelWindow {
                                     subtitle: !NetState.hasBt ? "未检测到适配器"
                                               : (NetState.btEnabled ? "已开启" : "已关闭")
                                     hasSwitch: NetState.hasBt
-                                    switchOn: NetState.btEnabled
-                                    onSwitchToggled: function (v) { NetBus.btPower(v) }
+                                    switchOn: NetState.hasBt && NetState.btEnabled
+                                    onSwitchToggled: function (v) { if (NetState.hasBt) NetBus.btPower(v); }
                                 }
                             }
 
@@ -785,7 +838,7 @@ PanelWindow {
 
                                         Image {
                                             anchors.fill: parent
-                                            source: "file://" + modelData
+                                            source: panel.fileUrl(modelData)
                                             sourceSize.width: 352
                                             sourceSize.height: 198
                                             fillMode: Image.PreserveAspectCrop
@@ -883,14 +936,14 @@ PanelWindow {
                             }
 
                             SettingsGroup {
+                                visible: PowerState.hasBacklight
                                 SettingsSlider {
                                     Layout.fillWidth: true
                                     title: "亮度"
-                                    valueLabel: panel.brightnessPct + "%"
-                                    value: panel.brightnessPct / 100.0
+                                    valueLabel: Math.max(1, Math.round(PowerState.brightness * 100)) + "%"
+                                    value: PowerState.brightness
                                     onMoved: function (v) {
-                                        panel.brightnessPct = Math.round(v * 100);
-                                        brightSet.setTo(panel.brightnessPct);
+                                        PowerBus.setBrightness(Math.max(0.01, v));
                                     }
                                 }
                             }
@@ -1055,12 +1108,14 @@ PanelWindow {
                             SettingsGroup {
                                 SettingsRow {
                                     Layout.fillWidth: true
-                                    title: panel.touchpadBusy ? "正在切换…" : "触摸板"
-                                    subtitle: panel.touchpadEnabled ? "已启用" : "已禁用"
-                                    hasSwitch: !panel.touchpadBusy
-                                    switchOn: panel.touchpadEnabled
+                                    title: !panel.hasTouchpad ? "触摸板"
+                                           : (panel.touchpadBusy ? "正在切换…" : "触摸板")
+                                    subtitle: !panel.hasTouchpad ? "未检测到触摸板设备"
+                                              : (panel.touchpadEnabled ? "已启用" : "已禁用")
+                                    hasSwitch: panel.hasTouchpad && !panel.touchpadBusy
+                                    switchOn: panel.hasTouchpad && panel.touchpadEnabled
                                     onSwitchToggled: function (v) {
-                                        if (!panel.touchpadBusy)
+                                        if (panel.hasTouchpad && !panel.touchpadBusy)
                                             touchpadToggle.running = true;
                                     }
                                 }

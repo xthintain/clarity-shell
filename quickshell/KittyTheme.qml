@@ -70,7 +70,8 @@ Item {
         id: conf
         path: root.home + "/.config/kitty/kitty.conf"
         watchChanges: true
+        printErrors: false
         onLoaded:      root._parse(conf.text())
-        onFileChanged: root._parse(conf.text())
+        onFileChanged: conf.reload()
     }
 }

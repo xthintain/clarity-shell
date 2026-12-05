@@ -142,11 +142,16 @@ Item {
                 return v;
             }
             var start = pos;
-            while (pos < src.length && /[0-9.]/.test(src.charAt(pos)))
+            var dots = 0;
+            while (pos < src.length && /[0-9.]/.test(src.charAt(pos))) {
+                if (src.charAt(pos) === ".")
+                    dots++;
                 pos++;
-            if (start === pos)
+            }
+            var tok = src.slice(start, pos);
+            if (start === pos || dots > 1 || tok === ".")
                 throw new Error("syntax");
-            var n = parseFloat(src.slice(start, pos));
+            var n = parseFloat(tok);
             if (!isFinite(n))
                 throw new Error("syntax");
             return n;
@@ -249,7 +254,7 @@ Item {
             var r = root.evalResult;
             if (r === "" || r === "invalid")
                 return false;
-            Quickshell.execDetached(["sh", "-c", "printf '%s' '" + r + "' | wl-copy"]);
+            Quickshell.execDetached(["sh", "-c", "printf '%s' \"$1\" | wl-copy", "_", r]);
             root.lastAction = "eval:" + r;
             return true;
         }

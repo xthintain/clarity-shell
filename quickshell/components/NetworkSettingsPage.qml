@@ -43,21 +43,27 @@ Item {
                     Layout.fillWidth: true
                     title: "Wi-Fi"
                     subtitle: NetConfig.backendMode === "iwd"
-                              ? (!NetConfig.iwdPowered ? "已关闭"
-                                 : (NetConfig.iwdConnectedSsid !== ""
-                                    ? "已连接 " + NetConfig.iwdConnectedSsid
-                                    : "已开启"))
-                              : (!NetState.wifiEnabled ? "已关闭"
-                                 : (NetState.currentSsid() !== ""
-                                    ? "已连接 " + NetState.currentSsid()
-                                    : "已开启"))
-                    hasSwitch: true
+                              ? (NetConfig.iwdStation === "" ? "未检测到适配器"
+                                 : (!NetConfig.iwdPowered ? "已关闭"
+                                    : (NetConfig.iwdConnectedSsid !== ""
+                                       ? "已连接 " + NetConfig.iwdConnectedSsid
+                                       : "已开启")))
+                              : (!NetState.hasWifi ? "未检测到适配器"
+                                 : (!NetState.wifiEnabled ? "已关闭"
+                                    : (NetState.currentSsid() !== ""
+                                       ? "已连接 " + NetState.currentSsid()
+                                       : "已开启")))
+                    hasSwitch: NetConfig.backendMode === "iwd"
+                               ? (NetConfig.iwdStation !== "")
+                               : NetState.hasWifi
                     switchOn: NetConfig.backendMode === "iwd"
-                              ? NetConfig.iwdPowered : NetState.wifiEnabled
+                              ? (NetConfig.iwdStation !== "" && NetConfig.iwdPowered)
+                              : (NetState.hasWifi && NetState.wifiEnabled)
                     onSwitchToggled: function (v) {
                         if (NetConfig.backendMode === "iwd") {
-                            NetConfig.iwdPower(v);
-                        } else {
+                            if (NetConfig.iwdStation !== "")
+                                NetConfig.iwdPower(v);
+                        } else if (NetState.hasWifi) {
                             if (v) NetBus.wifiOn();
                             else NetBus.wifiOff();
                         }
@@ -68,7 +74,7 @@ Item {
             // ---- iwd Wi-Fi networks -------------------------------------
             ColumnLayout {
                 Layout.fillWidth: true
-                visible: NetConfig.backendMode === "iwd"
+                visible: NetConfig.backendMode === "iwd" && NetConfig.iwdStation !== ""
                 spacing: 6
 
                 SectionHeader {

@@ -39,12 +39,21 @@ PanelWindow {
     readonly property real listSlotHeight: Math.max(132, Math.min(168, netCol.implicitHeight))
 
     // A layer surface with OnDemand keyboard focus never receives keys from
-    // the compositor; the grab hands it the keyboard while the form is open
-    // (same pattern as ClipboardPanel).
+    // the compositor; the grab hands it the keyboard while either the hidden
+    // network form or the password prompt is open (same pattern as ClipboardPanel).
     HyprlandFocusGrab {
         windows: [panel]
-        active: panel.visible && panel.hiddenOpen
-        onCleared: panel.hiddenOpen = false
+        active: panel.visible && (panel.hiddenOpen || panel.promptSsid !== "")
+        onCleared: {
+            panel.hiddenOpen = false;
+            panel.promptSsid = "";
+            pskField.text = "";
+        }
+    }
+
+    onPromptSsidChanged: {
+        if (promptSsid !== "")
+            Qt.callLater(function () { pskField.forceActiveFocus(); });
     }
 
     onVisibleChanged: {
@@ -147,9 +156,11 @@ PanelWindow {
                     width: 16; height: 16
                     sourceSize.width: 32; sourceSize.height: 32
                     fillMode: Image.PreserveAspectFit
+                    opacity: NetState.hasWifi ? 1.0 : 0.45
                     source: Theme.themedIcon(
-                        NetState.wifiEnabled ? "network-wireless-signal-excellent-symbolic"
-                                             : "network-wireless-offline-symbolic",
+                        (NetState.hasWifi && NetState.wifiEnabled)
+                            ? "network-wireless-signal-excellent-symbolic"
+                            : "network-wireless-offline-symbolic",
                         "/usr/share/icons/Adwaita/symbolic/status/network-wireless-signal-excellent-symbolic.svg")
                 }
 
@@ -158,24 +169,25 @@ PanelWindow {
                     text: !NetState.hasWifi ? "No WiFi adapter"
                           : (NetState.wifiConnected ? ("WiFi: " + NetState.currentSsid())
                                                     : "WiFi")
-                    color: Theme.textSecondary
+                    color: NetState.hasWifi ? Theme.textSecondary : Theme.textMuted
                     font.pixelSize: Theme.fontMd
                     elide: Text.ElideRight
                 }
 
                 Rectangle {
                     width: 40; height: 22; radius: 11
-                    color: NetState.wifiEnabled ? Theme.accent : Theme.track22
+                    opacity: NetState.hasWifi ? 1.0 : 0.4
+                    color: (NetState.hasWifi && NetState.wifiEnabled) ? Theme.accent : Theme.track22
                     Behavior on color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
                     Rectangle {
                         width: 16; height: 16; radius: 8; y: 3
-                        x: NetState.wifiEnabled ? parent.width - width - 3 : 3
+                        x: (NetState.hasWifi && NetState.wifiEnabled) ? parent.width - width - 3 : 3
                         color: Theme.white
                         Behavior on x { NumberAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
                     }
                     MouseArea {
                         anchors.fill: parent
-                        cursorShape: Qt.PointingHandCursor
+                        cursorShape: NetState.hasWifi ? Qt.PointingHandCursor : Qt.ArrowCursor
                         enabled: NetState.hasWifi
                         onClicked: NetState.wifiEnabled ? NetBus.wifiOff() : NetBus.wifiOn()
                     }
@@ -380,7 +392,7 @@ PanelWindow {
             Flickable {
                 Layout.fillWidth: true
                 Layout.preferredHeight: panel.listSlotHeight
-                visible: NetState.wifiEnabled && !panel.hiddenOpen
+                visible: NetState.hasWifi && NetState.wifiEnabled && !panel.hiddenOpen
                 clip: true
                 contentWidth: width
                 contentHeight: netCol.implicitHeight
@@ -409,10 +421,11 @@ PanelWindow {
                                     NetBus.disconnectWifi();
                                 else if (modelData.known)
                                     NetBus.connect(modelData.name);
-                                else if (modelData.secured)
+                                else if (modelData.secured) {
                                     panel.promptSsid = modelData.name;
-                                else
-                                    NetBus.connect(modelData.name);
+                                    pskField.forceActiveFocus();
+                                } else
+                                    NetBus.connectOpen(modelData.name);
                             }
 
                             // Saved networks get a forget button (nmcli
@@ -437,7 +450,7 @@ PanelWindow {
             ListRow {
                 Layout.fillWidth: true
                 rowHeight: 34
-                visible: NetState.wifiEnabled
+                visible: NetState.hasWifi && NetState.wifiEnabled
                 iconSource: Theme.themedIcon("network-wireless-symbolic",
                         "/usr/share/icons/Adwaita/symbolic/devices/network-wireless-symbolic.svg")
                 title: "Hidden network…"
@@ -476,32 +489,37 @@ PanelWindow {
                     width: 16; height: 16
                     sourceSize.width: 32; sourceSize.height: 32
                     fillMode: Image.PreserveAspectFit
-                    source: Theme.themedIcon("bluetooth-active-symbolic",
-                            "/usr/share/icons/Adwaita/symbolic/status/bluetooth-active-symbolic.svg")
+                    opacity: NetState.hasBt ? 1.0 : 0.45
+                    source: Theme.themedIcon(
+                        (NetState.hasBt && NetState.btEnabled)
+                            ? "bluetooth-active-symbolic"
+                            : "bluetooth-disabled-symbolic",
+                        "/usr/share/icons/Adwaita/symbolic/status/bluetooth-active-symbolic.svg")
                 }
 
                 Text {
                     Layout.fillWidth: true
                     text: !NetState.hasBt ? "No Bluetooth adapter"
                           : (NetState.btEnabled ? "Bluetooth" : "Bluetooth off")
-                    color: Theme.textSecondary
+                    color: NetState.hasBt ? Theme.textSecondary : Theme.textMuted
                     font.pixelSize: Theme.fontMd
                     elide: Text.ElideRight
                 }
 
                 Rectangle {
                     width: 40; height: 22; radius: 11
-                    color: NetState.btEnabled ? Theme.accent : Theme.track22
+                    opacity: NetState.hasBt ? 1.0 : 0.4
+                    color: (NetState.hasBt && NetState.btEnabled) ? Theme.accent : Theme.track22
                     Behavior on color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
                     Rectangle {
                         width: 16; height: 16; radius: 8; y: 3
-                        x: NetState.btEnabled ? parent.width - width - 3 : 3
+                        x: (NetState.hasBt && NetState.btEnabled) ? parent.width - width - 3 : 3
                         color: Theme.white
                         Behavior on x { NumberAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
                     }
                     MouseArea {
                         anchors.fill: parent
-                        cursorShape: Qt.PointingHandCursor
+                        cursorShape: NetState.hasBt ? Qt.PointingHandCursor : Qt.ArrowCursor
                         enabled: NetState.hasBt
                         onClicked: NetBus.btPower(!NetState.btEnabled)
                     }
@@ -512,7 +530,7 @@ PanelWindow {
             Flickable {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                visible: NetState.btEnabled
+                visible: NetState.hasBt && NetState.btEnabled
                 clip: true
                 contentWidth: width
                 contentHeight: btCol.implicitHeight

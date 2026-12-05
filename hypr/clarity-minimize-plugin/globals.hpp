@@ -1,10 +1,17 @@
 #pragma once
 
 #include <hyprland/src/plugins/PluginAPI.hpp>
-#include <hyprland/src/helpers/memory/Memory.hpp>
-#include <hyprland/src/protocols/XDGShell.hpp>
+#include <hyprland/src/desktop/DesktopTypes.hpp>
+#include <hyprland/src/helpers/signal/Signal.hpp>
+
+#include <unordered_map>
+
+struct SWindowMinimizeEntry {
+    PHLWINDOWREF        window;
+    CHyprSignalListener stateRequest;
+};
 
 inline HANDLE PHANDLE = nullptr;
-inline CFunctionHook* g_pCXDGToplevelResConstructor = nullptr;
-
-typedef void (*origCXDGToplevelResConstructor)(CXDGToplevelResource*, SP<CXdgToplevel>, SP<CXDGSurfaceResource>);
+inline CHyprSignalListener g_pWindowOpenListener;
+inline CHyprSignalListener g_pWindowDestroyListener;
+inline std::unordered_map<Desktop::View::CWindow*, SWindowMinimizeEntry> g_windowListeners;

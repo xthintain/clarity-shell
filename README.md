@@ -5,8 +5,11 @@ running as a [Quickshell](https://quickshell.org/) desktop shell on
 [Hyprland](https://hyprland.org/).
 
 Clarity replaces waybar, swaync, hypridle, nm-applet, blueman and the old
-tiling workflow with one QML process: a floating dock with hover previews and
-minimize slots, a Spotlight launcher, a Control Center with session logout, a
+tiling workflow with one QML process and a click-to-focus floating window
+manager (overlapping floating windows raise in Z-order on click): a
+workspace-isolated Windows-style dock (click an app to launch, focus,
+minimize or restore windows on the active workspace, with hover previews and
+minimize slots), a Spotlight launcher, a Control Center with session logout, a
 full Settings window, notification center, tray overflow, clipboard history,
 screenshot overlay, lock screen and a NetworkManager/iwd/PPPoE editor.
 
@@ -69,19 +72,23 @@ The installer:
 --dry-run            Print planned actions; change nothing
 --yes, -y            Do not ask for confirmation
 --skip-deps          Packages already installed
---user-only          Deploy configs + build the plugin only
+--user-only          Deploy configs + build the user plugin only (skips
+                     packages, services, udev, keyd, hyprbars, sudoers and
+                     restarting a running shell)
 --skip-version-check Bypass the Hyprland/Quickshell version gate
 --mirror auto|cn|official
                      Package mirror: auto (default; Chinese mirrors first,
-                     official fallback), cn (same, with a warning when no
-                     Chinese mirror answers), or official (system repositories
-                     only)
+                     official fallback), cn (same probe and official fallback,
+                     with a warning when no Chinese mirror answers), or
+                     official (system repositories only)
 --cmd-key SUPER|ALT  Primary modifier (default SUPER; ALT for PC keyboards)
---wallpaper PATH     Absolute wallpaper path (else first image in
-                     ~/.config/hypr/wallpapers)
---with-keyd          Optional keyd text-navigation configs (Arch only)
---with-nmcli-sudo    NOPASSWD sudoers rule for nmcli/rfkill, so the
-                     Settings network editor can save profiles
+--wallpaper PATH     Absolute wallpaper path (else existing config or first
+                     image in ~/.config/hypr/wallpapers)
+--with-keyd          Optional keyd text-navigation configs (Arch only;
+                     [alt] word-jump conflicts with --cmd-key ALT)
+--with-nmcli-sudo    Narrowed ALL=(root) NOPASSWD sudoers fallback for
+                     nmcli/rfkill if Polkit/uaccess denies network or
+                     Bluetooth changes
 --no-hyprbars        Skip the optional hyprpm/hyprbars plugin
 ```
 
@@ -91,11 +98,14 @@ The installer:
 and BFSU for the current distribution and uses the first reachable mirror for
 `pacman`/`dnf`. If that mirror fails during the install, the installer retries
 with the system repository configuration, so the official mirrors are always
-the fallback.
+the fallback. On Arch derivatives whose mirrorlist does not point to upstream
+Arch repositories (such as Manjaro or Garuda), the installer keeps the system
+repositories instead of substituting upstream Arch mirrors.
 
 Mirror configuration is temporary: Arch uses a generated `pacman.conf` and
 mirrorlist under `/tmp`, and Fedora uses a generated `dnf.conf`/`reposdir`
-under `/tmp`. The system files (`/etc/pacman.conf`,
+under `/tmp` (rewriting only the primary repository section and leaving
+debuginfo/source sections untouched). The system files (`/etc/pacman.conf`,
 `/etc/pacman.d/mirrorlist`, `/etc/yum.repos.d`) are not modified. Fedora
 44/45 ships its vendor repository files under `/usr/share/dnf5/repos.d`;
 the installer reads both that directory and `/etc/yum.repos.d`.
@@ -104,8 +114,8 @@ Two sources have no Chinese mirror and stay official: the
 `pm4rcin/Hyprland` COPR (Hyprland, Quickshell and
 `xdg-desktop-portal-hyprland`) and the GitHub repository that `hyprpm` clones
 for hyprbars. `--mirror official` disables the Chinese probe entirely;
-`--mirror cn` behaves like `auto` but emits an explicit warning if no Chinese
-mirror answers.
+`--mirror cn` probes Chinese mirrors the same way as `auto` and falls back to
+the system repositories with a warning if no Chinese mirror answers.
 
 ## Dependencies
 
@@ -122,10 +132,10 @@ reference if you prefer to install packages yourself.
 | Screenshots | `grim`, `wl-clipboard`, `imagemagick`, `libnotify` | `grim`, `wl-clipboard`, `ImageMagick`, `libnotify` |
 | Clipboard history | `cliphist`, `wl-clipboard` | `cliphist`, `wl-clipboard` |
 | Audio | `pipewire`, `pipewire-pulse`, `wireplumber` | `pipewire`, `pipewire-pulseaudio`, `wireplumber` |
-| Network / Bluetooth | `networkmanager`, `wpa_supplicant`, `bluez`, `bluez-utils`, `linux-firmware` | `NetworkManager`, `NetworkManager-wifi`, `wpa_supplicant`, `linux-firmware`, `bluez` |
-| Installer / mirror probe | `curl` | `curl` |
+| Network / Bluetooth / PPPoE | `networkmanager`, `wpa_supplicant`, `bluez`, `bluez-utils`, `linux-firmware` | `NetworkManager`, `NetworkManager-wifi`, `NetworkManager-ppp`, `wpa_supplicant`, `linux-firmware`, `bluez` |
+| JSON / D-Bus / installer helpers | `jq`, `curl` (`dbus` in base) | `jq`, `curl`, `dbus-tools` |
 | Enable the Fedora COPR | — | `dnf5-plugins` (DNF5) or `dnf-plugins-core` (DNF4) |
-| Power / brightness | `upower`, `power-profiles-daemon`, `brightnessctl` | same |
+| Power / brightness | `upower`, `power-profiles-daemon`, `brightnessctl` | same (`tuned-ppd` also supported via D-Bus) |
 | Input method | `fcitx5`, `fcitx5-configtool` | same |
 | Fonts | `inter-font`, `ttf-jetbrains-mono-nerd`, `noto-fonts-cjk` | `rsms-inter-fonts`, `jetbrains-mono-fonts`, `google-noto-sans-cjk-fonts` |
 | PAM (lock screen) | `pam` | `pam` |
@@ -141,18 +151,22 @@ started only if present.
 
 - **Log out and back in.** The Lua config, `hyprpm` plugins and the
   `clarity-minimize` plugin load at compositor start. A `hyprctl reload` picks
-  up most config changes but does not re-run the autostart block.
+  up most config changes but does not re-run the autostart block. If you ran
+  with `--user-only`, restart any running `quickshell` instance so it picks up
+  the new QML directory.
 - **Wallpaper:** put an image in `~/.config/hypr/wallpapers/` and pick it in
   **Settings → Wallpaper**, or rerun with `--wallpaper /path/image.png`. No
   image is bundled.
 - **Input method:** `fcitx5` is started, but its keyboard layout/hotkey
   configuration is personal and is **not** in this repository. Configure it
   with `fcitx5-configtool`.
-- **Network editing:** the Settings adapter/PPPoE pages write with
-  `sudo -n nmcli` and toggle Bluetooth with `sudo -n rfkill`. Either run the
-  installer with `--with-nmcli-sudo` (adds a rule limited to those two
-  binaries), or use a polkit authentication agent. Reads and the Wi-Fi panel
-  work without this.
+- **Network editing & Bluetooth:** the Settings adapter/PPPoE pages and
+  Bluetooth toggle call `nmcli`/`rfkill` directly first (working out of the
+  box on local desktop sessions via Polkit and systemd `uaccess` ACLs) and
+  only fall back to `sudo -n` if permission is denied. If editing IP/DNS or
+  unblocking Bluetooth fails in your session, rerun the installer with
+  `--with-nmcli-sudo` (adds a narrowed `ALL=(root) NOPASSWD` rule limited to
+  those two binaries).
 - **Hyprland upgrades:** rebuild the plugin (`make -C
   hypr/clarity-minimize-plugin && install -Dm755
   hypr/clarity-minimize-plugin/clarity-minimize.so
@@ -176,11 +190,12 @@ qs -c clarity-shell ipc call core ping     # -> pong
 | `cmd + Return` | kitty |
 | `cmd + E` | Clarity Finder |
 | `cmd + ,` | Settings |
+| `cmd + N` | notification history center |
 | `cmd + Q` | close window |
-| `cmd + M` / `cmd + Shift + M` | minimize / restore (`special:minimized`) |
+| `cmd + M` / `cmd + Shift + M` | minimize / restore last minimized window on active workspace |
 | `ctrl + cmd + F` | maximize keeping the dock |
 | `ctrl + cmd + Shift + F` | true fullscreen |
-| `cmd + Tab` | window switcher |
+| `cmd + Tab` / `cmd + Shift + Tab` | workspace-isolated window switcher (next / prev) |
 | `cmd + 1…4`, `ctrl + ←/→` | workspaces |
 | `cmd + Shift + 3` | screenshot to clipboard |
 | `cmd + Shift + 4` | region screenshot overlay |

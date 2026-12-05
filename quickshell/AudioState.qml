@@ -14,10 +14,30 @@ Item {
     height: 0
 
     // PipeWire objects are lazily bound: without a tracker the `audio`
-    // sub-interface stays empty (volume reads 0). Binding the default sink and
-    // source here is what makes volume/muted actually populate.
+    // sub-interface stays empty (volume reads 0). Binding the default sink,
+    // default source, and active playback stream nodes keeps volumes live.
     PwObjectTracker {
         objects: [Pipewire.defaultAudioSink, Pipewire.defaultAudioSource]
+    }
+
+    readonly property var streamNodes: {
+        var out = [];
+        var list = root._nodes();
+        if (!list)
+            return out;
+        for (var i = 0; i < list.length; i++) {
+            var n = list[i];
+            if (!n || !n.audio)
+                continue;
+            if (!n.isStream || !n.isSink)
+                continue;
+            out.push(n);
+        }
+        return out;
+    }
+
+    PwObjectTracker {
+        objects: root.streamNodes
     }
 
     readonly property var sink: Pipewire.defaultAudioSink
@@ -48,26 +68,28 @@ Item {
         return Pipewire.nodes.values;
     }
 
+    function streamLabel(n) {
+        if (!n)
+            return "";
+        var app = "";
+        if (n.properties)
+            app = n.properties["application.name"] || "";
+        if (app === "")
+            app = root.labelFor(n);
+        return app;
+    }
+
     // Playback streams (per-application volume rows).
     function streams() {
         var out = [];
-        var list = root._nodes();
-        if (!list)
-            return out;
+        var list = root.streamNodes;
         for (var i = 0; i < list.length; i++) {
             var n = list[i];
             if (!n || !n.audio)
                 continue;
-            if (!n.isStream || !n.isSink)
-                continue;
-            var app = "";
-            if (n.properties)
-                app = n.properties["application.name"] || "";
-            if (app === "")
-                app = root.labelFor(n);
             out.push({
                 id: n.id,
-                label: app,
+                label: root.streamLabel(n),
                 volume: n.audio.volume,
                 muted: n.audio.muted
             });

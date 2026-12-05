@@ -52,8 +52,9 @@ else
 fi
 
 echo "3. Commands"
-for c in hyprctl hyprpm hyprpaper hyprlock kitty thunar grim wl-copy wl-paste \
-         cliphist jq brightnessctl magick fcitx5 notify-send; do
+for c in hyprctl hyprpm hyprpaper hyprlock hyprsunset kitty thunar grim wl-copy wl-paste \
+         cliphist jq brightnessctl magick fcitx5 notify-send \
+         dbus-update-activation-environment dbus-monitor nmcli xdg-open; do
     if command -v "$c" >/dev/null 2>&1; then
         pass "$c"
     else
@@ -87,6 +88,183 @@ if grep -RIn --exclude='*.bak.*' --exclude='clarity-minimize.so' '/home/' \
         "$ROOT/quickshell" "$ROOT/hypr" "$ROOT/keyd" | head -5
 else
     pass "no hard-coded /home/ paths in deployed files"
+fi
+
+echo "6. Installer unit tests"
+UT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/clarity-check-ut.XXXXXX")"
+trap '[[ -n "${UT_DIR:-}" && -d "$UT_DIR" ]] && rm -rf -- "$UT_DIR"' EXIT
+
+# 6a. detect_distro (Arch, Manjaro, Fedora)
+ut_detect_distro() {
+    local osr="$1" expect_family="$2" expect_id="$3" expect_ver="${4:-}"
+    (
+        # shellcheck disable=SC2030
+        export CLARITY_OS_RELEASE="$osr"
+        # shellcheck disable=SC1091
+        source "$ROOT/install.sh"
+        detect_distro >/dev/null 2>&1
+        [[ "$FAMILY" == "$expect_family" && "$DISTRO_ID" == "$expect_id" ]] \
+            && { [[ -z "$expect_ver" ]] || [[ "$VERSION_ID" == "$expect_ver" ]]; }
+    )
+}
+
+printf 'ID=arch\nPRETTY_NAME="Arch Linux"\n' > "$UT_DIR/os-arch"
+if ut_detect_distro "$UT_DIR/os-arch" arch arch; then
+    pass "detect_distro: Arch"
+else
+    fail "detect_distro: Arch"
+fi
+
+printf 'ID=manjaro\nID_LIKE=arch\nPRETTY_NAME="Manjaro Linux"\n' > "$UT_DIR/os-manjaro"
+if ut_detect_distro "$UT_DIR/os-manjaro" arch manjaro; then
+    pass "detect_distro: Manjaro"
+else
+    fail "detect_distro: Manjaro"
+fi
+
+printf 'ID=fedora\nVERSION_ID=45\nPRETTY_NAME="Fedora Linux 45"\n' > "$UT_DIR/os-fedora"
+if ut_detect_distro "$UT_DIR/os-fedora" fedora fedora 45; then
+    pass "detect_distro: Fedora"
+else
+    fail "detect_distro: Fedora"
+fi
+
+# 6b. fedora_rewrite_repo: metalink only (inserts baseurl cleanly after [section])
+cat > "$UT_DIR/metalink-only.repo" <<'EOF'
+[fedora]
+name=Fedora $releasever - $basearch
+metalink=https://mirrors.fedoraproject.org/metalink?repo=fedora-$releasever&arch=$basearch
+enabled=1
+EOF
+if (
+    # shellcheck disable=SC1091
+    source "$ROOT/install.sh"
+    # shellcheck disable=SC2016
+    url='https://mirrors.tuna.tsinghua.edu.cn/fedora/releases/$releasever/Everything/$basearch/os/'
+    fedora_rewrite_repo "$UT_DIR/metalink-only.repo" "$url" >/dev/null 2>&1
+    line1="$(sed -n '1p' "$UT_DIR/metalink-only.repo")"
+    line2="$(sed -n '2p' "$UT_DIR/metalink-only.repo")"
+    [[ "$line1" == "[fedora]" ]] \
+        && [[ "$line2" == "baseurl=$url" ]] \
+        && ! grep -Eq '^[[:space:]]*metalink[[:space:]]*=' "$UT_DIR/metalink-only.repo"
+); then
+    pass "fedora_rewrite_repo: metalink only"
+else
+    fail "fedora_rewrite_repo: metalink only"
+fi
+
+# 6c. fedora_rewrite_repo: commented baseurl with whitespace + mirrorlist
+cat > "$UT_DIR/commented-baseurl.repo" <<'EOF'
+[updates]
+name=Fedora $releasever - Updates
+# baseurl = http://download.example/pub/fedora/linux/updates/$releasever/Everything/$basearch/
+mirrorlist=https://mirrors.fedoraproject.org/mirrorlist?repo=updates-$releasever
+enabled=1
+EOF
+if (
+    # shellcheck disable=SC1091
+    source "$ROOT/install.sh"
+    # shellcheck disable=SC2016
+    url='https://mirrors.tuna.tsinghua.edu.cn/fedora/updates/$releasever/Everything/$basearch/'
+    fedora_rewrite_repo "$UT_DIR/commented-baseurl.repo" "$url" >/dev/null 2>&1
+    grep -Fxq "baseurl=$url" "$UT_DIR/commented-baseurl.repo" \
+        && ! grep -Eq '^[[:space:]]*mirrorlist[[:space:]]*=' "$UT_DIR/commented-baseurl.repo"
+); then
+    pass "fedora_rewrite_repo: commented baseurl + mirrorlist"
+else
+    fail "fedora_rewrite_repo: commented baseurl + mirrorlist"
+fi
+
+# 6d. fedora_rewrite_repo: multi-section debuginfo/source preservation
+cat > "$UT_DIR/multi-section.repo" <<'EOF'
+[fedora]
+name=Fedora $releasever - $basearch
+#baseurl=http://download.example/pub/fedora/linux/releases/$releasever/Everything/$basearch/os/
+metalink=https://mirrors.fedoraproject.org/metalink?repo=fedora-$releasever&arch=$basearch
+enabled=1
+
+[fedora-debuginfo]
+name=Fedora $releasever - Debug
+#baseurl=http://download.example/pub/fedora/linux/releases/$releasever/Everything/$basearch/debug/tree/
+metalink=https://mirrors.fedoraproject.org/metalink?repo=fedora-debug-$releasever&arch=$basearch
+enabled=0
+
+[fedora-source]
+name=Fedora $releasever - Source
+metalink=https://mirrors.fedoraproject.org/metalink?repo=fedora-source-$releasever&arch=$basearch
+enabled=0
+EOF
+if (
+    # shellcheck disable=SC1091
+    source "$ROOT/install.sh"
+    # shellcheck disable=SC2016
+    url='https://mirrors.tuna.tsinghua.edu.cn/fedora/releases/$releasever/Everything/$basearch/os/'
+    fedora_rewrite_repo "$UT_DIR/multi-section.repo" "$url" >/dev/null 2>&1
+    # First section rewritten; debuginfo and source sections preserved intact.
+    baseurl_count="$(grep -Ec '^[[:space:]]*baseurl[[:space:]]*=' "$UT_DIR/multi-section.repo")"
+    # shellcheck disable=SC2016
+    [[ "$baseurl_count" -eq 1 ]] \
+        && grep -Fxq "baseurl=$url" "$UT_DIR/multi-section.repo" \
+        && grep -Fq 'metalink=https://mirrors.fedoraproject.org/metalink?repo=fedora-debug-$releasever&arch=$basearch' "$UT_DIR/multi-section.repo" \
+        && grep -Fq '#baseurl=http://download.example/pub/fedora/linux/releases/$releasever/Everything/$basearch/debug/tree/' "$UT_DIR/multi-section.repo" \
+        && grep -Fq 'metalink=https://mirrors.fedoraproject.org/metalink?repo=fedora-source-$releasever&arch=$basearch' "$UT_DIR/multi-section.repo"
+); then
+    pass "fedora_rewrite_repo: multi-section debuginfo/source preserved"
+else
+    fail "fedora_rewrite_repo: multi-section debuginfo/source preserved"
+fi
+
+# 6e. arch_make_pacman_config: Arch allowed, Manjaro refused
+cat > "$UT_DIR/pacman.conf" <<'EOF'
+[options]
+HoldPkg = pacman glibc
+
+[core]
+Include = /etc/pacman.d/mirrorlist
+
+[extra]
+Include = /etc/pacman.d/mirrorlist
+EOF
+cat > "$UT_DIR/manjaro-mirrorlist" <<'EOF'
+Server = https://mirrors.example.org/manjaro/stable/$repo/$arch
+EOF
+
+if (
+    CLARITY_PACMAN_CONF="$UT_DIR/pacman.conf"
+    export CLARITY_PACMAN_CONF
+    # shellcheck disable=SC1091
+    source "$ROOT/install.sh"
+    # shellcheck disable=SC2034
+    DISTRO_ID="arch"
+    # shellcheck disable=SC2034
+    CN_MIRRORS_REACHED=(https://mirrors.tuna.tsinghua.edu.cn/archlinux)
+    conf="$(arch_make_pacman_config 2>/dev/null)"
+    # shellcheck disable=SC2016
+    [[ -r "$conf" ]] \
+        && grep -Fq "$TMP_DIR/mirrorlist" "$conf" \
+        && grep -Fq 'Server = https://mirrors.tuna.tsinghua.edu.cn/archlinux/$repo/os/$arch' "$TMP_DIR/mirrorlist" \
+        && grep -Fq '/etc/pacman.d/mirrorlist' "$UT_DIR/pacman.conf"
+); then
+    pass "arch_make_pacman_config: Arch generates temporary config"
+else
+    fail "arch_make_pacman_config: Arch generates temporary config"
+fi
+
+if (
+    CLARITY_PACMAN_CONF="$UT_DIR/pacman.conf"
+    CLARITY_PACMAN_MIRRORLIST="$UT_DIR/manjaro-mirrorlist"
+    export CLARITY_PACMAN_CONF CLARITY_PACMAN_MIRRORLIST
+    # shellcheck disable=SC1091
+    source "$ROOT/install.sh"
+    # shellcheck disable=SC2034
+    DISTRO_ID="manjaro"
+    # shellcheck disable=SC2034
+    CN_MIRRORS_REACHED=(https://mirrors.tuna.tsinghua.edu.cn/archlinux)
+    ! arch_make_pacman_config >/dev/null 2>&1
+); then
+    pass "arch_make_pacman_config: refuses upstream Arch mirrors on Manjaro"
+else
+    fail "arch_make_pacman_config: refuses upstream Arch mirrors on Manjaro"
 fi
 
 echo

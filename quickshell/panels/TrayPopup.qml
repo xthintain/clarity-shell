@@ -4,6 +4,7 @@ import QtQuick
 import QtQuick.Layouts
 import Quickshell
 import Quickshell.Wayland
+import Quickshell.Hyprland
 import ".."
 import "../components"
 
@@ -48,6 +49,20 @@ PanelWindow {
 
     function close() {
         ShellState.trayOpen = false;
+    }
+
+    HyprlandFocusGrab {
+        windows: [popup]
+        active: popup.visible && !TrayMenuState.menuVisible
+        onCleared: {
+            if (!TrayMenuState.menuVisible)
+                ShellState.trayOpen = false;
+        }
+    }
+
+    onVisibleChanged: {
+        if (visible)
+            focusSink.forceActiveFocus();
     }
 
     Item {

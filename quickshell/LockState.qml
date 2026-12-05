@@ -31,7 +31,18 @@ Item {
     property bool secure: false
 
     // Resolved once at startup; PAM needs the real login name.
-    property string userName: ""
+    // Seed immediately from $USER so PAM has a valid fallback if `id -un` is slow or fails.
+    property string userName: String(Quickshell.env("USER") || "")
+
+    // Current logind session object path (e.g. /org/freedesktop/login1/session/_32)
+    // used to filter org.freedesktop.login1.Session.Lock to this session only.
+    property string _sessionPath: ""
+    property bool _sleepPending: false
+    property bool _inhibitAvailable: true
+    property int _inhibitRetries: 0
+    property int _watcherRetries: 0
+    property bool _watcherUnavailable: false
+    property string _pendingSignal: ""
 
     // PAM service used for authentication. "login" is the system default; a
     // test service can be pointed at via IPC (lock pamConfig <name> <dir>).
@@ -53,10 +64,37 @@ Item {
         }
     }
 
+    Process {
+        id: sessionPathProc
+        command: ["sh", "-c",
+            "command -v busctl >/dev/null 2>&1 || exit 0; "
+            + "busctl --system call org.freedesktop.login1 /org/freedesktop/login1 "
+            + "org.freedesktop.login1.Manager GetSession s \"${XDG_SESSION_ID:-auto}\" 2>/dev/null"]
+        running: true
+        stdout: SplitParser {
+            onRead: function (line) {
+                var m = /"(\/org\/freedesktop\/login1\/session\/[^"]+)"/.exec(String(line));
+                if (m && m[1])
+                    root._sessionPath = m[1];
+            }
+        }
+    }
+
     readonly property bool canSubmit: root.password.length > 0 && !root.authenticating
 
     // ---- actions ------------------------------------------------------------
+    function _closeAllOverlays() {
+        ShellState.closeAll();
+        TrayMenuState.closeMenu();
+        DockState.closeMenu();
+        DockState.clearPreview();
+        ScreenshotState.cancel();
+        if (SwitcherState.open)
+            SwitcherState.closeSwitcher();
+    }
+
     function lock() {
+        root._closeAllOverlays();
         if (root.locked)
             return;
         root.password = "";
@@ -101,6 +139,8 @@ Item {
     }
 
     function setPamService(name, dir) {
+        if (root.locked)
+            return "locked-refused";
         root.pamConfig = name && name !== "" ? name : "login";
         root.pamConfigDirectory = (dir && dir !== "") ? dir : "/etc/pam.d";
         return root.pamConfig + (root.pamConfigDirectory !== "" ? "@" + root.pamConfigDirectory : "");
@@ -171,31 +211,167 @@ Item {
         }
     }
 
-    // ---- loginctl / systemd lock-session bridge ---------------------------
-    // `loginctl lock-session` (what the old hypridle.conf used as lock_cmd and
-    // before_sleep_cmd) only emits an org.freedesktop.login1.Session Lock
-    // signal on the system bus. With hyprlock gone nothing listens to it, so
-    // the session would silently stay unlocked. Watch that signal and lock.
+    // ---- loginctl / systemd lock-session & PrepareForSleep bridge ---------
+    // Watch both org.freedesktop.login1.Session.Lock (filtered to the current
+    // session path when resolved) and org.freedesktop.login1.Manager.PrepareForSleep.
+    // Hold a delay sleep inhibitor so systemd waits until WlSessionLock.secure
+    // is granted before suspending the machine.
+    onSecureChanged: {
+        if (root.secure && root._sleepPending)
+            root._releaseSleepInhibitor();
+    }
+
+    function _releaseSleepInhibitor() {
+        sleepReleaseFallback.stop();
+        if (sleepInhibitor.running)
+            sleepInhibitor.running = false;
+    }
+
+    function _acquireSleepInhibitor() {
+        if (!root._inhibitAvailable || root._sleepPending)
+            return;
+        if (!sleepInhibitor.running)
+            sleepInhibitor.running = true;
+    }
+
+    function _onPrepareForSleep(starting) {
+        if (starting) {
+            root._sleepPending = true;
+            root.lock();
+            if (root.secure)
+                root._releaseSleepInhibitor();
+            else
+                sleepReleaseFallback.restart();
+        } else {
+            root._sleepPending = false;
+            sleepReleaseFallback.stop();
+            root._acquireSleepInhibitor();
+        }
+    }
+
     Process {
-        id: lockSignalWatcher
-        command: ["stdbuf", "-oL", "dbus-monitor", "--system",
-                  "type='signal',interface='org.freedesktop.login1.Session',member='Lock'"]
+        id: sleepInhibitor
+        command: ["sh", "-c",
+            "command -v systemd-inhibit >/dev/null 2>&1 || exit 127; "
+            + "exec systemd-inhibit --what=sleep --who=ClarityShell "
+            + "--why='Lock before sleep' --mode=delay "
+            + "sh -c 'trap \"exit 0\" TERM INT; while :; do sleep 3600 & wait $!; done'"]
         running: true
-        stdout: SplitParser {
-            onRead: function (line) {
-                if (String(line).indexOf("member=Lock") !== -1)
-                    root.lock();
+        onStarted: inhibitStableTimer.restart()
+        onExited: function (code) {
+            inhibitStableTimer.stop();
+            if (code === 127) {
+                root._inhibitAvailable = false;
+                return;
+            }
+            if (!root._sleepPending && root._inhibitAvailable && root._inhibitRetries < 5) {
+                root._inhibitRetries += 1;
+                inhibitRetryTimer.interval = 5000 * Math.pow(2, root._inhibitRetries - 1);
+                inhibitRetryTimer.restart();
             }
         }
-        // dbus-monitor should never exit; restart if the bus drops.
-        onExited: lockWatcherRetry.restart()
+    }
+
+    Timer {
+        id: inhibitStableTimer
+        interval: 15000
+        repeat: false
+        onTriggered: root._inhibitRetries = 0
+    }
+
+    Timer {
+        id: inhibitRetryTimer
+        interval: 5000
+        repeat: false
+        onTriggered: root._acquireSleepInhibitor()
+    }
+
+    // Safety cap: if the compositor never reports WlSessionLock.secure within
+    // 2.5s, release the delay lock so suspend is not stalled indefinitely.
+    Timer {
+        id: sleepReleaseFallback
+        interval: 2500
+        repeat: false
+        onTriggered: root._releaseSleepInhibitor()
+    }
+
+    Process {
+        id: lockSignalWatcher
+        command: ["sh", "-c",
+            "command -v dbus-monitor >/dev/null 2>&1 || exit 127; "
+            + "if command -v stdbuf >/dev/null 2>&1; then "
+            + "  exec stdbuf -oL dbus-monitor --system \"$@\"; "
+            + "else "
+            + "  exec dbus-monitor --system \"$@\"; "
+            + "fi",
+            "_",
+            "type='signal',interface='org.freedesktop.login1.Session',member='Lock'",
+            "type='signal',interface='org.freedesktop.login1.Manager',member='PrepareForSleep'"]
+        running: true
+        onStarted: watcherStableTimer.restart()
+        stdout: SplitParser {
+            onRead: function (line) {
+                var s = String(line);
+                if (s.indexOf("signal ") === 0) {
+                    if (s.indexOf("interface=org.freedesktop.login1.Session") !== -1
+                        && s.indexOf("member=Lock") !== -1) {
+                        root._pendingSignal = "";
+                        var pm = /path=([^;\s]+)/.exec(s);
+                        var sigPath = pm ? pm[1] : "";
+                        if (root._sessionPath === "" || sigPath === "" || sigPath === root._sessionPath)
+                            root.lock();
+                    } else if (s.indexOf("interface=org.freedesktop.login1.Manager") !== -1
+                               && s.indexOf("member=PrepareForSleep") !== -1) {
+                        root._pendingSignal = "PrepareForSleep";
+                    } else {
+                        root._pendingSignal = "";
+                    }
+                    return;
+                }
+                if (root._pendingSignal === "PrepareForSleep") {
+                    if (s.indexOf("boolean true") !== -1) {
+                        root._pendingSignal = "";
+                        root._onPrepareForSleep(true);
+                    } else if (s.indexOf("boolean false") !== -1) {
+                        root._pendingSignal = "";
+                        root._onPrepareForSleep(false);
+                    }
+                }
+            }
+        }
+        onExited: function (code) {
+            watcherStableTimer.stop();
+            root._pendingSignal = "";
+            if (code === 127) {
+                root._watcherUnavailable = true;
+                console.warn("LockState: dbus-monitor unavailable; login1 Lock/PrepareForSleep bridge disabled");
+                return;
+            }
+            if (root._watcherRetries < 5) {
+                root._watcherRetries += 1;
+                lockWatcherRetry.interval = 5000 * Math.pow(2, root._watcherRetries - 1);
+                lockWatcherRetry.restart();
+            } else {
+                console.warn("LockState: dbus-monitor exited repeatedly; giving up after 5 retries");
+            }
+        }
+    }
+
+    Timer {
+        id: watcherStableTimer
+        interval: 15000
+        repeat: false
+        onTriggered: root._watcherRetries = 0
     }
 
     Timer {
         id: lockWatcherRetry
         interval: 5000
         repeat: false
-        onTriggered: lockSignalWatcher.running = true
+        onTriggered: {
+            if (!root._watcherUnavailable)
+                lockSignalWatcher.running = true;
+        }
     }
 
     Timer {

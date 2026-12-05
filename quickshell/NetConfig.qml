@@ -9,8 +9,8 @@
 // Wi-Fi device, otherwise iwd is used when its station is available.
 //
 // Reads are batched `nmcli -g` / `iwctl` / `ip` calls in one sh script (nmcli
-// 1.58 has no --json). Writes go through `sudo -n nmcli` because this session
-// has passwordless sudo and no polkit authentication agent.
+// 1.58 has no --json). Writes try `nmcli` directly first (Polkit / local
+// session) and fall back to `sudo -n nmcli` only on permission failure.
 pragma Singleton
 import QtQuick
 import Quickshell
@@ -25,6 +25,9 @@ Item {
     property string _writeNotice: ""
     property bool _pendingDetail: false
     property bool _pendingAdapters: false
+    property bool _pendingProfile: false
+    property bool _autoconnectRollbackArmed: false
+    property bool _autoconnectPrev: true
     property bool _detected: false
     property string _pppoePendingName: ""
 
@@ -100,11 +103,59 @@ Item {
         return "'" + String(s).replace(/'/g, "'\\''") + "'";
     }
 
+    function _stripAnsi(s) {
+        return String(s || "").replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
+    }
+
+    // POSIX sed filter to strip ANSI color/style sequences emitted by iwctl.
+    readonly property string _stripAnsiSh: "sed \"s/$(printf '\\033')\\[[0-9;]*[a-zA-Z]//g\""
+
+    // Convert nmcli -t colon-delimited lines to \037-delimited lines while
+    // properly unescaping \: and \\ inside field values.
+    readonly property string _nmTerseAwk:
+        "awk '{"
+        + "out=\"\"; n=length($0); i=1; "
+        + "while (i<=n) { "
+        + "ch=substr($0,i,1); "
+        + "if (ch==\"\\\\\" && i<n) { "
+        + "nx=substr($0,i+1,1); "
+        + "if (nx==\":\" || nx==\"\\\\\") { out=out nx; i+=2; continue; } "
+        + "} "
+        + "if (ch==\":\") out=out \"\\037\"; else out=out ch; "
+        + "i++; "
+        + "} print out; }'"
+
+    // Wrap one or more `run_nm ...` commands with a direct-first, sudo-n-on-
+    // permission-failure helper, chained via `&&` so failures never get masked.
+    function _nmWriteScript(cmds) {
+        var helper =
+            "run_nm() {\n"
+            + "  out=$(nmcli \"$@\" 2>&1)\n"
+            + "  rc=$?\n"
+            + "  if [ \"$rc\" -eq 0 ]; then\n"
+            + "    [ -n \"$out\" ] && printf '%s\\n' \"$out\"\n"
+            + "    return 0\n"
+            + "  fi\n"
+            + "  case \"$out\" in\n"
+            + "    *[Nn]ot\\ authorized*|*[Pp]ermission*|*[Aa]uthorization*|*[Aa]ccess\\ denied*|*polkit*|*Polkit*)\n"
+            + "      if sout=$(sudo -n nmcli \"$@\" 2>&1); then\n"
+            + "        [ -n \"$sout\" ] && printf '%s\\n' \"$sout\"\n"
+            + "        return 0\n"
+            + "      fi\n"
+            + "      ;;\n"
+            + "  esac\n"
+            + "  printf '%s\\n' \"$out\" >&2\n"
+            + "  return \"$rc\"\n"
+            + "}\n";
+        return helper + cmds.join(" && ");
+    }
+
     function _adaptersScript() {
         if (root.backendMode === "iwd")
             return root._iwdAdaptersScript();
         return "nmcli -t -f DEVICE,TYPE,STATE,CONNECTION device status 2>/dev/null | "
-             + "while IFS=: read -r d t s c; do "
+             + root._nmTerseAwk + " | "
+             + "while IFS=\"$(printf '\\037')\" read -r d t s c; do "
              + "case \"$t\" in ethernet|wifi) "
              + "printf '%s\\037%s\\037%s\\037%s\\037%s\\n' \"$d\" \"$t\" \"$s\" \"$c\" "
              + "\"$(nmcli -g IP4.ADDRESS device show \"$d\" 2>/dev/null | paste -sd, -)\";; "
@@ -117,12 +168,14 @@ Item {
              + "hasw=0; [ \"$nm\" = 1 ] && nmcli -t -f TYPE device status 2>/dev/null | grep -qx wifi && hasw=1\n"
              + "st=\"\"; pw=0\n"
              + "if [ \"$iwd\" = 1 ]; then\n"
-             + "st=$(iwctl station list 2>/dev/null | sed 's/^ *//' | awk -F' {2,}' '/^-{5,}/{seen++; next} seen>=2 && $1!=\"\" {print $1; exit}')\n"
-             + "if [ -n \"$st\" ]; then pw=$(iwctl device \"$st\" show 2>/dev/null | sed 's/^ *//' | awk -F' {2,}' '/^Powered/ {print ($2 == \"on\") ? 1 : 0; exit}'); fi\n"
+             + "st=$(iwctl station list 2>/dev/null | " + root._stripAnsiSh + " | sed 's/^ *//' | awk -F' {2,}' '/^-{5,}/{seen++; next} seen>=2 && $1!=\"\" {print $1; exit}')\n"
+             + "if [ -n \"$st\" ]; then pw=$(iwctl device \"$st\" show 2>/dev/null | " + root._stripAnsiSh + " | sed 's/^ *//' | awk -F' {2,}' '/^Powered/ {print ($2 == \"on\") ? 1 : 0; exit}'); fi\n"
              + "fi\n"
              + "ppp=0; if [ \"$nm\" = 1 ] && command -v pppd >/dev/null 2>&1; then "
-             + "{ ls /usr/lib/NetworkManager/*/libnm-ppp-plugin.so >/dev/null 2>&1 "
-             + "|| [ -e /usr/lib/NetworkManager/libnm-ppp-plugin.so ]; } && ppp=1; fi\n"
+             + "for p in /usr/lib64/NetworkManager/*/libnm-ppp-plugin.so /usr/lib64/NetworkManager/libnm-ppp-plugin.so "
+             + "/usr/lib/NetworkManager/*/libnm-ppp-plugin.so /usr/lib/NetworkManager/libnm-ppp-plugin.so "
+             + "/usr/lib/*/NetworkManager/*/libnm-ppp-plugin.so; do "
+             + "if [ -e \"$p\" ]; then ppp=1; break; fi; done; fi\n"
              + "printf '%s\\037%s\\037%s\\037%s\\037%s\\037%s\\n' \"$nm\" \"$iwd\" \"$hasw\" \"$st\" \"$ppp\" \"$pw\"";
     }
 
@@ -130,8 +183,9 @@ Item {
         var dev = root._q(root.iwdStation);
         return "wdev=" + dev + "\n"
              + "if [ -n \"$wdev\" ]; then\n"
-             + "st=$(iwctl station \"$wdev\" show 2>/dev/null | sed 's/^ *//' | awk -F' {2,}' '/^State/ {print $2; exit}')\n"
-             + "cn=$(iwctl station \"$wdev\" show 2>/dev/null | sed 's/^ *//' | awk -F' {2,}' '/^Connected network/ {print $2; exit}')\n"
+             + "show=$(iwctl station \"$wdev\" show 2>/dev/null | " + root._stripAnsiSh + " | sed 's/^ *//')\n"
+             + "st=$(printf '%s\\n' \"$show\" | awk -F' {2,}' '/^State/ {print $2; exit}')\n"
+             + "cn=$(printf '%s\\n' \"$show\" | awk -F' {2,}' '/^Connected network/ {print $2; exit}')\n"
              + "ip4=$(ip -4 -o addr show dev \"$wdev\" 2>/dev/null | awk '{print $4}' | head -1)\n"
              + "printf '%s\\037wifi\\037%s\\037%s\\037%s\\n' \"$wdev\" \"$st\" \"$cn\" \"$ip4\"\n"
              + "fi\n"
@@ -165,12 +219,13 @@ Item {
               + "\"$st\" \"$cn\" \"$hw\" \"$a4\" \"$g4\" \"$d4\" \"$a6\" \"$g6\" \"$d6\" \"$dev\"\n";
         if (type === "ethernet") {
             s += "nmcli -t -f NAME,UUID,TYPE,DEVICE connection show 2>/dev/null | "
-               + "while IFS=: read -r n u tp dv; do "
+               + root._nmTerseAwk + " | "
+               + "while IFS=\"$(printf '\\037')\" read -r n u tp dv; do "
                + "if [ \"$tp\" = \"802-3-ethernet\" ] && { [ -z \"$dv\" ] || [ \"$dv\" = \"$dev\" ]; }; then "
                + "printf '%s\\037%s\\n' \"$u\" \"$n\"; fi; done";
         } else if (conn !== "") {
-            s += "u=$(nmcli -g connection.uuid connection show " + root._q(conn) + " 2>/dev/null)\n"
-               + "n=$(nmcli -g connection.id connection show " + root._q(conn) + " 2>/dev/null)\n"
+            s += "u=$(nmcli -g connection.uuid connection show id " + root._q(conn) + " 2>/dev/null)\n"
+               + "n=$(nmcli -g connection.id connection show id " + root._q(conn) + " 2>/dev/null)\n"
                + "printf '%s\\037%s\\n' \"$u\" \"$n\"";
         }
         return s;
@@ -186,8 +241,9 @@ Item {
               + "g6=$(ip -6 route show default dev \"$dev\" 2>/dev/null | awk '{print $3; exit}')\n"
               + "cn=\"\"; st=$(cat /sys/class/net/\"$dev\"/operstate 2>/dev/null)\n";
         if (type === "wifi") {
-            s += "st=$(iwctl station \"$dev\" show 2>/dev/null | sed 's/^ *//' | awk -F' {2,}' '/^State/ {print $2; exit}')\n"
-               + "cn=$(iwctl station \"$dev\" show 2>/dev/null | sed 's/^ *//' | awk -F' {2,}' '/^Connected network/ {print $2; exit}')\n";
+            s += "show=$(iwctl station \"$dev\" show 2>/dev/null | " + root._stripAnsiSh + " | sed 's/^ *//')\n"
+               + "st=$(printf '%s\\n' \"$show\" | awk -F' {2,}' '/^State/ {print $2; exit}')\n"
+               + "cn=$(printf '%s\\n' \"$show\" | awk -F' {2,}' '/^Connected network/ {print $2; exit}')\n";
         }
         s += "printf '%s\\037%s\\037%s\\037%s\\037%s\\037%s\\037%s\\037%s\\037%s\\037%s\\n' "
            + "\"$st\" \"$cn\" \"$hw\" \"$a4\" \"$g4\" \"$d4\" \"$a6\" \"$g6\" \"\" \"$dev\"";
@@ -197,7 +253,7 @@ Item {
     function _profileScript(uuid) {
         var u = root._q(uuid);
         return "u=" + u + "\n"
-             + "g() { nmcli -g \"$1\" connection show \"$u\" 2>/dev/null | paste -sd, -; }\n"
+             + "g() { nmcli -g \"$1\" connection show uuid \"$u\" 2>/dev/null | paste -sd, -; }\n"
              + "printf '%s\\037%s\\037%s\\037%s\\037%s\\037%s\\037%s\\037%s\\037%s\\037%s\\n' "
              + "\"$(g ipv4.method)\" \"$(g ipv4.addresses)\" \"$(g ipv4.gateway)\" "
              + "\"$(g ipv4.dns)\" \"$(g ipv4.dns-search)\" \"$(g ipv6.method)\" "
@@ -211,9 +267,9 @@ Item {
         return "dev=" + dev + "\n"
              + "iwctl station \"$dev\" scan >/dev/null 2>&1\n"
              + "sleep 2\n"
-             + "ssid=$(iwctl station \"$dev\" show 2>/dev/null | sed 's/^ *//' | awk -F' {2,}' '/^Connected network/ {print $2; exit}')\n"
+             + "ssid=$(iwctl station \"$dev\" show 2>/dev/null | " + root._stripAnsiSh + " | sed 's/^ *//' | awk -F' {2,}' '/^Connected network/ {print $2; exit}')\n"
              + "printf '@\\037%s\\n' \"$ssid\"\n"
-             + "iwctl station \"$dev\" get-networks 2>/dev/null | sed 's/^ *//' | awk -F' {2,}' '\n"
+             + "iwctl station \"$dev\" get-networks 2>/dev/null | " + root._stripAnsiSh + " | sed 's/^ *//' | awk -F' {2,}' '\n"
              + "/^-{5,}/ {seen=1; next}\n"
              + "seen && $1!=\"\" && $1 != \"Network name\" {\n"
              + "  gsub(/^ +| +$/,\"\",$1); gsub(/^ +| +$/,\"\",$2); gsub(/^ +| +$/,\"\",$3);\n"
@@ -225,14 +281,15 @@ Item {
     // ---- PPPoE --------------------------------------------------------------
     function _pppoeListScript() {
         return "nmcli -t -f NAME,UUID,TYPE,DEVICE connection show 2>/dev/null | "
-             + "while IFS=: read -r n u t d; do "
+             + root._nmTerseAwk + " | "
+             + "while IFS=\"$(printf '\\037')\" read -r n u t d; do "
              + "[ \"$t\" = \"pppoe\" ] && printf '%s\\037%s\\037%s\\n' \"$u\" \"$n\" \"$d\"; done";
     }
 
     function _pppoeProfileScript(uuid) {
         var u = root._q(uuid);
         return "u=" + u + "\n"
-             + "g() { nmcli -g \"$1\" connection show \"$u\" 2>/dev/null | paste -sd, -; }\n"
+             + "g() { nmcli -g \"$1\" connection show uuid \"$u\" 2>/dev/null | paste -sd, -; }\n"
              + "printf '%s\\037%s\\037%s\\037%s\\037%s\\037%s\\037%s\\n' "
              + "\"$(g connection.id)\" \"$(g connection.interface-name)\" "
              + "\"$(g connection.autoconnect)\" \"$(g pppoe.username)\" "
@@ -276,7 +333,13 @@ Item {
     Process {
         id: profileProc
         stdout: StdioCollector { id: profileOut }
-        onExited: root._parseProfile(String(profileOut.text || ""))
+        onExited: {
+            root._parseProfile(String(profileOut.text || ""));
+            if (root._pendingProfile) {
+                root._pendingProfile = false;
+                root.loadProfile();
+            }
+        }
     }
 
     Process {
@@ -287,9 +350,13 @@ Item {
             root.busy = false;
             var out = (String(writeOut.text || "") + String(writeErr.text || "")).trim();
             if (code !== 0) {
+                if (root._autoconnectRollbackArmed)
+                    root.autoconnect = root._autoconnectPrev;
+                root._autoconnectRollbackArmed = false;
                 root.error = out !== "" ? out : ("nmcli 退出码 " + code);
                 root.notice = "";
             } else {
+                root._autoconnectRollbackArmed = false;
                 root.error = "";
                 root.notice = root._writeNotice;
                 root._writeNotice = "";
@@ -314,7 +381,7 @@ Item {
         property string successNote: ""
         onExited: function (code) {
             root.iwdScanning = false;
-            var out = (String(iwdActOut.text || "") + String(iwdActErr.text || "")).trim();
+            var out = root._stripAnsi(String(iwdActOut.text || "") + String(iwdActErr.text || "")).trim();
             if (code !== 0) {
                 root.iwdError = out !== "" ? out : ("iwctl 退出码 " + code);
                 root.iwdNotice = "";
@@ -675,12 +742,15 @@ Item {
 
     function loadProfile() {
         if (root.selectedUuid === "") {
+            root._pendingProfile = false;
             root._clearForm();
             return;
         }
         if (profileProc.running) {
+            root._pendingProfile = true;
             return;
         }
+        root._pendingProfile = false;
         profileProc.command = ["sh", "-c", root._profileScript(root.selectedUuid)];
         profileProc.running = true;
     }
@@ -864,7 +934,7 @@ Item {
         } else if (root.method4 === "auto") {
             a.push("ipv4.method auto ipv4.addresses \"\" ipv4.gateway \"\" ipv4.dns \"\" ipv4.dns-search \"\"");
         } else {
-            a.push("ipv4.method disabled");
+            a.push("ipv4.method disabled ipv4.addresses \"\" ipv4.gateway \"\" ipv4.dns \"\" ipv4.dns-search \"\"");
         }
         if (root.method6 === "manual") {
             a.push("ipv6.method manual");
@@ -874,7 +944,7 @@ Item {
         } else if (root.method6 === "auto") {
             a.push("ipv6.method auto ipv6.addresses \"\" ipv6.gateway \"\" ipv6.dns \"\"");
         } else {
-            a.push("ipv6.method disabled");
+            a.push("ipv6.method disabled ipv6.addresses \"\" ipv6.gateway \"\" ipv6.dns \"\"");
         }
         a.push("connection.autoconnect " + (root.autoconnect ? "yes" : "no"));
         return a.join(" ");
@@ -896,31 +966,40 @@ Item {
             }
             var name = "clarity-" + root.selectedDevice;
             root.selectedProfileName = name;
-            cmds.push("sudo -n nmcli connection add type ethernet ifname " + root._q(root.selectedDevice)
+            cmds.push("run_nm connection add type ethernet ifname " + root._q(root.selectedDevice)
                       + " con-name " + root._q(name) + " " + root._settingsArgs());
             created = true;
         } else {
-            cmds.push("sudo -n nmcli connection modify " + root._q(root.selectedUuid)
+            cmds.push("run_nm connection modify uuid " + root._q(root.selectedUuid)
                       + " " + root._settingsArgs());
         }
 
         if (!created && root.runtime.connection === root.selectedProfileName
                 && root.runtime.stateCode === 100) {
-            cmds.push("sudo -n nmcli connection up " + root._q(root.selectedUuid));
+            cmds.push("run_nm connection up uuid " + root._q(root.selectedUuid));
         } else if (created && root.runtime.stateCode === 30) {
-            cmds.push("sudo -n nmcli connection up " + root._q(root.selectedProfileName));
+            cmds.push("run_nm connection up id " + root._q(root.selectedProfileName));
         }
 
+        root._autoconnectRollbackArmed = false;
         root._writeNotice = "已应用";
-        root._runWrite(cmds.join("; "));
+        root._runWrite(root._nmWriteScript(cmds));
     }
 
     function setAutoconnect(v) {
+        if (root.selectedUuid === "") {
+            root.autoconnect = v;
+            return;
+        }
+        if (root.busy) return;
+        root._autoconnectPrev = root.autoconnect;
+        root._autoconnectRollbackArmed = true;
         root.autoconnect = v;
-        if (root.selectedUuid === "") return;
         root._writeNotice = v ? "已开启自动连接" : "已关闭自动连接";
-        root._runWrite("sudo -n nmcli connection modify " + root._q(root.selectedUuid)
-                       + " connection.autoconnect " + (v ? "yes" : "no"));
+        root._runWrite(root._nmWriteScript([
+            "run_nm connection modify uuid " + root._q(root.selectedUuid)
+            + " connection.autoconnect " + (v ? "yes" : "no")
+        ]));
     }
 
     function _runWrite(cmd) {
@@ -947,7 +1026,7 @@ Item {
 
     function _parseIwdScan(text) {
         root.iwdScanning = false;
-        var lines = String(text).split("\n");
+        var lines = root._stripAnsi(text).split("\n");
         var nets = [];
         for (var i = 0; i < lines.length; i++) {
             var l = lines[i];
@@ -981,21 +1060,20 @@ Item {
         iwdActionProc.stage = "power";
         iwdActionProc.successNote = on ? "Wi-Fi 已开启" : "Wi-Fi 已关闭";
         root.iwdPowered = on;
-        iwdActionProc.command = ["sh", "-c",
-            "iwctl device " + root._q(root.iwdStation) + " set-property Powered " + (on ? "on" : "off")];
+        iwdActionProc.command = ["iwctl", "--", "device", root.iwdStation, "set-property", "Powered", on ? "on" : "off"];
         iwdActionProc.running = true;
     }
 
     function iwdConnect(ssid, pass) {
         if (root.iwdStation === "" || ssid === "") return;
-        var cmd = "iwctl --dont-ask";
+        var argv = ["iwctl", "--dont-ask"];
         if (String(pass || "") !== "")
-            cmd += " --passphrase=" + root._q(pass);
-        cmd += " station " + root._q(root.iwdStation) + " connect " + root._q(ssid);
+            argv.push("--passphrase=" + String(pass));
+        argv.push("--", "station", root.iwdStation, "connect", String(ssid));
         iwdActionProc.stage = "connect";
         iwdActionProc.successNote = "已连接 " + ssid;
         root.iwdError = "";
-        iwdActionProc.command = ["sh", "-c", cmd];
+        iwdActionProc.command = argv;
         iwdActionProc.running = true;
     }
 
@@ -1003,8 +1081,7 @@ Item {
         if (root.iwdStation === "") return;
         iwdActionProc.stage = "disconnect";
         iwdActionProc.successNote = "已断开 Wi-Fi";
-        iwdActionProc.command = ["sh", "-c",
-            "iwctl station " + root._q(root.iwdStation) + " disconnect"];
+        iwdActionProc.command = ["iwctl", "--", "station", root.iwdStation, "disconnect"];
         iwdActionProc.running = true;
     }
 
@@ -1176,6 +1253,7 @@ Item {
 
     function _pppoeArgs() {
         var a = [];
+        a.push("connection.id " + root._q(String(root.pppoeName).trim()));
         a.push("connection.interface-name " + root._q(String(root.pppoeIface).trim()));
         a.push("pppoe.username " + root._q(String(root.pppoeUser).trim()));
         if (String(root.pppoePass) !== "")
@@ -1202,15 +1280,14 @@ Item {
         if (root.pppoeUuid === "") {
             var name = String(root.pppoeName).trim();
             root._pppoePendingName = name;
-            cmd = "sudo -n nmcli connection add type pppoe con-name " + root._q(name)
-                + " " + root._pppoeArgs();
+            cmd = "run_nm connection add type pppoe " + root._pppoeArgs();
         } else {
-            cmd = "sudo -n nmcli connection modify " + root._q(root.pppoeUuid)
+            cmd = "run_nm connection modify uuid " + root._q(root.pppoeUuid)
                 + " " + root._pppoeArgs();
         }
         root.busy = true;
         root.pppoePass = "";
-        pppoeWriteProc.command = ["sh", "-c", cmd];
+        pppoeWriteProc.command = ["sh", "-c", root._nmWriteScript([cmd])];
         pppoeWriteProc.running = true;
     }
 
@@ -1221,7 +1298,7 @@ Item {
         pppoeActionProc.successNote = "已拨号";
         pppoeActionProc.deleted = false;
         pppoeActionProc.command = ["sh", "-c",
-            "sudo -n nmcli connection up " + root._q(root.pppoeUuid)];
+            root._nmWriteScript(["run_nm connection up uuid " + root._q(root.pppoeUuid)])];
         pppoeActionProc.running = true;
     }
 
@@ -1232,7 +1309,7 @@ Item {
         pppoeActionProc.successNote = "已断开";
         pppoeActionProc.deleted = false;
         pppoeActionProc.command = ["sh", "-c",
-            "sudo -n nmcli connection down " + root._q(root.pppoeUuid)];
+            root._nmWriteScript(["run_nm connection down uuid " + root._q(root.pppoeUuid)])];
         pppoeActionProc.running = true;
     }
 
@@ -1250,7 +1327,7 @@ Item {
         pppoeActionProc.successNote = "已删除";
         pppoeActionProc.deleted = true;
         pppoeActionProc.command = ["sh", "-c",
-            "sudo -n nmcli connection delete " + root._q(root.pppoeUuid)];
+            root._nmWriteScript(["run_nm connection delete uuid " + root._q(root.pppoeUuid)])];
         pppoeActionProc.running = true;
     }
 

@@ -100,6 +100,7 @@ Item {
         root.menuVisible = false;
         root.hoveredEntry = null;
         root.hoveredRowY = 0;
+        root.openItem = null;
     }
 
     function record(item, mode) {

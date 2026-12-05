@@ -48,11 +48,12 @@ ShellRoot {
         property bool finderShowHidden: false
         property int keyRepeatRate: 25
         property int keyRepeatDelay: 600
+        property bool hasCustomKeyRepeat: false
         // Full dock pinned list (JSON); "" keeps DockState's built-in set.
         property string pinnedDockApps: ""
 
-        onLoaded:   root.applyPersisted()
-        onReloaded: root.applyPersisted()
+        onLoaded:   root.applyPersisted(false)
+        onReloaded: root.applyPersisted(true)
     }
 
     Binding { target: persist; property: "controlCenterOpen";       value: ShellState.controlCenterOpen }
@@ -79,6 +80,7 @@ ShellRoot {
     Binding { target: persist; property: "finderShowHidden";        value: ShellState.finderShowHidden }
     Binding { target: persist; property: "keyRepeatRate";           value: ShellState.keyRepeatRate }
     Binding { target: persist; property: "keyRepeatDelay";          value: ShellState.keyRepeatDelay }
+    Binding { target: persist; property: "hasCustomKeyRepeat";      value: ShellState.hasCustomKeyRepeat }
     Binding { target: persist; property: "pinnedDockApps";          value: ShellState.pinnedDockApps }
 
     // Settings -> live UI. Theme.dockIconSize drives every dock metric;
@@ -88,7 +90,183 @@ ShellRoot {
     Binding { target: Theme;              property: "fontFamily";   value: ShellState.uiFont }
     Binding { target: Theme;              property: "monoFamily";   value: ShellState.monoFont }
 
-    function applyPersisted() {
+    // ---- Disk persistence (${XDG_CONFIG_HOME:-~/.config}/clarity-shell/settings.json) ----
+    readonly property string homeDir: String(Quickshell.env("HOME") || "")
+    readonly property string configBase: {
+        var xdg = String(Quickshell.env("XDG_CONFIG_HOME") || "");
+        if (xdg !== "")
+            return xdg;
+        return root.homeDir !== "" ? (root.homeDir + "/.config") : "/tmp";
+    }
+    readonly property string settingsDir: root.configBase + "/clarity-shell"
+    readonly property string settingsPath: root.settingsDir + "/settings.json"
+
+    property bool _restoringSettings: false
+    property bool _diskLoaded: false
+    property bool _reloaded: false
+    property bool _settingsSaveDirty: false
+    property string _pendingSettingsJson: ""
+
+    FileView {
+        id: settingsFile
+        path: root.settingsPath
+        printErrors: false
+        preload: true
+        onLoaded: root.loadSettingsFromDisk(settingsFile.text())
+        onLoadFailed: {
+            root._diskLoaded = true;
+        }
+    }
+
+    Timer {
+        id: settingsSaveTimer
+        interval: 400
+        repeat: false
+        onTriggered: root.flushSettingsSave()
+    }
+
+    Process {
+        id: settingsWriter
+        stdinEnabled: true
+        command: ["sh", "-c",
+            "mkdir -p \"$1\" && tmp=\"$2.tmp.$$\" && IFS= read -r data "
+            + "&& printf '%s\\n' \"$data\" > \"$tmp\" && mv -f \"$tmp\" \"$2\"",
+            "_", root.settingsDir, root.settingsPath]
+        onStarted: settingsWriter.write(root._pendingSettingsJson + "\n")
+        onExited: function (code) {
+            if (code !== 0)
+                console.warn("settings.json save failed with exit", code);
+            if (root._settingsSaveDirty) {
+                root._settingsSaveDirty = false;
+                root.flushSettingsSave();
+            }
+        }
+    }
+
+    function scheduleSettingsSave() {
+        if (root._restoringSettings || !root._diskLoaded)
+            return;
+        settingsSaveTimer.restart();
+    }
+
+    function flushSettingsSave() {
+        var payload = JSON.stringify({
+            themeVariant: Theme.variant,
+            dockIconSize: ShellState.dockIconSize,
+            toastCount: ShellState.toastCount,
+            use24h: ShellState.use24h,
+            uiFont: ShellState.uiFont,
+            monoFont: ShellState.monoFont,
+            wallpaperPath: ShellState.wallpaperPath,
+            finderPath: ShellState.finderPath,
+            finderView: ShellState.finderView,
+            finderShowHidden: ShellState.finderShowHidden,
+            keyRepeatRate: ShellState.keyRepeatRate,
+            keyRepeatDelay: ShellState.keyRepeatDelay,
+            hasCustomKeyRepeat: ShellState.hasCustomKeyRepeat,
+            pinnedDockApps: ShellState.pinnedDockApps
+        });
+        if (settingsWriter.running) {
+            root._settingsSaveDirty = true;
+            return;
+        }
+        root._pendingSettingsJson = payload;
+        settingsWriter.running = true;
+    }
+
+    function loadSettingsFromDisk(text) {
+        if (root._reloaded) {
+            root._diskLoaded = true;
+            return;
+        }
+        var data = null;
+        try {
+            data = JSON.parse(String(text || ""));
+        } catch (e) {
+            root._diskLoaded = true;
+            return;
+        }
+        if (!data || typeof data !== "object") {
+            root._diskLoaded = true;
+            return;
+        }
+
+        root._restoringSettings = true;
+        if (typeof data.themeVariant === "string" && Theme.palettes[data.themeVariant] !== undefined)
+            Theme.variant = data.themeVariant;
+        if (typeof data.dockIconSize === "number" && isFinite(data.dockIconSize))
+            ShellState.dockIconSize = Math.max(20, Math.min(48, Math.round(data.dockIconSize)));
+        if (typeof data.toastCount === "number" && isFinite(data.toastCount))
+            ShellState.toastCount = Math.max(1, Math.min(10, Math.round(data.toastCount)));
+        if (typeof data.use24h === "boolean")
+            ShellState.use24h = data.use24h;
+        if (typeof data.uiFont === "string" && data.uiFont !== "")
+            ShellState.uiFont = data.uiFont;
+        if (typeof data.monoFont === "string" && data.monoFont !== "")
+            ShellState.monoFont = data.monoFont;
+        if (typeof data.wallpaperPath === "string")
+            ShellState.wallpaperPath = data.wallpaperPath;
+        if (typeof data.finderPath === "string")
+            ShellState.finderPath = data.finderPath;
+        if (data.finderView === "list" || data.finderView === "grid")
+            ShellState.finderView = data.finderView;
+        if (typeof data.finderShowHidden === "boolean")
+            ShellState.finderShowHidden = data.finderShowHidden;
+        if (typeof data.keyRepeatRate === "number" && isFinite(data.keyRepeatRate))
+            ShellState.keyRepeatRate = Math.max(10, Math.min(80, Math.round(data.keyRepeatRate)));
+        if (typeof data.keyRepeatDelay === "number" && isFinite(data.keyRepeatDelay))
+            ShellState.keyRepeatDelay = Math.max(100, Math.min(1000, Math.round(data.keyRepeatDelay)));
+        if (typeof data.hasCustomKeyRepeat === "boolean")
+            ShellState.hasCustomKeyRepeat = data.hasCustomKeyRepeat;
+        if (typeof data.pinnedDockApps === "string")
+            ShellState.pinnedDockApps = data.pinnedDockApps;
+        root._restoringSettings = false;
+        root._diskLoaded = true;
+
+        root.applyWallpaper();
+        if (ShellState.hasCustomKeyRepeat)
+            root.applyKeyRepeat();
+    }
+
+    Connections {
+        target: Theme
+        function onVariantChanged() { root.scheduleSettingsSave(); }
+    }
+
+    Connections {
+        target: ShellState
+        function onDockIconSizeChanged()     { root.scheduleSettingsSave(); }
+        function onToastCountChanged()       { root.scheduleSettingsSave(); }
+        function onUse24hChanged()           { root.scheduleSettingsSave(); }
+        function onUiFontChanged()           { root.scheduleSettingsSave(); }
+        function onMonoFontChanged()         { root.scheduleSettingsSave(); }
+        function onWallpaperPathChanged()    { root.scheduleSettingsSave(); }
+        function onFinderPathChanged()       { root.scheduleSettingsSave(); }
+        function onFinderViewChanged()       { root.scheduleSettingsSave(); }
+        function onFinderShowHiddenChanged() { root.scheduleSettingsSave(); }
+        function onPinnedDockAppsChanged()   { root.scheduleSettingsSave(); }
+        function onKeyRepeatRateChanged() {
+            if (!root._restoringSettings && root._diskLoaded)
+                ShellState.hasCustomKeyRepeat = true;
+            root.scheduleSettingsSave();
+        }
+        function onKeyRepeatDelayChanged() {
+            if (!root._restoringSettings && root._diskLoaded)
+                ShellState.hasCustomKeyRepeat = true;
+            root.scheduleSettingsSave();
+        }
+    }
+
+    function applyPersisted(isReload) {
+        if (isReload) {
+            root._reloaded = true;
+            root._diskLoaded = true;
+        } else if (root._diskLoaded) {
+            // Disk settings already won on cold start; do not overwrite with defaults.
+            return;
+        }
+
+        root._restoringSettings = true;
         ShellState.controlCenterOpen       = persist.controlCenterOpen;
         ShellState.trayOpen                = persist.trayOpen;
         ShellState.dndEnabled              = persist.dndEnabled;
@@ -118,23 +296,76 @@ ShellRoot {
         ShellState.wallpaperPath = persist.wallpaperPath;
         ShellState.keyRepeatRate  = Math.max(10, Math.min(80, persist.keyRepeatRate));
         ShellState.keyRepeatDelay = Math.max(100, Math.min(1000, persist.keyRepeatDelay));
+        ShellState.hasCustomKeyRepeat = persist.hasCustomKeyRepeat;
         ShellState.pinnedDockApps = persist.pinnedDockApps;
-        // Restore compositor-side preferences once the saved values are in.
+        root._restoringSettings = false;
+
+        // Restore compositor-side preferences only when explicitly configured.
         root.applyWallpaper();
-        root.applyKeyRepeat();
+        if (ShellState.hasCustomKeyRepeat)
+            root.applyKeyRepeat();
     }
 
     // Re-apply a wallpaper picked in Settings (hyprpaper IPC, every monitor).
-    function applyWallpaper() {
-        if (ShellState.wallpaperPath === "")
-            return;
-        Quickshell.execDetached(["sh", "-c",
-            "for m in $(hyprctl monitors -j | jq -r '.[].name'); do "
-            + "hyprctl hyprpaper wallpaper \"$m,$1\" >/dev/null 2>&1; done",
-            "_", ShellState.wallpaperPath]);
+    // Uses Quickshell.screens directly (no jq dependency) with bounded retries
+    // in case hyprpaper is still initializing at login.
+    property int _wallpaperRetries: 0
+    readonly property int _wallpaperMaxRetries: 4
+
+    Process {
+        id: wallpaperProc
+        command: ["sh", "-c", "true"]
+        onExited: function (code) {
+            if (code !== 0 && ShellState.wallpaperPath !== ""
+                && root._wallpaperRetries < root._wallpaperMaxRetries) {
+                root._wallpaperRetries += 1;
+                wallpaperRetryTimer.restart();
+            }
+        }
     }
 
-    // Keyboard repeat is a compositor setting; keep it in sync at startup.
+    Timer {
+        id: wallpaperRetryTimer
+        interval: 800
+        repeat: false
+        onTriggered: root._runWallpaperApply()
+    }
+
+    function _runWallpaperApply() {
+        var wp = ShellState.wallpaperPath;
+        if (wp === "")
+            return;
+        var names = [];
+        var screens = Quickshell.screens;
+        if (screens) {
+            for (var i = 0; i < screens.length; i++) {
+                if (screens[i] && screens[i].name)
+                    names.push(String(screens[i].name));
+            }
+        }
+        if (names.length === 0) {
+            if (root._wallpaperRetries < root._wallpaperMaxRetries) {
+                root._wallpaperRetries += 1;
+                wallpaperRetryTimer.restart();
+            }
+            return;
+        }
+        wallpaperProc.running = false;
+        wallpaperProc.command = ["sh", "-c",
+            "wp=\"$1\"; shift; ok=0; "
+            + "for m in \"$@\"; do hyprctl hyprpaper wallpaper \"$m,$wp\" >/dev/null 2>&1 || ok=1; done; "
+            + "exit $ok",
+            "_", wp].concat(names);
+        wallpaperProc.running = true;
+    }
+
+    function applyWallpaper() {
+        wallpaperRetryTimer.stop();
+        root._wallpaperRetries = 0;
+        root._runWallpaperApply();
+    }
+
+    // Keyboard repeat is a compositor setting; only pushed when customized.
     function applyKeyRepeat() {
         Quickshell.execDetached(["hyprctl", "eval",
             "hl.config({input={repeat_rate=" + ShellState.keyRepeatRate
@@ -183,6 +414,7 @@ ShellRoot {
     }
 
     // Every panel is a separate layer surface; shell.qml just mounts them.
+    // Heavy infrequent panels use LazyLoader so cold start stays fast.
     Dock {}
     ControlCenter {}
     Notifications {}
@@ -195,17 +427,69 @@ ShellRoot {
     TrayPopup {}
     TrayMenuPopup {}
     TraySubmenuPopup {}
-    ClipboardPanel {}
-    ScreenshotOverlay {}
-    Launcher {}
     Switcher {}
     LockScreen {}
     DockPreview {}
-    MenuCatcher {}
     DockMenu {}
-    SettingsPanel {}
-    Finder {}
-    SettingsDragLayer {}
+
+    Variants {
+        model: Quickshell.screens
+        Scope {
+            id: menuCatcherScope
+            required property var modelData
+            MenuCatcher { screen: menuCatcherScope.modelData }
+        }
+    }
+
+    LazyLoader {
+        active: ShellState.clipboardOpen
+        ClipboardPanel {}
+    }
+
+    LazyLoader {
+        active: ScreenshotState.active
+        Variants {
+            model: Quickshell.screens
+            Scope {
+                id: shotScope
+                required property var modelData
+                ScreenshotOverlay { screen: shotScope.modelData }
+            }
+        }
+    }
+
+    LazyLoader {
+        active: ShellState.launcherOpen
+        Launcher {}
+    }
+
+    LazyLoader {
+        active: ShellState.settingsOpen
+        SettingsPanel {
+            Component.onCompleted: {
+                if (visible) {
+                    if (!ShellState.settingsGeometryInit) {
+                        ShellState.settingsWinW = defaultWidth;
+                        ShellState.settingsWinH = defaultHeight;
+                        ShellState.settingsWinX = Math.round(Math.max(16, (screenW - defaultWidth) / 2));
+                        ShellState.settingsWinY = Math.round(Math.max(16, (screenH - defaultHeight) / 2));
+                        ShellState.settingsGeometryInit = true;
+                    }
+                    ensurePage(current);
+                }
+            }
+        }
+    }
+
+    LazyLoader {
+        active: ShellState.settingsOpen
+        SettingsDragLayer {}
+    }
+
+    LazyLoader {
+        active: ShellState.finderOpen
+        Finder {}
+    }
 
     // Idle policy engine. IdleState is a *singleton* (pragma Singleton), so it
     // cannot be instantiated as a child object -- but QML singletons are only

@@ -3,36 +3,48 @@
 #
 # Shared by the Fn+F8 bind in hyprland.lua and by the Clarity Settings panel.
 # Hyprland has no readable per-device enabled flag, so the last state is kept
-# in ${XDG_CACHE_HOME:-~/.cache}/hypr_touchpad_state and re-applied at config
-# load (`--apply`), because a cold boot brings the pad up enabled.
+# in ${XDG_CACHE_HOME:-~/.cache}/hypr_touchpad_state and re-applied at startup
+# (`--apply`), because a cold boot brings the pad up enabled.
 #
 # Device discovery is model-independent: a touchpad usually exposes two evdev
 # nodes, "...-touchpad" (absolute) and "...-mouse" (relative pointer). Both
 # must be disabled or the pointer keeps moving. Names come from
-# `hyprctl devices -j`; external USB mice do not contain "touchpad" and are
-# left alone.
+# `hyprctl devices -j`; sibling "-mouse" nodes are included only when actually
+# present, and external USB mice without "touchpad" are left alone.
 
-STATE="${XDG_CACHE_HOME:-$HOME/.cache}/hypr_touchpad_state"
+STATE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}"
+STATE="$STATE_DIR/hypr_touchpad_state"
 MODE="${1:-toggle}"
 
 command -v hyprctl >/dev/null 2>&1 || exit 0
 command -v jq >/dev/null 2>&1 || exit 0
 
 set_dev() {
-    hyprctl eval "hl.device({name=\"$1\",enabled=$2})" >/dev/null 2>&1 || true
+    hyprctl eval "hl.device({name=$1,enabled=$2})" >/dev/null 2>&1 || true
 }
 
 collect_devices() {
-    hyprctl devices -j 2>/dev/null \
-        | jq -r '.mice[]?.name' \
-        | grep -i 'touchpad' || true
-
-    # Pair every "-touchpad" node with its "-mouse" sibling. Done in awk so
-    # names containing spaces stay intact.
-    hyprctl devices -j 2>/dev/null \
-        | jq -r '.mice[]?.name' \
-        | grep -i -- '-touchpad$' \
-        | sed 's/-touchpad$/-mouse/' || true
+    # Single jq pipeline: case-insensitive touchpad match, verified sibling
+    # "-mouse" lookup (preserving actual device casing), dedup, and @json
+    # quoting safe for Lua string literals.
+    hyprctl devices -j 2>/dev/null | jq -r '
+        [ .mice[]?.name | select(type == "string") ] as $all
+        | ( $all | map({ key: ascii_downcase, value: . }) | from_entries ) as $by_lower
+        | [
+            $all[]
+            | select(test("touchpad"; "i"))
+            | .,
+              (
+                select(test("-touchpad$"; "i"))
+                | sub("-touchpad$"; "-mouse"; "i")
+                | ascii_downcase
+                | $by_lower[.]
+                | select(. != null)
+              )
+          ]
+        | unique[]
+        | @json
+    ' 2>/dev/null || true
 }
 
 DEVICES="$(collect_devices)"
@@ -56,11 +68,12 @@ else
     announce=true
 fi
 
-printf '%s\n' "$DEVICES" | while IFS= read -r dev; do
-    [ -n "$dev" ] && set_dev "$dev" "$enabled"
+printf '%s\n' "$DEVICES" | while IFS= read -r dev_json; do
+    [ -n "$dev_json" ] && set_dev "$dev_json" "$enabled"
 done
 
 if [ "$announce" = "true" ]; then
+    mkdir -p "$STATE_DIR"
     printf '%s\n' "$new_state" > "$STATE"
     if command -v notify-send >/dev/null 2>&1; then
         notify-send -u low -i input-touchpad "Touchpad" "$message" || true

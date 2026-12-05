@@ -50,6 +50,7 @@ CN_MIRRORS_REACHED=()
 
 # Test hooks: the real paths are the defaults.
 PACMAN_CONF_FILE="${CLARITY_PACMAN_CONF:-/etc/pacman.conf}"
+PACMAN_MIRRORLIST_FILE="${CLARITY_PACMAN_MIRRORLIST:-/etc/pacman.d/mirrorlist}"
 YUM_REPOS_DIR="${CLARITY_YUM_REPOS_DIR:-/etc/yum.repos.d}"
 # Fedora 45 ships its vendor repository files here; older Fedora used
 # /etc/yum.repos.d. The installer checks both.
@@ -76,7 +77,8 @@ Options:
   --yes, -y              Do not ask for confirmation.
   --skip-deps            Do not install packages (dependencies must already exist).
   --user-only            Deploy configs and build the user plugin only; do not
-                         touch packages, services, udev, keyd or hyprbars.
+                         touch packages, services, udev, keyd, hyprbars, sudoers
+                         or restart the running shell.
   --skip-version-check   Do not require Hyprland >= 0.57 / Quickshell >= 0.3.2.
   --mirror MODE          Package mirror: auto (default; Chinese mirrors first,
                          official fallback), cn (same, with an explicit warning
@@ -87,34 +89,45 @@ Options:
                          image in ~/.config/hypr/wallpapers if one exists.
   --with-keyd            Install optional keyd macOS text-navigation configs
                          (Arch only; not packaged in Fedora).
-  --with-nmcli-sudo      Allow the current user to run nmcli/rfkill with
-                         NOPASSWD sudo so the network editor can write profiles.
+  --with-nmcli-sudo      Allow the current user to run nmcli/rfkill as root with
+                         NOPASSWD sudo as a fallback when Polkit/uaccess denies
+                         network edits or Bluetooth rfkill.
   --no-hyprbars          Skip the optional hyprpm/hyprbars title-bar plugin.
   -h, --help             Show this help.
 EOF
 }
 
-while [[ $# -gt 0 ]]; do
-    case "$1" in
-        --dry-run) DRY_RUN=true; shift ;;
-        --yes|-y) ASSUME_YES=true; shift ;;
-        --skip-deps) SKIP_DEPS=true; shift ;;
-        --user-only) USER_ONLY=true; SKIP_DEPS=true; shift ;;
-        --skip-version-check) SKIP_VERSION_CHECK=true; shift ;;
-        --mirror) MIRROR_MODE="${2:-}"; shift 2 ;;
-        --cmd-key) CMD_KEY="${2:-}"; shift 2 ;;
-        --wallpaper) WALLPAPER="${2:-}"; shift 2 ;;
-        --with-keyd) WITH_KEYD=true; shift ;;
-        --with-nmcli-sudo) WITH_NMCLI_SUDO=true; shift ;;
-        --no-hyprbars) WITH_HYPRBARS=false; shift ;;
-        -h|--help) usage; exit 0 ;;
-        *) die "Unknown option: $1 (try --help)" ;;
-    esac
-done
+parse_args() {
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --dry-run) DRY_RUN=true; shift ;;
+            --yes|-y) ASSUME_YES=true; shift ;;
+            --skip-deps) SKIP_DEPS=true; shift ;;
+            --user-only) USER_ONLY=true; SKIP_DEPS=true; shift ;;
+            --skip-version-check) SKIP_VERSION_CHECK=true; shift ;;
+            --mirror)
+                [[ $# -ge 2 ]] || die "--mirror requires a value (auto, cn or official)"
+                MIRROR_MODE="$2"; shift 2 ;;
+            --cmd-key)
+                [[ $# -ge 2 ]] || die "--cmd-key requires a value (SUPER or ALT)"
+                CMD_KEY="$2"; shift 2 ;;
+            --wallpaper)
+                [[ $# -ge 2 ]] || die "--wallpaper requires an absolute file path"
+                WALLPAPER="$2"; shift 2 ;;
+            --with-keyd) WITH_KEYD=true; shift ;;
+            --with-nmcli-sudo) WITH_NMCLI_SUDO=true; shift ;;
+            --no-hyprbars) WITH_HYPRBARS=false; shift ;;
+            -h|--help) usage; exit 0 ;;
+            *) die "Unknown option: $1 (try --help)" ;;
+        esac
+    done
 
-case "$CMD_KEY" in SUPER|ALT) ;; *) die "--cmd-key must be SUPER or ALT" ;; esac
-case "$MIRROR_MODE" in auto|cn|official) ;; *) die "--mirror must be auto, cn or official" ;; esac
-[[ -n "$WALLPAPER" && "$WALLPAPER" != /* ]] && die "--wallpaper must be an absolute path"
+    case "$CMD_KEY" in SUPER|ALT) ;; *) die "--cmd-key must be SUPER or ALT" ;; esac
+    case "$MIRROR_MODE" in auto|cn|official) ;; *) die "--mirror must be auto, cn or official" ;; esac
+    if [[ -n "$WALLPAPER" && "$WALLPAPER" != /* ]]; then
+        die "--wallpaper must be an absolute path"
+    fi
+}
 
 # ---------------------------------------------------------------------------
 # helpers
@@ -148,8 +161,12 @@ try_root() {
 }
 
 backup_file() {
-    local f="$1"
-    if [[ -e "$f" ]]; then
+    local f="$1" src="${2:-}"
+    if [[ -e "$f" || -L "$f" ]]; then
+        if [[ -n "$src" && -f "$f" && ! -L "$f" && -f "$src" ]] && cmp -s "$f" "$src"; then
+            log "Unchanged $f; skipping backup."
+            return 0
+        fi
         log "Backing up $f -> $f.bak.$TS"
         run mv -f "$f" "$f.bak.$TS"
     fi
@@ -164,15 +181,23 @@ ver_ge() {
 # distribution detection
 # ---------------------------------------------------------------------------
 FAMILY=""
+DISTRO_ID=""
 VERSION_ID=""
 
 detect_distro() {
     local osr="${CLARITY_OS_RELEASE:-/etc/os-release}"
     [[ -r "$osr" ]] || die "$osr not found; unsupported system."
+    ID=""
+    ID_LIKE=""
+    PRETTY_NAME=""
+    VERSION_ID=""
+    FAMILY=""
+    DISTRO_ID=""
     # shellcheck disable=SC1090
     . "$osr"
     VERSION_ID="${VERSION_ID:-}"
     local id="${ID:-}" like=" ${ID_LIKE:-} "
+    DISTRO_ID="$id"
 
     case "$id" in
         arch) FAMILY=arch ;;
@@ -185,7 +210,26 @@ detect_distro() {
             esac
             ;;
     esac
-    log "Detected ${PRETTY_NAME:-$id} (family: $FAMILY)"
+    log "Detected ${PRETTY_NAME:-$id} (family: $FAMILY, id: ${DISTRO_ID:-unknown})"
+}
+
+arch_uses_upstream_mirrors() {
+    # Pure Arch Linux always uses upstream Arch mirrors.
+    [[ "$DISTRO_ID" == "arch" ]] && return 0
+
+    # For Arch derivatives (e.g. Manjaro, Garuda, EndeavourOS), inspect the
+    # active mirrorlist and only allow upstream Arch mirrors if it clearly
+    # points to upstream Arch repositories rather than a derivative tree.
+    [[ -r "$PACMAN_MIRRORLIST_FILE" ]] || return 1
+    if grep -Eiq '^[[:space:]]*Server[[:space:]]*=.*(manjaro|garuda|artix|blackarch|steamos|archlinuxarm|archlinux32)' "$PACMAN_MIRRORLIST_FILE"; then
+        return 1
+    fi
+    # $repo and $arch are literal pacman variables in mirrorlist entries.
+    # shellcheck disable=SC2016
+    if grep -Eq '^[[:space:]]*Server[[:space:]]*=.*(archlinux|geo\.mirror\.pkgbuild\.com).*/\$repo/os/\$arch' "$PACMAN_MIRRORLIST_FILE"; then
+        return 0
+    fi
+    return 1
 }
 
 # ---------------------------------------------------------------------------
@@ -225,6 +269,10 @@ select_mirror() {
     local base ver arch
     arch="$(uname -m)"
     if [[ "$FAMILY" == "arch" ]]; then
+        if ! arch_uses_upstream_mirrors; then
+            warn "Distribution '${DISTRO_ID:-unknown}' is an Arch derivative without upstream Arch mirrors; keeping system repositories."
+            return 0
+        fi
         if [[ "$arch" != "x86_64" ]]; then
             warn "Arch Linux $arch is not covered by the official Arch mirrors; using the system repositories."
             return 0
@@ -350,9 +398,9 @@ fedora_packages() {
         quickshell
         kitty Thunar
         grim wl-clipboard cliphist ImageMagick libnotify
-        jq brightnessctl curl
+        jq brightnessctl curl dbus-tools
         pipewire pipewire-pulseaudio wireplumber
-        NetworkManager NetworkManager-wifi wpa_supplicant linux-firmware bluez
+        NetworkManager NetworkManager-wifi NetworkManager-ppp wpa_supplicant linux-firmware bluez
         upower power-profiles-daemon
         fcitx5 fcitx5-configtool
         rsms-inter-fonts jetbrains-mono-fonts google-noto-sans-cjk-fonts
@@ -372,6 +420,10 @@ arch_make_pacman_config() {
     local mirrorlist="$TMP_DIR/mirrorlist"
     local esc base
 
+    if ! arch_uses_upstream_mirrors; then
+        warn "Refusing to apply upstream Arch Chinese mirrors on '${DISTRO_ID:-unknown}'; using the system configuration."
+        return 1
+    fi
     [[ -r "$PACMAN_CONF_FILE" ]] \
         || { warn "Cannot read $PACMAN_CONF_FILE."; return 1; }
     grep -Eq '^[[:space:]]*Include[[:space:]]*=[[:space:]]*/etc/pacman\.d/mirrorlist' \
@@ -426,17 +478,67 @@ install_deps_arch() {
 }
 
 fedora_rewrite_repo() {
-    # Turn a Fedora .repo file into a baseurl-only Chinese-mirror file.
-    local file="$1" baseurl="$2"
+    # Turn the first [section] of a Fedora .repo file into a baseurl-only
+    # Chinese-mirror section, leaving debuginfo/source sections untouched.
+    local file="$1" baseurl="$2" tmp
     [[ -r "$file" ]] || return 1
-    sed -i -E \
-        -e 's|^[[:space:]]*metalink[[:space:]]*=.*|# metalink disabled by Clarity Shell (Chinese mirror)|' \
-        -e "s|^[[:space:]]*#?baseurl[[:space:]]*=.*|baseurl=$baseurl|" \
-        "$file"
-    if ! grep -Eq '^[[:space:]]*baseurl[[:space:]]*=' "$file"; then
-        # No baseurl line existed; insert one after the first section header.
-        sed -i "0,/^\[/s//&\nbaseurl=$baseurl/" "$file"
+    tmp="$(mktemp "${TMP_DIR:-/tmp}/repo.XXXXXX")" || return 1
+    if ! CLARITY_BASEURL="$baseurl" awk '
+        BEGIN {
+            baseurl = ENVIRON["CLARITY_BASEURL"]
+            sec = 0
+            in_first = 0
+            has_baseurl = 0
+            buf_n = 0
+        }
+        function flush_first(    i) {
+            if (buf_n == 0) return
+            print buf[1]
+            if (!has_baseurl) {
+                print "baseurl=" baseurl
+            }
+            for (i = 2; i <= buf_n; i++) {
+                print buf[i]
+            }
+            buf_n = 0
+            in_first = 0
+        }
+        /^\[[^]]+\][[:space:]]*$/ {
+            sec++
+            if (sec == 1) {
+                in_first = 1
+                buf[++buf_n] = $0
+                next
+            } else if (in_first) {
+                flush_first()
+            }
+        }
+        {
+            if (in_first) {
+                if ($0 ~ /^[[:space:]]*(metalink|mirrorlist)[[:space:]]*=/) {
+                    buf[++buf_n] = "# disabled by Clarity Shell (Chinese mirror): " $0
+                } else if ($0 ~ /^[[:space:]]*#?[[:space:]]*baseurl[[:space:]]*=/) {
+                    if (!has_baseurl) {
+                        buf[++buf_n] = "baseurl=" baseurl
+                        has_baseurl = 1
+                    } else {
+                        buf[++buf_n] = "# disabled by Clarity Shell (duplicate baseurl): " $0
+                    }
+                } else {
+                    buf[++buf_n] = $0
+                }
+            } else {
+                print
+            }
+        }
+        END {
+            if (in_first) flush_first()
+        }
+    ' "$file" > "$tmp"; then
+        rm -f "$tmp"
+        return 1
     fi
+    mv -f "$tmp" "$file"
     grep -Eq '^[[:space:]]*baseurl[[:space:]]*=' "$file"
 }
 
@@ -498,6 +600,44 @@ fedora_add_copr_repo() {
     log "COPR repository copied into the temporary dnf config (official COPR; no Chinese mirror)."
 }
 
+fedora_disable_conflicting_coprs() {
+    # Scan $YUM_REPOS_DIR for other enabled Hyprland/Quickshell COPRs
+    # (e.g. ashbuk:Hyprland-Fedora, solopasha:hyprland) and disable them so
+    # they do not conflict with pm4rcin/Hyprland.
+    [[ -d "$YUM_REPOS_DIR" ]] || return 0
+    local repo base lower
+    for repo in "$YUM_REPOS_DIR"/*.repo; do
+        [[ -f "$repo" ]] || continue
+        base="$(basename -- "$repo")"
+        lower="${base,,}"
+        # Only inspect COPR repo files.
+        if [[ "$lower" != *copr* ]] && ! grep -Eiq 'copr\.fedorainfracloud\.org|copr:' "$repo" 2>/dev/null; then
+            continue
+        fi
+        # Skip our target COPR.
+        if [[ "$lower" == *pm4rcin*hyprland* ]] || grep -Eiq 'pm4rcin[:/-]hyprland' "$repo" 2>/dev/null; then
+            continue
+        fi
+        # Only match Hyprland or Quickshell COPRs.
+        if [[ "$lower" != *hyprland* && "$lower" != *quickshell* ]] \
+                && ! grep -Eiq 'hyprland|quickshell' "$repo" 2>/dev/null; then
+            continue
+        fi
+        # Skip already-disabled repos.
+        if grep -Eiq '^[[:space:]]*enabled[[:space:]]*=' "$repo" 2>/dev/null \
+                && ! grep -Eiq '^[[:space:]]*enabled[[:space:]]*=[[:space:]]*(1|true|yes)[[:space:]]*$' "$repo" 2>/dev/null; then
+            continue
+        fi
+        warn "Conflicting enabled Hyprland/Quickshell COPR detected: $repo"
+        warn "Disabling $base so pm4rcin/Hyprland provides consistent Hyprland/Quickshell packages."
+        if grep -Eiq '^[[:space:]]*enabled[[:space:]]*=' "$repo" 2>/dev/null; then
+            as_root sed -i -E 's/^[[:space:]]*enabled[[:space:]]*=.*/enabled=0/' "$repo"
+        else
+            as_root sed -i '/^\[/a enabled=0' "$repo"
+        fi
+    done
+}
+
 install_deps_fedora() {
     (( ${VERSION_ID%%.*} >= 44 )) 2>/dev/null \
         || warn "Fedora $VERSION_ID: the COPR is tested on Fedora 44/45."
@@ -505,6 +645,10 @@ install_deps_fedora() {
     log "  (third-party repository: https://copr.fedorainfracloud.org/coprs/pm4rcin/Hyprland/)"
 
     local conf="" plugin_pkg="dnf-plugins-core"
+    local copr_upgrade_pkgs=(
+        hyprland hyprland-devel hyprpaper hyprlock hyprsunset
+        hyprland-guiutils xdg-desktop-portal-hyprland quickshell
+    )
     if dnf --version 2>/dev/null | grep -q '^dnf5 '; then
         plugin_pkg="dnf5-plugins"
     fi
@@ -516,18 +660,19 @@ install_deps_fedora() {
 
     if [[ "$DRY_RUN" == "true" ]]; then
         mapfile -t pkgs < <(fedora_packages)
+        fedora_disable_conflicting_coprs
         if [[ -n "$conf" ]]; then
             log "[dry-run] Would download Fedora packages from: $CN_MIRROR"
             log "[dry-run] The COPR repo file would be added to the temporary config after 'dnf copr enable'."
             run sudo dnf --config="$conf" install -y "$plugin_pkg"
             run sudo dnf copr enable -y pm4rcin/Hyprland
             run sudo dnf --config="$conf" install -y "${pkgs[@]}"
-            run sudo dnf --config="$conf" upgrade -y hyprland hyprland-devel quickshell
+            run sudo dnf --config="$conf" upgrade -y "${copr_upgrade_pkgs[@]}"
         else
             run sudo dnf install -y "$plugin_pkg"
             run sudo dnf copr enable -y pm4rcin/Hyprland
             run sudo dnf install -y "${pkgs[@]}"
-            run sudo dnf upgrade -y hyprland hyprland-devel quickshell
+            run sudo dnf upgrade -y "${copr_upgrade_pkgs[@]}"
         fi
         return 0
     fi
@@ -543,6 +688,7 @@ install_deps_fedora() {
         run sudo dnf install -y "$plugin_pkg"
     fi
 
+    fedora_disable_conflicting_coprs
     as_root dnf copr enable -y pm4rcin/Hyprland
 
     if [[ -n "$conf" ]] && ! fedora_add_copr_repo; then
@@ -568,12 +714,12 @@ install_deps_fedora() {
     # included); make sure older official or third-party COPR packages are
     # actually upgraded instead of skipped by 'dnf install'.
     if [[ -n "$conf" ]]; then
-        if ! run sudo dnf --config="$conf" upgrade -y hyprland hyprland-devel quickshell; then
+        if ! run sudo dnf --config="$conf" upgrade -y "${copr_upgrade_pkgs[@]}"; then
             warn "Chinese-mirror Hyprland/Quickshell upgrade failed; retrying with system repositories."
-            try_root dnf upgrade -y hyprland hyprland-devel quickshell
+            try_root dnf upgrade -y "${copr_upgrade_pkgs[@]}"
         fi
     else
-        try_root dnf upgrade -y hyprland hyprland-devel quickshell
+        try_root dnf upgrade -y "${copr_upgrade_pkgs[@]}"
     fi
     if [[ "$WITH_KEYD" == "true" ]]; then
         warn "keyd is not packaged in Fedora; skipping its optional configs."
@@ -674,22 +820,23 @@ deploy_hypr() {
     log "Deploying Hyprland configuration to $HYPR_DIR"
     run mkdir -p "$HYPR_DIR/scripts"
 
+    local rendered_lua="$TMP_DIR/hyprland.lua"
+    sed "s/^local cmd      = \"SUPER\"/local cmd      = \"$CMD_KEY\"/" \
+        "$SCRIPT_DIR/hypr/hyprland.lua" > "$rendered_lua"
+    grep -q "local cmd      = \"$CMD_KEY\"" "$rendered_lua" \
+        || warn "Could not set --cmd-key $CMD_KEY in hyprland.lua; keeping SUPER."
+
     # Hyprland prefers hyprland.conf when both files exist. Move an old
     # hyprlang config aside so the Lua config is the active one.
-    if [[ -f "$HYPR_DIR/hyprland.conf" ]]; then
-        backup_file "$HYPR_DIR/hyprland.conf"
-    fi
-    backup_file "$HYPR_DIR/hyprland.lua"
-    backup_file "$HYPR_DIR/hyprlock.conf"
+    backup_file "$HYPR_DIR/hyprland.conf"
+    backup_file "$HYPR_DIR/hyprland.lua" "$rendered_lua"
+    backup_file "$HYPR_DIR/hyprlock.conf" "$SCRIPT_DIR/hypr/hyprlock.conf"
     backup_file "$HYPR_DIR/hyprpaper.conf"
 
     if [[ "$DRY_RUN" == "true" ]]; then
-        printf '  [dry-run] sed ... %s > %s\n' "$SCRIPT_DIR/hypr/hyprland.lua" "$HYPR_DIR/hyprland.lua"
+        printf '  [dry-run] install %s (cmd=%s) -> %s\n' "$SCRIPT_DIR/hypr/hyprland.lua" "$CMD_KEY" "$HYPR_DIR/hyprland.lua"
     else
-        sed "s/^local cmd      = \"SUPER\"/local cmd      = \"$CMD_KEY\"/" \
-            "$SCRIPT_DIR/hypr/hyprland.lua" > "$HYPR_DIR/hyprland.lua"
-        grep -q "local cmd      = \"$CMD_KEY\"" "$HYPR_DIR/hyprland.lua" \
-            || warn "Could not set --cmd-key $CMD_KEY in hyprland.lua; keeping SUPER."
+        cp -f "$rendered_lua" "$HYPR_DIR/hyprland.lua"
     fi
 
     run cp -f "$SCRIPT_DIR/hypr/hyprlock.conf" "$HYPR_DIR/hyprlock.conf"
@@ -706,33 +853,56 @@ deploy_wallpaper() {
 
     run mkdir -p "$wall_dir"
 
-    if [[ -z "$wall" && "$DRY_RUN" != "true" ]]; then
+    if [[ -z "$wall" ]]; then
         # Keep the wallpaper already configured (the original was moved to
-        # .bak.$TS by deploy_hypr before this runs).
+        # .bak.$TS by deploy_hypr before this runs). Supports both hyprpaper
+        # 0.8+ `path = ...` blocks and legacy `wallpaper = MON,PATH` lines.
         local f cand
         for f in "$conf" "$conf.bak.$TS"; do
             [[ -f "$f" ]] || continue
-            cand="$(sed -n 's/^[[:space:]]*path[[:space:]]*=[[:space:]]*//p' "$f" | head -n1)"
+            cand="$(awk '
+                /^[[:space:]]*#/ { next }
+                /^[[:space:]]*path[[:space:]]*=/ {
+                    sub(/^[[:space:]]*path[[:space:]]*=[[:space:]]*/, "")
+                    sub(/[[:space:]]*$/, "")
+                    if (length($0) > 0) { print; exit }
+                }
+                /^[[:space:]]*wallpaper[[:space:]]*=.*,/ {
+                    sub(/^[[:space:]]*wallpaper[[:space:]]*=[^,]*,[[:space:]]*/, "")
+                    sub(/^(contain|tile|cover):/, "")
+                    sub(/[[:space:]]*$/, "")
+                    if (length($0) > 0) { print; exit }
+                }
+            ' "$f")"
+            cand="${cand#\"}"
+            cand="${cand%\"}"
+            cand="${cand#\'}"
+            cand="${cand%\'}"
+            if [[ "$cand" == \~/* ]]; then
+                cand="$HOME/${cand#\~/}"
+            elif [[ "$cand" == \~ ]]; then
+                cand="$HOME"
+            fi
             if [[ -n "$cand" && -f "$cand" ]]; then
                 wall="$cand"
                 break
             fi
         done
     fi
-    if [[ -z "$wall" && "$DRY_RUN" != "true" ]]; then
+    if [[ -z "$wall" ]]; then
         wall="$(find "$wall_dir" -maxdepth 1 -type f \
             \( -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.webp' \) \
             2>/dev/null | sort | head -n1 || true)"
     fi
 
     local monitors=()
-    if command -v hyprctl >/dev/null 2>&1 && [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
+    if command -v hyprctl >/dev/null 2>&1 && [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
         mapfile -t monitors < <(hyprctl monitors -j 2>/dev/null | jq -r '.[].name' 2>/dev/null || true)
     fi
 
     if [[ "$DRY_RUN" == "true" ]]; then
         printf '  [dry-run] write %s (wallpaper: %s, monitors: %s)\n' \
-            "$conf" "${wall:-none}" "${monitors[*]:-none}"
+            "$conf" "${wall:-none}" "${monitors[*]:-wildcard}"
         return
     fi
 
@@ -746,19 +916,47 @@ deploy_wallpaper() {
             for m in "${monitors[@]}"; do
                 printf '\nwallpaper {\n    monitor = %s\n    path = %s\n    fit_mode = cover\n}\n' "$m" "$wall"
             done
+        elif [[ -n "$wall" ]]; then
+            # Non-Hyprland session: preserve existing wallpaper { ... } blocks
+            # when --wallpaper was not explicitly overridden, otherwise write a
+            # wildcard monitor block so the wallpaper still loads at login.
+            if [[ -z "$WALLPAPER" && -f "$conf.bak.$TS" ]] \
+                    && grep -Eq '^[[:space:]]*wallpaper[[:space:]]*\{' "$conf.bak.$TS"; then
+                awk '
+                    /^[[:space:]]*wallpaper[[:space:]]*\{/ { in_blk = 1; printf "\n" }
+                    in_blk { print }
+                    in_blk && /\}/ { in_blk = 0 }
+                ' "$conf.bak.$TS"
+            else
+                printf '\nwallpaper {\n    monitor =\n    path = %s\n    fit_mode = cover\n}\n' "$wall"
+            fi
         fi
     } > "$conf"
+
+    if [[ -n "$wall" && -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]] \
+            && command -v hyprctl >/dev/null 2>&1 \
+            && pgrep -u "$USER" -x hyprpaper >/dev/null 2>&1; then
+        local m
+        if (( ${#monitors[@]} > 0 )); then
+            for m in "${monitors[@]}"; do
+                hyprctl hyprpaper wallpaper "${m},${wall}" >/dev/null 2>&1 || true
+            done
+        else
+            hyprctl hyprpaper wallpaper ",${wall}" >/dev/null 2>&1 || true
+        fi
+        log "Applied wallpaper to running hyprpaper: $wall"
+    fi
 
     if [[ -z "$wall" ]]; then
         warn "No wallpaper found. Put an image in $wall_dir and pick it in Settings."
     elif (( ${#monitors[@]} == 0 )); then
-        warn "No running Hyprland monitor list; set the wallpaper after login in Settings."
+        log "No running Hyprland monitor list; wrote fallback wallpaper config for $wall."
     fi
 }
 
 deploy_quickshell() {
     log "Deploying Quickshell configuration to $QS_DIR"
-    if [[ -e "$QS_DIR" ]]; then
+    if [[ -e "$QS_DIR" || -L "$QS_DIR" ]]; then
         log "Backing up existing $QS_DIR -> $QS_DIR.bak.$TS"
         run mv -f "$QS_DIR" "$QS_DIR.bak.$TS"
     fi
@@ -772,10 +970,30 @@ deploy_keyd() {
 
     log "Installing optional keyd configs."
     as_root mkdir -p /etc/keyd
+    if [[ -e /etc/keyd/default.conf || -L /etc/keyd/default.conf ]]; then
+        if [[ -f /etc/keyd/default.conf && ! -L /etc/keyd/default.conf ]] \
+                && cmp -s /etc/keyd/default.conf "$SCRIPT_DIR/keyd/default.conf"; then
+            log "Unchanged /etc/keyd/default.conf; skipping backup."
+        else
+            log "Backing up /etc/keyd/default.conf -> /etc/keyd/default.conf.bak.$TS"
+            as_root mv -f /etc/keyd/default.conf "/etc/keyd/default.conf.bak.$TS"
+        fi
+    fi
     as_root cp -f "$SCRIPT_DIR/keyd/default.conf" /etc/keyd/default.conf
+
     run mkdir -p "$HOME/.config/keyd"
+    backup_file "$HOME/.config/keyd/app.conf" "$SCRIPT_DIR/keyd/app.conf"
     run cp -f "$SCRIPT_DIR/keyd/app.conf" "$HOME/.config/keyd/app.conf"
-    try_root systemctl enable --now keyd
+
+    try_root systemctl enable keyd
+    try_root systemctl reload-or-restart keyd
+
+    if [[ "$CMD_KEY" == "ALT" ]]; then
+        warn "keyd default.conf enables [alt] word-jump (Alt+Left/Right -> Ctrl+Left/Right), which may conflict with --cmd-key ALT. Edit /etc/keyd/default.conf if needed."
+    else
+        log "keyd note: /etc/keyd/default.conf enables [alt] word-jump by default (conflicts if you later switch to --cmd-key ALT)."
+    fi
+    log "keyd note: ~/.config/keyd/app.conf requires adding your user to the 'keyd' group and running 'keyd-application-mapper' in your session."
 }
 
 configure_nmcli_sudo() {
@@ -799,13 +1017,13 @@ configure_nmcli_sudo() {
     [[ -n "$rfkill" ]] && cmds="$cmds, $rfkill"
 
     if [[ "$DRY_RUN" == "true" ]]; then
-        log "Would write /etc/sudoers.d/clarity-nmcli: $user ALL=(ALL) NOPASSWD: $cmds"
+        log "Would write /etc/sudoers.d/clarity-nmcli: $user ALL=(root) NOPASSWD: $cmds"
         return 0
     fi
     [[ -n "$visudo_bin" ]] || { warn "visudo not found; skipping nmcli sudoers rule."; return 0; }
 
-    tmp="$(mktemp)"
-    printf '%s ALL=(ALL) NOPASSWD: %s\n' "$user" "$cmds" > "$tmp"
+    tmp="$TMP_DIR/clarity-nmcli.sudoers"
+    printf '%s ALL=(root) NOPASSWD: %s\n' "$user" "$cmds" > "$tmp"
     if "$visudo_bin" -cf "$tmp" >/dev/null 2>&1; then
         as_root install -m 440 "$tmp" /etc/sudoers.d/clarity-nmcli
         log "Installed /etc/sudoers.d/clarity-nmcli (nmcli/rfkill only)."
@@ -824,6 +1042,7 @@ deploy_udev_rule() {
     log "Installing the Lenovo Ideapad keyboard udev rule."
     as_root cp -f "$SCRIPT_DIR/system/99-ideapad-keyboard.rules" /etc/udev/rules.d/99-ideapad-keyboard.rules
     try_root udevadm control --reload-rules
+    try_root udevadm trigger --subsystem-match=input --action=change
 }
 
 # ---------------------------------------------------------------------------
@@ -860,35 +1079,104 @@ retire_legacy_services() {
     local legacy=(swaync waybar hypridle nm-applet blueman-applet blueman-tray dunst mako)
     local name pid
     for name in "${legacy[@]}"; do
-        pid="$(pgrep -x "$name" 2>/dev/null | tr '\n' ' ' || true)"
+        pid="$(pgrep -u "$USER" -x "$name" 2>/dev/null | tr '\n' ' ' || true)"
         if [[ -n "$pid" ]]; then
             log "Stopping legacy ${name} (pid ${pid% }); Clarity provides this now."
-            run pkill -x "$name" || true
+            run pkill -u "$USER" -x "$name" || true
         fi
     done
 
-    local entry
-    for entry in "${legacy[@]}"; do
-        if [[ -f "$HOME/.config/autostart/${entry}.desktop" ]]; then
+    local entry user_entry
+    for entry in "${legacy[@]}" blueman; do
+        user_entry="$HOME/.config/autostart/${entry}.desktop"
+        if [[ -f "$user_entry" ]] \
+                && ! grep -Eq '^[[:space:]]*Hidden[[:space:]]*=[[:space:]]*true[[:space:]]*$' "$user_entry"; then
             log "Disabling autostart for ${entry}"
-            run mv "$HOME/.config/autostart/${entry}.desktop" \
-                "$HOME/.config/autostart/${entry}.desktop.clarity-disabled"
+            run mv "$user_entry" "${user_entry}.clarity-disabled"
+        fi
+    done
+
+    # Mask system-wide /etc/xdg/autostart entries via user Hidden=true overrides.
+    local xdg_legacy=(nm-applet blueman swaync dunst mako waybar hypridle)
+    local override
+    for entry in "${xdg_legacy[@]}"; do
+        if [[ -f "/etc/xdg/autostart/${entry}.desktop" ]]; then
+            override="$HOME/.config/autostart/${entry}.desktop"
+            if [[ -f "$override" ]] \
+                    && grep -Eq '^[[:space:]]*Hidden[[:space:]]*=[[:space:]]*true[[:space:]]*$' "$override"; then
+                continue
+            fi
+            log "Masking system autostart /etc/xdg/autostart/${entry}.desktop via $override"
+            run mkdir -p "$HOME/.config/autostart"
+            if [[ "$DRY_RUN" == "true" ]]; then
+                printf '  [dry-run] write %s (Hidden=true)\n' "$override"
+            else
+                printf '[Desktop Entry]\nType=Application\nName=%s\nHidden=true\n' "$entry" > "$override"
+            fi
         fi
     done
 
     local unit
-    for unit in waybar.service hypridle.service swaync.service dunst.service mako.service; do
-        if systemctl --user list-unit-files "$unit" >/dev/null 2>&1 \
-                && systemctl --user list-unit-files "$unit" 2>/dev/null | grep -q "^${unit}[[:space:]]"; then
-            log "Masking legacy user unit ${unit} (blocks D-Bus auto-activation)"
-            try systemctl --user mask --now "$unit"
-        fi
-    done
+    if command -v systemctl >/dev/null 2>&1 && systemctl --user list-units >/dev/null 2>&1; then
+        for unit in waybar.service hypridle.service swaync.service dunst.service mako.service \
+                    blueman-applet.service xfce4-notifyd.service; do
+            if systemctl --user list-unit-files "$unit" 2>/dev/null | grep -q "^${unit}[[:space:]]"; then
+                log "Masking legacy user unit ${unit} (blocks D-Bus auto-activation)"
+                try systemctl --user mask --now "$unit"
+            fi
+        done
+    else
+        warn "systemctl --user is unreachable; cannot mask legacy user units (waybar, hypridle, swaync, dunst, mako, blueman-applet, xfce4-notifyd)."
+        warn "Rerun from a logged-in desktop session or mask any conflicting units manually."
+    fi
+
+    # Warn about non-systemd D-Bus org.freedesktop.Notifications providers that
+    # systemd masking cannot stop from auto-activating.
+    local dbus_dir="/usr/share/dbus-1/services"
+    local svc
+    if [[ -d "$dbus_dir" ]]; then
+        while IFS= read -r svc; do
+            [[ -n "$svc" ]] || continue
+            if ! grep -Eq '^[[:space:]]*SystemdService[[:space:]]*=' "$svc" 2>/dev/null; then
+                warn "Non-systemd D-Bus notification service found: $svc"
+                warn "  It may compete with Clarity Shell for org.freedesktop.Notifications; remove or override it if toasts go missing."
+            fi
+        done < <(grep -rlE '^[[:space:]]*Name[[:space:]]*=[[:space:]]*org\.freedesktop\.Notifications[[:space:]]*$' "$dbus_dir" 2>/dev/null || true)
+    fi
 }
 
 # ---------------------------------------------------------------------------
-# optional hyprbars (via hyprpm)
+# optional hyprbars (via hyprpm) and plugin ABI check
 # ---------------------------------------------------------------------------
+HYPR_RUNNING_VER=""
+HYPR_DISK_VER=""
+
+hyprland_matches_running() {
+    # Compare .abiHash // .commit between the running Hyprland session and the
+    # installed binary on disk. Returns 0 on match (or if check is unavailable)
+    # and 1 on mismatch, setting HYPR_RUNNING_VER / HYPR_DISK_VER.
+    HYPR_RUNNING_VER=""
+    HYPR_DISK_VER=""
+    [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]] || return 0
+    command -v hyprctl >/dev/null 2>&1 || return 0
+    command -v Hyprland >/dev/null 2>&1 || return 0
+    command -v jq >/dev/null 2>&1 || return 0
+
+    local running_json disk_json running_id disk_id
+    running_json="$(hyprctl version -j 2>/dev/null || true)"
+    disk_json="$(Hyprland --version-json 2>/dev/null || true)"
+    [[ -n "$running_json" && -n "$disk_json" ]] || return 0
+
+    running_id="$(printf '%s' "$running_json" | jq -r '((.abiHash // "") | select(length > 0)) // ((.commit // "") | select(length > 0)) // empty' 2>/dev/null || true)"
+    disk_id="$(printf '%s' "$disk_json" | jq -r '((.abiHash // "") | select(length > 0)) // ((.commit // "") | select(length > 0)) // empty' 2>/dev/null || true)"
+    if [[ -n "$running_id" && -n "$disk_id" && "$running_id" != "$disk_id" ]]; then
+        HYPR_RUNNING_VER="$(printf '%s' "$running_json" | jq -r '.version // "unknown"' 2>/dev/null || echo "unknown")"
+        HYPR_DISK_VER="$(printf '%s' "$disk_json" | jq -r '.version // "unknown"' 2>/dev/null || echo "unknown")"
+        return 1
+    fi
+    return 0
+}
+
 setup_hyprbars() {
     [[ "$WITH_HYPRBARS" == "true" ]] || return 0
     if [[ -z "${HYPRLAND_INSTANCE_SIGNATURE:-}" && "$DRY_RUN" != "true" ]]; then
@@ -902,18 +1190,10 @@ setup_hyprbars() {
         warn "hyprpm not found; skipping hyprbars (kitty will have no custom title bar)."
         return 0
     fi
-    if [[ "$DRY_RUN" != "true" ]] && command -v hyprctl >/dev/null 2>&1 \
-            && command -v Hyprland >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
-        local running_commit disk_commit running_ver disk_ver
-        running_commit="$(hyprctl version -j 2>/dev/null | jq -r '.commit // empty' || true)"
-        disk_commit="$(Hyprland --version-json 2>/dev/null | jq -r '.commit // empty' || true)"
-        if [[ -n "$running_commit" && -n "$disk_commit" && "$running_commit" != "$disk_commit" ]]; then
-            running_ver="$(hyprctl version -j 2>/dev/null | jq -r '.version // "unknown"' || true)"
-            disk_ver="$(Hyprland --version-json 2>/dev/null | jq -r '.version // "unknown"' || true)"
-            warn "Running Hyprland ($running_ver) differs from installed Hyprland ($disk_ver); skipping hyprbars."
-            warn "Log out and back in to start Hyprland $disk_ver, then rerun './install.sh --skip-deps' to enable hyprbars."
-            return 0
-        fi
+    if [[ "$DRY_RUN" != "true" ]] && ! hyprland_matches_running; then
+        warn "Running Hyprland (${HYPR_RUNNING_VER:-unknown}) ABI/commit differs from installed Hyprland (${HYPR_DISK_VER:-unknown}); skipping hyprbars."
+        warn "Log out and back in to start Hyprland ${HYPR_DISK_VER:-new}, then rerun './install.sh --skip-deps' to enable hyprbars."
+        return 0
     fi
     if [[ "$DRY_RUN" != "true" ]] && ! "$hyprpm_bin" --help >/dev/null 2>&1; then
         if [[ "$hyprpm_bin" != "/usr/bin/hyprpm" && -x /usr/bin/hyprpm ]] \
@@ -958,6 +1238,11 @@ ensure_minimize_plugin_loaded() {
         log "Would ensure clarity-minimize is loaded from $out"
         return 0
     fi
+    if ! hyprland_matches_running; then
+        warn "Running Hyprland (${HYPR_RUNNING_VER:-unknown}) ABI/commit differs from installed Hyprland (${HYPR_DISK_VER:-unknown}); skipping hot-load of clarity-minimize."
+        warn "Log out and back in to load the newly built plugin under Hyprland ${HYPR_DISK_VER:-new}."
+        return 0
+    fi
     if hyprctl plugin list 2>/dev/null | grep -q 'clarity-minimize'; then
         log "clarity-minimize is loaded."
         return 0
@@ -969,6 +1254,26 @@ ensure_minimize_plugin_loaded() {
 # ---------------------------------------------------------------------------
 # start / reload
 # ---------------------------------------------------------------------------
+find_clarity_shell_pids() {
+    local pid cmd
+    local candidates=()
+    mapfile -t candidates < <(
+        {
+            pgrep -u "$USER" -x quickshell 2>/dev/null || true
+            pgrep -u "$USER" -x qs 2>/dev/null || true
+        } | sort -u
+    )
+    for pid in "${candidates[@]}"; do
+        [[ -n "$pid" && "$pid" != "$$" ]] || continue
+        cmd="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)"
+        # Exclude transient IPC client invocations (`qs ... ipc ...`).
+        [[ "$cmd" == *" ipc "* ]] && continue
+        if [[ "$cmd" == *"clarity-shell"* || "$cmd" == *"$QS_DIR"* ]]; then
+            printf '%s\n' "$pid"
+        fi
+    done
+}
+
 start_shell() {
     if [[ -z "${WAYLAND_DISPLAY:-}" || -z "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
         log "Not inside a Hyprland session; the shell will start at next login."
@@ -976,21 +1281,41 @@ start_shell() {
     fi
     try hyprctl reload
 
-    if pgrep -x quickshell >/dev/null 2>&1; then
+    local pids=()
+    mapfile -t pids < <(find_clarity_shell_pids)
+
+    if (( ${#pids[@]} > 0 )); then
         # deploy_quickshell() moves the old $QS_DIR aside and creates a new
         # directory inode, which detaches an already-running quickshell's
         # file watcher. Restart cleanly so the live shell always reads the
         # newly deployed QML tree.
-        log "Restarting Clarity Shell against the newly deployed QML tree."
-        run pkill -x quickshell || true
-        [[ "$DRY_RUN" == "true" ]] || sleep 0.3
+        log "Restarting Clarity Shell against the newly deployed QML tree (stopping pids: ${pids[*]})."
+        if [[ "$DRY_RUN" == "true" ]]; then
+            run kill -TERM "${pids[@]}"
+        else
+            kill -TERM "${pids[@]}" 2>/dev/null || true
+            local i p alive=()
+            for (( i = 0; i < 30; i++ )); do
+                alive=()
+                for p in "${pids[@]}"; do
+                    kill -0 "$p" 2>/dev/null && alive+=("$p")
+                done
+                (( ${#alive[@]} == 0 )) && break
+                sleep 0.1
+            done
+            if (( ${#alive[@]} > 0 )); then
+                warn "Clarity Shell did not exit within 3s (pids: ${alive[*]}); sending SIGKILL."
+                kill -KILL "${alive[@]}" 2>/dev/null || true
+                sleep 0.1
+            fi
+        fi
     else
         log "Starting Clarity Shell."
     fi
     if [[ "$DRY_RUN" == "true" ]]; then
         run setsid quickshell -p "$QS_DIR/shell.qml"
     else
-        setsid quickshell -p "$QS_DIR/shell.qml" >/dev/null 2>&1 &
+        setsid quickshell -p "$QS_DIR/shell.qml" </dev/null >/dev/null 2>&1 &
     fi
 }
 
@@ -998,7 +1323,13 @@ start_shell() {
 # main
 # ---------------------------------------------------------------------------
 main() {
+    parse_args "$@"
     [[ "${EUID}" -ne 0 ]] || die "Run this script as your desktop user, not with sudo. It calls sudo where needed."
+
+    if [[ "$USER_ONLY" == "true" ]]; then
+        [[ "$WITH_KEYD" == "true" ]] && warn "--user-only ignores --with-keyd (root changes are skipped)."
+        [[ "$WITH_NMCLI_SUDO" == "true" ]] && warn "--user-only ignores --with-nmcli-sudo (root changes are skipped)."
+    fi
 
     detect_distro
     if [[ "$SKIP_DEPS" == "true" ]]; then
@@ -1041,6 +1372,7 @@ main() {
         start_shell
     else
         log "User-only mode: services, udev, keyd, hyprbars and shell start skipped."
+        warn "If Clarity Shell is currently running, restart it to load the newly deployed QML tree."
     fi
 
     log "Done."
@@ -1051,8 +1383,9 @@ Next steps:
     compositor's config load only at session start).
   - Put a wallpaper in ~/.config/hypr/wallpapers and choose it in Settings,
     or rerun with --wallpaper /path/to/image.png.
-  - Network adapter edits use 'sudo -n nmcli'. Rerun with --with-nmcli-sudo
-    (a NOPASSWD rule limited to nmcli/rfkill) if editing IP/DNS fails.
+  - Network adapter edits try nmcli/rfkill directly (via Polkit / uaccess) and
+    fall back to 'sudo -n'. Rerun with --with-nmcli-sudo if editing IP/DNS or
+    toggling Bluetooth fails in your session.
   - Fedora: Hyprland and Quickshell come from the pm4rcin/Hyprland COPR.
   - keyd is optional and Arch-only: rerun with --with-keyd.
 

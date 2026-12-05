@@ -12,6 +12,24 @@ import "."
 Item {
     id: ipcRoot
 
+    readonly property bool allowTestUnlock: Quickshell.env("CLARITY_ALLOW_TEST_UNLOCK") === "1"
+
+    function _parseFiniteNumber(s) {
+        var t = String(s === undefined || s === null ? "" : s).trim();
+        if (t === "")
+            return NaN;
+        var n = Number(t);
+        return isFinite(n) ? n : NaN;
+    }
+
+    function _parseStrictInt(s) {
+        var t = String(s === undefined || s === null ? "" : s).trim();
+        if (!/^[+-]?\d+$/.test(t))
+            return NaN;
+        var n = parseInt(t, 10);
+        return isFinite(n) ? n : NaN;
+    }
+
     // ---- core: liveness probe + reload --------------------------------
     IpcHandler {
         target: "core"
@@ -22,8 +40,12 @@ Item {
 
         // Hard reload, as specified by the design tag: the whole QML tree is
         // rebuilt and retained state (PersistentProperties, keepOnReload) is
-        // discarded. The gentler path lives in reloadSoft().
+        // discarded. Refused while the session is locked (P0-3).
         function reload(): void {
+            if (LockState.locked) {
+                console.warn("Ipc core.reload refused while locked");
+                return;
+            }
             Quickshell.reload(true);
         }
 
@@ -33,6 +55,10 @@ Item {
 
         // Kept as an alias so earlier scripts / docs keep working.
         function reloadHard(): void {
+            if (LockState.locked) {
+                console.warn("Ipc core.reloadHard refused while locked");
+                return;
+            }
             Quickshell.reload(true);
         }
 
@@ -116,11 +142,11 @@ Item {
         target: "cc"
 
         function toggle(): void {
-            ShellState.controlCenterOpen = !ShellState.controlCenterOpen;
+            ShellState.toggleOnly("controlCenter");
         }
 
         function open(): void {
-            ShellState.controlCenterOpen = true;
+            ShellState.openOnly("controlCenter");
         }
 
         function close(): void {
@@ -133,11 +159,11 @@ Item {
         target: "tray"
 
         function toggle(): void {
-            ShellState.trayOpen = !ShellState.trayOpen;
+            ShellState.toggleOnly("tray");
         }
 
         function open(): void {
-            ShellState.trayOpen = true;
+            ShellState.openOnly("tray");
         }
 
         function close(): void {
@@ -169,7 +195,7 @@ Item {
         }
 
         function activate(index: string): void {
-            var i = parseInt(index, 10);
+            var i = ipcRoot._parseStrictInt(index);
             if (isNaN(i) || i < 0 || i >= TrayState.count)
                 return;
             TrayState.activate(TrayState.allItems[i]);
@@ -181,7 +207,7 @@ Item {
         }
 
         function menuProbe(index: string): string {
-            var i = parseInt(index, 10);
+            var i = ipcRoot._parseStrictInt(index);
             if (isNaN(i) || i < 0 || i >= TrayState.count)
                 return JSON.stringify({ error: "bad index" });
             TrayMenuState.setProbe(TrayState.allItems[i]);
@@ -194,7 +220,7 @@ Item {
         }
 
         function menuOpen(index: string): void {
-            var i = parseInt(index, 10);
+            var i = ipcRoot._parseStrictInt(index);
             if (isNaN(i) || i < 0 || i >= TrayState.count)
                 return;
             // Same code path a right click takes; the anchor position is the
@@ -209,7 +235,7 @@ Item {
         // Drives TrayMenuState.trigger() on an entry matched by its label, so
         // the D-Bus `triggered` write-back can be proven without a pointer.
         function menuTriggerText(index: string, text: string): string {
-            var i = parseInt(index, 10);
+            var i = ipcRoot._parseStrictInt(index);
             if (isNaN(i) || i < 0 || i >= TrayState.count)
                 return "bad-index";
             TrayMenuState.setProbe(TrayState.allItems[i]);
@@ -241,13 +267,13 @@ Item {
                 ShellState.clipboardOpen = false;
             } else {
                 ClipboardState.refresh();
-                ShellState.clipboardOpen = true;
+                ShellState.openOnly("clipboard");
             }
         }
 
         function open(): void {
             ClipboardState.refresh();
-            ShellState.clipboardOpen = true;
+            ShellState.openOnly("clipboard");
         }
 
         function close(): void {
@@ -276,8 +302,10 @@ Item {
         }
 
         function copy(index: string): string {
-            var i = parseInt(index, 10);
-            return ClipboardState.copy(isNaN(i) ? 0 : i) ? "copied" : "bad-index";
+            var i = ipcRoot._parseStrictInt(index);
+            if (isNaN(i) || i < 0)
+                return "bad-index";
+            return ClipboardState.copy(i) ? "copied" : "bad-index";
         }
 
         // Copies the currently highlighted row (what Return does in the panel).
@@ -286,18 +314,24 @@ Item {
         }
 
         function select(index: string): string {
-            var i = parseInt(index, 10);
-            return String(ClipboardState.selectIndex(isNaN(i) ? 0 : i));
+            var i = ipcRoot._parseStrictInt(index);
+            if (isNaN(i) || i < 0)
+                return "bad-index";
+            return String(ClipboardState.selectIndex(i));
         }
 
         function move(delta: string): string {
-            var d = parseInt(delta, 10);
-            return String(ClipboardState.moveSelection(isNaN(d) ? 1 : d));
+            var d = ipcRoot._parseStrictInt(delta);
+            if (isNaN(d))
+                return "bad-delta";
+            return String(ClipboardState.moveSelection(d));
         }
 
         function remove(index: string): string {
-            var i = parseInt(index, 10);
-            return ClipboardState.remove(isNaN(i) ? 0 : i) ? "removed" : "bad-index";
+            var i = ipcRoot._parseStrictInt(index);
+            if (isNaN(i) || i < 0)
+                return "bad-index";
+            return ClipboardState.remove(i) ? "removed" : "bad-index";
         }
 
         function wipe(): void {
@@ -326,8 +360,14 @@ Item {
         }
 
         function select(x: string, y: string, w: string, h: string): string {
-            ScreenshotState.setSelection(parseFloat(x), parseFloat(y),
-                                         parseFloat(w), parseFloat(h));
+            var nx = ipcRoot._parseFiniteNumber(x);
+            var ny = ipcRoot._parseFiniteNumber(y);
+            var nw = ipcRoot._parseFiniteNumber(w);
+            var nh = ipcRoot._parseFiniteNumber(h);
+            if (isNaN(nx) || isNaN(ny) || isNaN(nw) || isNaN(nh)
+                || nx < 0 || ny < 0 || nw < 0 || nh < 0)
+                return JSON.stringify({ error: "invalid-coords" });
+            ScreenshotState.setSelection(nx, ny, nw, nh);
             return ScreenshotState.snapshot();
         }
 
@@ -342,11 +382,11 @@ Item {
         target: "launcher"
 
         function toggle(): void {
-            ShellState.launcherOpen = !ShellState.launcherOpen;
+            ShellState.toggleOnly("launcher");
         }
 
         function open(): void {
-            ShellState.launcherOpen = true;
+            ShellState.openOnly("launcher");
         }
 
         function close(): void {
@@ -371,14 +411,20 @@ Item {
         }
 
         function move(delta: string): string {
-            var d = parseInt(delta, 10);
-            LauncherState.moveSelection(isNaN(d) ? 1 : d);
+            var d = ipcRoot._parseStrictInt(delta);
+            if (isNaN(d))
+                return "bad-delta";
+            LauncherState.moveSelection(d);
             return String(LauncherState.selectedIndex);
         }
 
         function activate(index: string): string {
-            var i = parseInt(index, 10);
-            return LauncherState.activate(isNaN(i) ? undefined : i) ? "launched" : "failed";
+            if (index === undefined || index === null || String(index).trim() === "")
+                return LauncherState.activate(undefined) ? "launched" : "failed";
+            var i = ipcRoot._parseStrictInt(index);
+            if (isNaN(i) || i < 0)
+                return "bad-index";
+            return LauncherState.activate(i) ? "launched" : "failed";
         }
 
         function run(): string {
@@ -411,20 +457,26 @@ Item {
         }
 
         function move(delta: string): string {
-            var d = parseInt(delta, 10);
-            SwitcherState.moveSelection(isNaN(d) ? 1 : d);
+            var d = ipcRoot._parseStrictInt(delta);
+            if (isNaN(d))
+                return "bad-delta";
+            SwitcherState.moveSelection(d);
             return String(SwitcherState.selectedIndex);
         }
 
         function activate(index: string): string {
-            var i = parseInt(index, 10);
-            return SwitcherState.activate(isNaN(i) ? undefined : i) ? "activated" : "failed";
+            if (index === undefined || index === null || String(index).trim() === "")
+                return SwitcherState.activate(undefined) ? "activated" : "failed";
+            var i = ipcRoot._parseStrictInt(index);
+            if (isNaN(i) || i < 0)
+                return "bad-index";
+            return SwitcherState.activate(i) ? "activated" : "failed";
         }
 
         // Held-SUPER+Tab cycling: first press opens, later presses advance.
         function next(): string {
             if (!SwitcherState.open)
-                SwitcherState.openSwitcher();
+                SwitcherState.openSwitcher(false);
             else
                 SwitcherState.moveSelection(1);
             return SwitcherState.open ? String(SwitcherState.selectedIndex) : "no-windows";
@@ -432,7 +484,7 @@ Item {
 
         function prev(): string {
             if (!SwitcherState.open)
-                SwitcherState.openSwitcher();
+                SwitcherState.openSwitcher(true);
             else
                 SwitcherState.moveSelection(-1);
             return SwitcherState.open ? String(SwitcherState.selectedIndex) : "no-windows";
@@ -525,11 +577,11 @@ Item {
         target: "nc"
 
         function toggle(): void {
-            ShellState.notificationCenterOpen = !ShellState.notificationCenterOpen;
+            ShellState.toggleOnly("notifications");
         }
 
         function open(): void {
-            ShellState.notificationCenterOpen = true;
+            ShellState.openOnly("notifications");
         }
 
         function close(): void {
@@ -540,32 +592,29 @@ Item {
             return ShellState.notificationCenterOpen ? "open" : "closed";
         }
 
-        // Used by the lock screen (P6): while locked, notifications are
-        // recorded and counted but never toasted.
+        // Delegate to LockState so lock state cannot diverge from WlSessionLock.
+        // Never allow unlocking via nc.
         function lock(): void {
-            ShellState.locked = true;
-        }
-
-        function unlock(): void {
-            ShellState.locked = false;
-            NotificationStore.markRead();
+            LockState.lock();
         }
 
         function lockState(): string {
-            return ShellState.locked ? "locked" : "unlocked";
+            return LockState.locked ? "locked" : "unlocked";
         }
     }
 
     // ---- OSD: hardware-key feedback -------------------------------------
-    // One shared Process: it performs the value change AND reads the new value
-    // back in a single shell invocation, so the OSD never shows a stale number.
+    // Serialized queue: every request carries its own `kind`, preventing
+    // interleaved volume/brightness presses from mis-parsing stdout, and only
+    // displays the OSD when exit code === 0 with a valid parsed value.
     Item {
         id: osdRunner
         visible: false
         width: 0
         height: 0
 
-        property string pendingKind: ""
+        property string activeKind: ""
+        property var queue: []
 
         Process {
             id: osdProc
@@ -573,39 +622,60 @@ Item {
             stderr: StdioCollector { id: osdErr }
 
             onExited: function (code) {
-                osdRunner.finish(osdOut.text);
+                var kind = osdRunner.activeKind;
+                var out = osdOut.text;
+                osdRunner.activeKind = "";
+                if (code === 0 && kind !== "")
+                    osdRunner.finish(kind, out);
+                osdRunner._drain();
             }
         }
 
-        function run(kind, shellCmd) {
-            osdRunner.pendingKind = kind;
-            osdProc.exec(["sh", "-c", shellCmd]);
+        function _drain() {
+            if (osdProc.running || osdRunner.queue.length === 0)
+                return;
+            var next = osdRunner.queue.shift();
+            osdRunner.activeKind = next.kind;
+            osdProc.exec(["sh", "-c", next.cmd]);
         }
 
-        function finish(text) {
-            var kind = osdRunner.pendingKind;
+        function run(kind, shellCmd) {
+            if (osdRunner.queue.length >= 6)
+                osdRunner.queue.shift();
+            osdRunner.queue.push({ kind: kind, cmd: shellCmd });
+            osdRunner._drain();
+        }
+
+        function finish(kind, text) {
             var t = String(text === undefined || text === null ? "" : text).trim();
+            if (t === "")
+                return;
 
             if (kind === "brightness") {
-                // brightnessctl -m info -> intel_backlight,backlight,15360,100%,15360
+                // brightnessctl -c backlight -m info -> intel_backlight,backlight,15360,100%,15360
                 var parts = t.split(",");
-                var pct = 0;
+                var pct = NaN;
                 for (var i = 0; i < parts.length; i++) {
-                    if (parts[i].indexOf("%") >= 0) {
-                        pct = parseInt(parts[i], 10);
+                    var seg = parts[i].trim();
+                    if (seg.charAt(seg.length - 1) === "%") {
+                        var parsed = Number(seg.slice(0, -1));
+                        if (isFinite(parsed))
+                            pct = parsed;
                         break;
                     }
                 }
-                if (isNaN(pct))
-                    pct = 0;
+                if (isNaN(pct) || !isFinite(pct) || pct < 0 || pct > 100)
+                    return;
                 OsdState.show("brightness", pct / 100.0, "Brightness", false);
                 return;
             }
 
-            var m = /Volume:\s*([0-9.]+)/.exec(t);
-            var v = m ? parseFloat(m[1]) : 0;
-            if (isNaN(v))
-                v = 0;
+            var m = /Volume:\s*([0-9]+(?:\.[0-9]+)?)/.exec(t);
+            if (!m)
+                return;
+            var v = Number(m[1]);
+            if (isNaN(v) || !isFinite(v) || v < 0)
+                return;
             var muted = t.indexOf("[MUTED]") >= 0;
 
             if (kind === "mic")
@@ -626,37 +696,37 @@ Item {
 
         function volumeUp(): void {
             osdRunner.run("volume",
-                "wpctl set-mute @DEFAULT_AUDIO_SINK@ 0; "
-                + "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+; "
+                "wpctl set-mute @DEFAULT_AUDIO_SINK@ 0 && "
+                + "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+ && "
                 + "wpctl get-volume @DEFAULT_AUDIO_SINK@");
         }
 
         function volumeDown(): void {
             osdRunner.run("volume",
-                "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-; "
+                "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%- && "
                 + "wpctl get-volume @DEFAULT_AUDIO_SINK@");
         }
 
         function mute(): void {
             osdRunner.run("volume",
-                "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle; "
+                "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle && "
                 + "wpctl get-volume @DEFAULT_AUDIO_SINK@");
         }
 
         function micMute(): void {
             osdRunner.run("mic",
-                "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle; "
+                "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle && "
                 + "wpctl get-volume @DEFAULT_AUDIO_SOURCE@");
         }
 
         function brightnessUp(): void {
             osdRunner.run("brightness",
-                "brightnessctl set 5%+ >/dev/null 2>&1; brightnessctl -m info");
+                "brightnessctl -c backlight set 5%+ >/dev/null 2>&1 && brightnessctl -c backlight -m info");
         }
 
         function brightnessDown(): void {
             osdRunner.run("brightness",
-                "brightnessctl set 5%- >/dev/null 2>&1; brightnessctl -m info");
+                "brightnessctl -c backlight -n 1 set 5%- >/dev/null 2>&1 && brightnessctl -c backlight -m info");
         }
 
         function state(): string {
@@ -698,7 +768,10 @@ Item {
         }
 
         function setBrightness(v: string): void {
-            PowerBus.setBrightness(parseFloat(v));
+            var n = ipcRoot._parseFiniteNumber(v);
+            if (isNaN(n) || n < 0 || n > 1)
+                return;
+            PowerBus.setBrightness(n);
         }
 
         function lastOutput(): string {
@@ -706,11 +779,11 @@ Item {
         }
 
         function toggle(): void {
-            ShellState.powerOpen = !ShellState.powerOpen;
+            ShellState.toggleOnly("power");
         }
 
         function open(): void {
-            ShellState.powerOpen = true;
+            ShellState.openOnly("power");
         }
 
         function close(): void {
@@ -794,6 +867,10 @@ Item {
             NetBus.connect(name);
         }
 
+        function connectOpen(ssid: string): void {
+            NetBus.connectOpen(ssid);
+        }
+
         function connectPsk(name: string, psk: string): void {
             NetBus.connectPsk(name, psk);
         }
@@ -854,11 +931,11 @@ Item {
         }
 
         function toggle(): void {
-            ShellState.networkOpen = !ShellState.networkOpen;
+            ShellState.toggleOnly("network");
         }
 
         function open(): void {
-            ShellState.networkOpen = true;
+            ShellState.openOnly("network");
         }
 
         function close(): void {
@@ -878,17 +955,16 @@ Item {
             return AudioState.snapshot();
         }
 
-
         function volumeUp(): void {
             osdRunner.run("volume",
-                "wpctl set-mute @DEFAULT_AUDIO_SINK@ 0; "
-                + "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+; "
+                "wpctl set-mute @DEFAULT_AUDIO_SINK@ 0 && "
+                + "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+ && "
                 + "wpctl get-volume @DEFAULT_AUDIO_SINK@");
         }
 
         function volumeDown(): void {
             osdRunner.run("volume",
-                "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-; "
+                "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%- && "
                 + "wpctl get-volume @DEFAULT_AUDIO_SINK@");
         }
 
@@ -901,15 +977,25 @@ Item {
         }
 
         function setVolume(v: string): void {
-            AudioBus.setSinkVolume(parseFloat(v));
+            var n = ipcRoot._parseFiniteNumber(v);
+            if (isNaN(n) || n < 0)
+                return;
+            AudioBus.setSinkVolume(n);
         }
 
         function setStreamVolume(id: string, v: string): void {
-            AudioBus.setStreamVolume(parseInt(id, 10), parseFloat(v));
+            var nid = ipcRoot._parseStrictInt(id);
+            var nv = ipcRoot._parseFiniteNumber(v);
+            if (isNaN(nid) || nid <= 0 || isNaN(nv) || nv < 0)
+                return;
+            AudioBus.setStreamVolume(nid, nv);
         }
 
         function setDefaultSink(id: string): void {
-            AudioBus.setDefaultSink(parseInt(id, 10));
+            var nid = ipcRoot._parseStrictInt(id);
+            if (isNaN(nid) || nid <= 0)
+                return;
+            AudioBus.setDefaultSink(nid);
         }
 
         function streams(): string {
@@ -921,11 +1007,11 @@ Item {
         }
 
         function toggle(): void {
-            ShellState.audioOpen = !ShellState.audioOpen;
+            ShellState.toggleOnly("audio");
         }
 
         function open(): void {
-            ShellState.audioOpen = true;
+            ShellState.openOnly("audio");
         }
 
         function close(): void {
@@ -954,12 +1040,14 @@ Item {
                 if (list[i] && list[i].isPlaying)
                     return list[i].identity + ":playing";
             }
+            if (!list[0])
+                return "none";
             return list[0].identity + ":" + (list[0].isPlaying ? "playing" : "paused");
         }
 
         function toggle(): void {
             var list = Mpris.players.values;
-            if (!list)
+            if (!list || list.length === 0)
                 return;
             for (var i = 0; i < list.length; i++) {
                 if (list[i] && list[i].isPlaying) {
@@ -967,7 +1055,7 @@ Item {
                     return;
                 }
             }
-            if (list.length > 0 && list[0].canTogglePlaying)
+            if (list[0] && list[0].canTogglePlaying)
                 list[0].togglePlaying();
         }
 
@@ -987,7 +1075,7 @@ Item {
                 if (list[j] && list[j].canControl)
                     return list[j];
             }
-            return list[0];
+            return list[0] || null;
         }
 
         function next(): string {
@@ -1015,8 +1103,12 @@ Item {
             LockState.lock();
         }
 
-        function unlock(): void {
+        // Strictly gated behind CLARITY_ALLOW_TEST_UNLOCK=1 (P0-3).
+        function unlock(): string {
+            if (!ipcRoot.allowTestUnlock)
+                return "forbidden";
             LockState.unlock();
+            return "unlocked";
         }
 
         function status(): string {
@@ -1036,7 +1128,10 @@ Item {
             LockState.reset();
         }
 
+        // Strictly gated behind CLARITY_ALLOW_TEST_UNLOCK=1 and refused while locked (P0-3).
         function pamConfig(name: string, dir: string): string {
+            if (!ipcRoot.allowTestUnlock || LockState.locked)
+                return "forbidden";
             return LockState.setPamService(name, dir);
         }
     }
@@ -1058,7 +1153,13 @@ Item {
         }
 
         function configure(dim: string, lock: string, dpms: string, suspend: string): string {
-            return IdleState.configure(parseFloat(dim), parseFloat(lock), parseFloat(dpms), parseFloat(suspend));
+            var nd = ipcRoot._parseFiniteNumber(dim);
+            var nl = ipcRoot._parseFiniteNumber(lock);
+            var np = ipcRoot._parseFiniteNumber(dpms);
+            var ns = ipcRoot._parseFiniteNumber(suspend);
+            if (isNaN(nd) || isNaN(nl) || isNaN(np) || isNaN(ns))
+                return "invalid-args";
+            return IdleState.configure(nd, nl, np, ns);
         }
 
         function stage(name: string, on: string): string {
@@ -1096,11 +1197,12 @@ Item {
             var names = [];
             for (var i = 0; i < DockState.unpinnedRunningApps.length; i++)
                 names.push(DockState.unpinnedRunningApps[i].name + "/" + DockState.unpinnedRunningApps[i].appId);
+            var hasPinned = DockState.pinnedApps && DockState.pinnedApps.length > 0;
             return JSON.stringify({
                 dynamic: names,
                 minimized: DockState.minimizedClients,
                 lastRestoreCmd: DockState.lastRestoreCmd,
-                pinnedMin: DockState.minimizedFor(DockState.pinnedApps[0]) !== null
+                pinnedMin: hasPinned ? (DockState.minimizedFor(DockState.pinnedApps[0]) !== null) : false
             });
         }
 
@@ -1140,8 +1242,8 @@ Item {
         }
 
         function openMenu(name: string, x: string, y: string): string {
-            var px = parseFloat(x);
-            var py = parseFloat(y);
+            var px = ipcRoot._parseFiniteNumber(x);
+            var py = ipcRoot._parseFiniteNumber(y);
             if (isNaN(px)) px = 960;
             if (isNaN(py)) py = 1160;
             return DockState.openMenu(name, px, py) ? "open" : "unknown-app";
@@ -1163,7 +1265,11 @@ Item {
             var app = DockState.appByName(name);
             if (!app)
                 return "unknown-app";
-            return DockState.minimizeAll(app) ? "minimized" : "failed";
+            return DockState.minimizeAll(app, DockState.activeWorkspaceId()) ? "minimized" : "failed";
+        }
+
+        function restoreLastOnActiveWs(): string {
+            return DockState.restoreLastOnActiveWs() ? "restored" : "none";
         }
 
         function quit(name: string): string {

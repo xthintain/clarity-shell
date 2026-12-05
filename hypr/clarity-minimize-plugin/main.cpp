@@ -1,36 +1,65 @@
 // clarity-minimize — make the CSD/XDG minimize request actually minimize.
 //
-// Hyprland 0.57.x receives xdg_toplevel.set_minimized (GTK and Electron apps
-// send it; verified with WAYLAND_DEBUG) but only flags the state and drops it.
-// This plugin hooks the CXDGToplevelResource constructor and replaces the
-// set_minimized callback, parking the window on the special workspace that the
-// Clarity shell and hyprbars already use (special:minimized). The dock's
-// restore chips then pick the window up as usual.
+// Hyprland 0.57.x receives xdg_toplevel.set_minimized and forwards it through
+// IWindowBackend::m_events.stateRequest (SBackendStateRequest::minimized),
+// while CWindow::onUpdateState ignores the minimized field.
+//
+// This plugin subscribes to Event::bus()->m_events.window.open (and attaches
+// to already-open windows at PLUGIN_INIT) using plugin-owned
+// CHyprSignalListener handles and weak PHLWINDOWREF captures. On PLUGIN_EXIT
+// every listener is explicitly cleared before dlclose so no plugin-owned
+// callbacks or hooks ever remain inside Hyprland.
 #define WLR_USE_UNSTABLE
 
 #include <hyprland/src/Compositor.hpp>
+#include <hyprland/src/desktop/state/WindowState.hpp>
+#include <hyprland/src/desktop/view/window/Window.hpp>
+#include <hyprland/src/event/EventBus.hpp>
 #include <hyprland/src/plugins/PluginAPI.hpp>
 
 #include "globals.hpp"
 
+#include <cstdint>
 #include <format>
 #include <stdexcept>
+#include <string>
 
-static void hkCXDGToplevelResConstructor(CXDGToplevelResource* thisptr, SP<CXdgToplevel> resource, SP<CXDGSurfaceResource> owner) {
-    (*(origCXDGToplevelResConstructor)g_pCXDGToplevelResConstructor->m_original)(thisptr, resource, owner);
-
-    resource->setSetMinimized([thisptr](CXdgToplevel* t) {
-        // Keep Hyprland's own bookkeeping (taskbars listen to stateChanged).
-        thisptr->m_state.requestsMinimize = true;
-        thisptr->m_events.stateChanged.emit();
-        thisptr->m_state.requestsMinimize.reset();
-
-        if (auto window = thisptr->m_window.lock()) {
-            HyprlandAPI::invokeHyprctlCommand("dispatch",
-                std::format("hl.dsp.window.move({{window=\"address:0x{:x}\", workspace=\"special:minimized\", follow=false}})",
-                            (uintptr_t)window.get()));
-        }
+static void pruneExpiredListeners() {
+    std::erase_if(g_windowListeners, [](const auto& kv) {
+        return kv.second.window.expired();
     });
+}
+
+static void attachWindow(PHLWINDOW window) {
+    if (!Desktop::View::valid(window))
+        return;
+
+    pruneExpiredListeners();
+
+    auto* key = window.get();
+    if (g_windowListeners.contains(key))
+        return;
+
+    PHLWINDOWREF weakWin = window;
+    auto listener = window->backend().m_events.stateRequest.listen(
+        [weakWin](const Desktop::View::SBackendStateRequest& req) {
+            if (!req.minimized.value_or(false))
+                return;
+
+            auto win = weakWin.lock();
+            if (!Desktop::View::validMapped(win))
+                return;
+
+            if (win->m_workspace && win->m_workspace->addressableName() == "special:minimized")
+                return;
+
+            HyprlandAPI::invokeHyprctlCommand(
+                "dispatch",
+                std::format("hl.dsp.window.move({{window=\"address:0x{:x}\", workspace=\"special:minimized\", follow=false}})",
+                            reinterpret_cast<uintptr_t>(win.get())));
+        });
+
+    g_windowListeners.emplace(key, SWindowMinimizeEntry{weakWin, std::move(listener)});
 }
 
 APICALL EXPORT std::string PLUGIN_API_VERSION() {
@@ -47,30 +76,33 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         throw std::runtime_error("[clarity-minimize] Version mismatch");
     }
 
-    const auto FNS = HyprlandAPI::findFunctionsByName(PHANDLE, "CXDGToplevelResource");
-    for (const auto& fn : FNS) {
-        if (!fn.demangled.contains("CXDGToplevelResource::CXDGToplevelResource"))
-            continue;
-        g_pCXDGToplevelResConstructor = HyprlandAPI::createFunctionHook(PHANDLE, fn.address, (void*)::hkCXDGToplevelResConstructor);
-        break;
-    }
+    g_windowListeners.clear();
 
-    if (!g_pCXDGToplevelResConstructor) {
-        HyprlandAPI::addNotification(PHANDLE,
-            "[clarity-minimize] CXDGToplevelResource constructor not found",
-            CHyprColor{1.0, 0.2, 0.2, 1.0}, 5000);
-        throw std::runtime_error("[clarity-minimize] Hook target not found");
-    }
+    g_pWindowOpenListener = Event::bus()->m_events.window.open.listen([](PHLWINDOW window) {
+        attachWindow(window);
+    });
 
-    g_pCXDGToplevelResConstructor->hook();
+    g_pWindowDestroyListener = Event::bus()->m_events.window.destroy.listen([](PHLWINDOWREF weakWin) {
+        if (auto* raw = weakWin.get())
+            g_windowListeners.erase(raw);
+        pruneExpiredListeners();
+    });
+
+    if (auto& ws = Desktop::windowState()) {
+        for (const auto& win : ws->windows()) {
+            attachWindow(win);
+        }
+    }
 
     HyprlandAPI::addNotification(PHANDLE,
         "[clarity-minimize] Loaded: XDG minimize now parks windows on special:minimized",
         CHyprColor{0.2, 1.0, 0.2, 1.0}, 3500);
 
-    return {"clarity-minimize", "Make the CSD minimize request park the window on special:minimized", "xthintain", "0.1"};
+    return {"clarity-minimize", "Make the CSD minimize request park the window on special:minimized", "xthintain", "0.2"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {
-    ;
+    g_pWindowOpenListener.reset();
+    g_pWindowDestroyListener.reset();
+    g_windowListeners.clear();
 }

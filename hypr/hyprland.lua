@@ -10,32 +10,46 @@ local terminal = "kitty"
 local launcher = "vicinae toggle"
 local files    = "thunar"
 
+local function shell_quote(s)
+    return "'" .. tostring(s):gsub("'", "'\\''") .. "'"
+end
+
+local tpScript = (home ~= "") and (home .. "/.config/hypr/scripts/touchpad-toggle.sh") or nil
+
 -- --- Monitor ----------------------------------------------------------------
 hl.monitor({
     output = "",
     mode = "preferred",
     position = "auto",
-    scale = 1,
+    scale = "auto",
 })
 
 -- --- Autostart (true exec-once semantics via hyprland.start; won't re-run on reload) ---
+-- Run a single ordered init sequence so:
+--   1. D-Bus and systemd --user receive the full Wayland + IM environment first,
+--   2. hyprpm reload finishes before loading clarity-minimize.so and before
+--      quickshell syncs hyprbars theme colors,
+--   3. hyprpaper, fcitx5, clipboard watchers, and touchpad state are started
+--      before quickshell launches (and touchpad --apply runs exactly once).
 hl.on("hyprland.start", function()
-    -- Propagate WAYLAND_DISPLAY / XDG_CURRENT_DESKTOP into systemd/D-Bus BEFORE
-    -- launching quickshell; otherwise Qt's synchronous portal lookup hits a 25s
-    -- D-Bus timeout and delays the Dock at login.
-    hl.exec_cmd("sh -c 'dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP HYPRLAND_INSTANCE_SIGNATURE; exec quickshell -p \"" .. home .. "/.config/quickshell/clarity-shell/shell.qml\"'")
-    hl.exec_cmd("hyprpaper")
-    -- Run hyprpm reload strictly before loading clarity-minimize.so: hyprpm
-    -- unloads plugins it does not manage, so running both in parallel raced
-    -- and could unload clarity-minimize at boot.
-    hl.exec_cmd("sh -c 'hyprpm reload -n >/dev/null 2>&1 || true; hyprctl plugin load \"" .. home .. "/.local/lib/clarity-minimize.so\" >/dev/null 2>&1 || true'")
-    hl.exec_cmd("wl-paste --type text --watch cliphist store")
-    -- Input method: the fcitx5 XDG autostart entry is honoured by some
-    -- sessions but not by Hyprland, so start it explicitly here.
-    hl.exec_cmd("fcitx5 -d --replace")
-    -- Snipaste republishes its own clipboard image; the user service restarts
-    -- itself, this only makes sure it is up after login. Optional.
-    hl.exec_cmd("systemctl --user start --no-block snipaste-clipboard.service 2>/dev/null || true")
+    local steps = {
+        "dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE HYPRLAND_INSTANCE_SIGNATURE DISPLAY INPUT_METHOD XMODIFIERS QT_IM_MODULE GTK_IM_MODULE >/dev/null 2>&1 || true",
+        "hyprpm reload -n >/dev/null 2>&1 || true",
+    }
+    if home ~= "" then
+        steps[#steps + 1] = "hyprctl plugin load " .. shell_quote(home .. "/.local/lib/clarity-minimize.so") .. " >/dev/null 2>&1 || true"
+    end
+    steps[#steps + 1] = "hyprpaper >/dev/null 2>&1 &"
+    steps[#steps + 1] = "fcitx5 -d --replace >/dev/null 2>&1 &"
+    steps[#steps + 1] = "wl-paste --type text --watch cliphist store >/dev/null 2>&1 &"
+    steps[#steps + 1] = "systemctl --user start --no-block snipaste-clipboard.service >/dev/null 2>&1 || true"
+    if tpScript then
+        steps[#steps + 1] = "sh " .. shell_quote(tpScript) .. " --apply >/dev/null 2>&1 || true"
+    end
+    if home ~= "" then
+        steps[#steps + 1] = "exec quickshell -p " .. shell_quote(home .. "/.config/quickshell/clarity-shell/shell.qml")
+    end
+    hl.exec_cmd("sh -c " .. shell_quote(table.concat(steps, "; ")))
 end)
 
 -- --- Environment ------------------------------------------------------------
@@ -129,9 +143,10 @@ hl.config({
         -- dispatch, because that dispatcher warps the pointer to the window
         -- centre. macOS/Windows taskbar clicks never move the pointer.
         focus_on_activate = true,
-        -- Switching to another window must exit a fullscreen/maximized window
-        -- on the same workspace so the newly focused app is never trapped behind it.
-        on_focus_under_fullscreen = 2,
+        -- Leave fullscreen/maximized handling to raise_active_window below:
+        -- true fullscreen (2) is unset when another window activates, while
+        -- background maximized windows (1) stay maximized under floating dialogs.
+        on_focus_under_fullscreen = 0,
         mouse_move_focuses_monitor = false,
         mouse_move_enables_dpms = true,
         key_press_enables_dpms = true,
@@ -168,18 +183,39 @@ hl.animation({ leaf = "zoomFactor",    enabled = true, speed = 6.0,  bezier = "m
 -- IMPORTANT: Intentionally NO `suppress_event = "maximize"` so CSD □ works!
 -- ============================================================================
 -- 1. Global floating default size & centered placement (responsive to any monitor!)
---    Excludes IME candidate popups (fcitx/ibus) and empty-class XWayland popups
---    so tiny input-method windows are never stretched to 72% x 78%.
+--    Excludes IME candidate popups, Polkit agents, Snipaste, PiP, modals,
+--    already-floating popups/dialogs, and empty-class XWayland windows so tiny
+--    popups and dialogs are never stretched to 72% x 78%.
 --    max_size reserves 72px vertically so floating windows never hide under the bottom Dock.
 hl.window_rule({
     name = "clarity-floating-first",
-    match = { class = "negative:^(fcitx|fcitx5|ibus-ui-gtk3|)$" },
+    match = {
+        class = "negative:^(fcitx|fcitx5|ibus-ui-gtk3|polkit-gnome-authentication-agent-1|org\\.kde\\.polkit-kde-authentication-agent-1|hyprpolkitagent|[Ss]nipaste|)$",
+        title = "negative:^(Picture-in-Picture|Picture in picture)$",
+        modal = false,
+        float = false,
+    },
     float = true,
     size = { "monitor_w * 0.72", "monitor_h * 0.78" },
     min_size = { 420, 300 },
     max_size = { "monitor_w - 24", "monitor_h - 72" },
     center = true,
     persistent_size = true,
+})
+
+-- Empty class/title XWayland popups (e.g. WeChat/Steam/Electron menus & tooltips):
+-- preserve natural size, disable blur/shadow/animation, and never steal focus.
+hl.window_rule({
+    name = "clarity-xwayland-popup",
+    match = {
+        xwayland = true,
+        class = "^$",
+        title = "^$",
+    },
+    no_focus = true,
+    no_blur = true,
+    no_shadow = true,
+    no_anim = true,
 })
 
 -- IME candidate popups (fcitx5 / ibus): preserve natural size & cursor anchor,
@@ -213,7 +249,7 @@ hl.window_rule({
 -- 3. Compact utility & dialog windows (Settings / Audio / Network / File pickers)
 hl.window_rule({
     name = "clarity-utility-size",
-    match = { class = "^(org\\.pulseaudio\\.pavucontrol|nm-connection-editor|blueman-manager|xdg-desktop-portal-gtk)$" },
+    match = { class = "^(org\\.pulseaudio\\.pavucontrol|pavucontrol|nm-connection-editor|blueman-manager|xdg-desktop-portal-gtk)$" },
     float = true,
     size = { 760, 540 },
     center = true,
@@ -223,20 +259,31 @@ hl.window_rule({
 -- Unified Z-Order Stacking (macOS / Windows raise-on-focus behavior)
 -- In Hyprland, floating windows always render above tiled windows, and focusing
 -- a floating window (e.g. via Dock or Cmd+Tab) does not raise it automatically.
--- Ensuring every normal window lives in the floating layer, clearing fullscreen
--- occlusion from other windows on the same workspace, and calling alter_zorder
--- ("top") on every activation keeps the active window reliably on top.
+-- Ensuring every normal window lives in the floating layer, clearing true
+-- fullscreen occlusion from other windows on the same workspace, and calling
+-- alter_zorder("top") on every activation keeps the active window reliably on top.
 -- ============================================================================
+local IGNORED_POPUP_CLASSES = {
+    ["fcitx"] = true,
+    ["fcitx5"] = true,
+    ["ibus-ui-gtk3"] = true,
+    ["polkit-gnome-authentication-agent-1"] = true,
+    ["org.kde.polkit-kde-authentication-agent-1"] = true,
+    ["hyprpolkitagent"] = true,
+    ["snipaste"] = true,
+    ["Snipaste"] = true,
+}
+
 local function is_ignored_popup(w)
     if not w then return true end
     local cls = w.class or ""
     if cls == "" then return true end
-    return cls == "fcitx" or cls == "fcitx5" or cls == "ibus-ui-gtk3"
+    return IGNORED_POPUP_CLASSES[cls] == true
 end
 
 local function ensure_window_floating(w)
     if is_ignored_popup(w) or w.floating or w.fullscreen ~= 0 then return end
-    hl.dispatch(hl.dsp.window.float({ mode = "float", window = w }))
+    hl.dispatch(hl.dsp.window.float({ action = "enable", window = w }))
 end
 
 local function raise_active_window(w)
@@ -247,9 +294,8 @@ local function raise_active_window(w)
         for _, other in ipairs(hl.get_windows()) do
             if other and other.address ~= w.address
                and other.workspace and other.workspace.id == ws.id
-               and other.fullscreen ~= 0 then
-                local mode = (other.fullscreen == 2) and "fullscreen" or "maximized"
-                hl.dispatch(hl.dsp.window.fullscreen({ mode = mode, action = "unset", window = other }))
+               and other.fullscreen == 2 then
+                hl.dispatch(hl.dsp.window.fullscreen({ mode = "fullscreen", action = "unset", window = other }))
             end
         end
     end
@@ -258,6 +304,16 @@ end
 
 hl.on("window.active", function(w)
     pcall(raise_active_window, w)
+end)
+
+-- Windows that entered fullscreen while tiled remain tiled on exit unless
+-- re-normalized here.
+hl.on("window.fullscreen", function(w)
+    pcall(function()
+        if w and w.fullscreen == 0 then
+            ensure_window_floating(w)
+        end
+    end)
 end)
 
 -- Normalize any pre-existing tiled windows on config load/reload so no window
@@ -281,12 +337,63 @@ end)
 -- ~/.local/state/clarity/window-sizes.tsv and re-applies it when the same app
 -- opens again, including after a full Hyprland restart.
 -- ============================================================================
-local size_state_dir  = (os.getenv("XDG_STATE_HOME") or (os.getenv("HOME") .. "/.local/state")) .. "/clarity"
-local size_state_path = size_state_dir .. "/window-sizes.tsv"
-os.execute("mkdir -p '" .. size_state_dir .. "'")
+local xdg_state       = os.getenv("XDG_STATE_HOME")
+local size_state_base = (xdg_state and xdg_state ~= "") and xdg_state
+    or ((home ~= "") and (home .. "/.local/state") or nil)
+local size_state_dir  = size_state_base and (size_state_base .. "/clarity") or nil
+local size_state_path = size_state_dir and (size_state_dir .. "/window-sizes.tsv") or nil
+if size_state_dir then
+    os.execute("mkdir -p " .. shell_quote(size_state_dir))
+end
+
+local SIZE_MEMORY_EXCLUDED_CLASSES = {
+    ["kitty"] = true,
+    ["com.mitchellh.ghostty"] = true,
+    ["foot"] = true,
+    ["Alacritty"] = true,
+    ["pavucontrol"] = true,
+    ["org.pulseaudio.pavucontrol"] = true,
+    ["nm-connection-editor"] = true,
+    ["blueman-manager"] = true,
+    ["xdg-desktop-portal-gtk"] = true,
+    ["polkit-gnome-authentication-agent-1"] = true,
+    ["org.kde.polkit-kde-authentication-agent-1"] = true,
+    ["hyprpolkitagent"] = true,
+}
+
+local function sanitize_tsv_field(s)
+    if type(s) ~= "string" then return "" end
+    return (s:gsub("[\t\r\n]", ""))
+end
+
+local function is_size_memory_excluded(w)
+    if is_ignored_popup(w) then return true end
+    if w.fullscreen ~= 0 or w.pinned then return true end
+    local cls = sanitize_tsv_field(w.class)
+    if cls == "" or SIZE_MEMORY_EXCLUDED_CLASSES[cls] then return true end
+    local title = w.title or ""
+    if title == "Picture-in-Picture" or title == "Picture in picture" then
+        return true
+    end
+    return false
+end
+
+local function monitor_logical_size(mon)
+    if not mon or not mon.width or not mon.height then return nil, nil end
+    local scale = mon.scale
+    if not scale or scale <= 0 then scale = 1 end
+    local mw = math.floor(mon.width / scale)
+    local mh = math.floor(mon.height / scale)
+    local tr = mon.transform or 0
+    if (tr % 2) == 1 then
+        mw, mh = mh, mw
+    end
+    return mw, mh
+end
 
 local function size_memory_read()
     local entries = {}
+    if not size_state_path then return entries end
     local f = io.open(size_state_path, "r")
     if not f then return entries end
     for line in f:lines() do
@@ -305,60 +412,76 @@ local function size_memory_read()
 end
 
 local function size_memory_write(entries)
-    local f = io.open(size_state_path, "w")
+    if not size_state_path then return end
+    local tmp_path = size_state_path .. ".tmp"
+    local f = io.open(tmp_path, "w")
     if not f then return end
     for cls, e in pairs(entries) do
-        f:write(string.format("%s\t%d\t%d\t%s\t%s\t%s\n", cls, e.w, e.h,
-            e.x and tostring(e.x) or "",
-            e.y and tostring(e.y) or "",
-            e.mon or ""))
+        local safe_cls = sanitize_tsv_field(cls)
+        local safe_mon = sanitize_tsv_field(e.mon or "")
+        if safe_cls ~= "" and e.w and e.h then
+            f:write(string.format("%s\t%d\t%d\t%s\t%s\t%s\n", safe_cls, math.floor(e.w), math.floor(e.h),
+                e.x and tostring(math.floor(e.x)) or "",
+                e.y and tostring(math.floor(e.y)) or "",
+                safe_mon))
+        end
     end
     f:close()
+    os.rename(tmp_path, size_state_path)
 end
 
 local size_memory = size_memory_read()
 
-local function size_memory_monitor(name)
-    if not name then return nil end
-    for _, m in ipairs(hl.get_monitors()) do
-        if m.name == name then return m end
-    end
-    return nil
-end
-
-local function size_memory_capture(w)
-    if is_ignored_popup(w) or not w.floating then return end
-    -- Maximized/fullscreen geometry is not the size the user picked for the app.
-    if w.fullscreen ~= 0 or w.pinned then return end
-    local e   = { w = w.size.x, h = w.size.y }
+local function size_memory_capture(w, defer_write)
+    if is_size_memory_excluded(w) or not w.floating then return false end
+    -- A window parked on special:minimized has no meaningful screen position;
+    -- skip capture completely so saved coordinates are never overwritten.
+    local ws = w.workspace
+    if ws and ws.special then return false end
+    local cls = sanitize_tsv_field(w.class)
+    if cls == "" then return false end
+    local e = { w = w.size and w.size.x, h = w.size and w.size.y }
     local mon = w.monitor
-    local ws  = w.workspace
-    if mon then e.mon = mon.name end
-    -- A window parked on special:minimized has no meaningful screen position.
-    if mon and ws and not ws.special then
-        e.x, e.y = w.at.x, w.at.y
-    end
-    if e.w and e.h and e.w >= 120 and e.h >= 80 then
-        local prev = size_memory[w.class]
-        if not prev or prev.w ~= e.w or prev.h ~= e.h
-           or prev.x ~= e.x or prev.y ~= e.y or prev.mon ~= e.mon then
-            size_memory[w.class] = e
-            size_memory_write(size_memory)
+    if mon then
+        e.mon = sanitize_tsv_field(mon.name or "")
+        if e.mon == "" then e.mon = nil end
+        if w.at then
+            e.x, e.y = w.at.x, w.at.y
         end
     end
+    if e.w and e.h and e.w >= 120 and e.h >= 80 then
+        local prev = size_memory[cls]
+        if not prev or prev.w ~= e.w or prev.h ~= e.h
+           or prev.x ~= e.x or prev.y ~= e.y or prev.mon ~= e.mon then
+            size_memory[cls] = e
+            if not defer_write then
+                size_memory_write(size_memory)
+            end
+            return true
+        end
+    end
+    return false
 end
 
 -- Capture on both paths: `close` sees a valid PHLWINDOW, `destroy` also
 -- catches a client that crashes or is killed without closing gracefully.
-hl.on("window.close",   function(w) pcall(size_memory_capture, w) end)
-hl.on("window.destroy", function(w) pcall(size_memory_capture, w) end)
+hl.on("window.close",   function(w) pcall(size_memory_capture, w, false) end)
+hl.on("window.destroy", function(w) pcall(size_memory_capture, w, false) end)
 
 -- Logout does not go through a client close, and Hyprland's cleanup path
 -- clears windows without emitting destroy, so snapshot open windows
--- periodically. Unchanged entries never rewrite the file.
+-- periodically. Collect dirty state across all windows and perform at most
+-- one atomic write per tick.
 hl.timer(function()
+    local dirty = false
     for _, w in ipairs(hl.get_windows()) do
-        pcall(size_memory_capture, w)
+        local ok, changed = pcall(size_memory_capture, w, true)
+        if ok and changed then
+            dirty = true
+        end
+    end
+    if dirty then
+        pcall(size_memory_write, size_memory)
     end
 end, { timeout = 15000, type = "repeat" })
 
@@ -366,24 +489,28 @@ hl.on("window.open", function(w)
     pcall(function()
         if is_ignored_popup(w) then return end
         ensure_window_floating(w)
-        local e = size_memory[w.class]
-        if e then
-            local mon = size_memory_monitor(e.mon) or w.monitor
-            if mon then
-                local ww, wh = e.w, e.h
-                if mon.width and mon.height then
-                    ww = math.min(ww, mon.width - 24)
-                    wh = math.min(wh, mon.height - 72)
-                end
-                hl.dispatch(hl.dsp.window.resize({ x = ww, y = wh, window = w }))
-                local ws = w.workspace
-                if e.x and e.y and not (ws and ws.special)
-                   and mon.x and mon.y and mon.width and mon.height then
-                    -- Only restore the saved origin when it still lies on that monitor.
-                    if e.x >= mon.x - 40 and e.y >= mon.y - 40
-                       and e.x <= mon.x + mon.width - 80
-                       and e.y <= mon.y + mon.height - 80 then
-                        hl.dispatch(hl.dsp.window.move({ x = e.x, y = e.y, window = w }))
+        if not is_size_memory_excluded(w) then
+            local cls = sanitize_tsv_field(w.class)
+            local e = (cls ~= "") and size_memory[cls] or nil
+            if e then
+                local mon = w.monitor
+                if mon then
+                    local mw, mh = monitor_logical_size(mon)
+                    local ww, wh = e.w, e.h
+                    if mw and mh then
+                        if mw > 24 then ww = math.min(ww, mw - 24) end
+                        if mh > 72 then wh = math.min(wh, mh - 72) end
+                    end
+                    hl.dispatch(hl.dsp.window.resize({ x = ww, y = wh, window = w }))
+                    local ws = w.workspace
+                    if e.x and e.y and e.mon and mon.name and e.mon == mon.name
+                       and not (ws and ws.special) and mon.x and mon.y and mw and mh then
+                        -- Only restore the saved origin on the same monitor within logical bounds.
+                        if e.x >= mon.x - 40 and e.y >= mon.y - 40
+                           and e.x <= mon.x + mw - 80
+                           and e.y <= mon.y + mh - 80 then
+                            hl.dispatch(hl.dsp.window.move({ x = e.x, y = e.y, window = w }))
+                        end
                     end
                 end
             end
@@ -452,52 +579,54 @@ hl.layer_rule({
 -- apps keep their own CSD title bar instead of getting a second one.
 -- ============================================================================
 if hl.plugin and hl.plugin.hyprbars then
-    hl.config({
-        plugin = {
-            hyprbars = {
-                bar_height = 24,
-                bar_blur = true,
-                bar_color = "rgba(141822d9)",
-                ["col.text"] = "rgba(e8eef7ff)",
-                bar_text_font = "Inter",
-                bar_text_size = 11,
-                bar_text_weight = "medium",
-                bar_text_align = "center",
-                bar_buttons_alignment = "left",
-                bar_padding = 10,
-                bar_button_padding = 6,
-                bar_part_of_window = true,
-                inactive_button_color = "rgba(8a8f98ff)",
-                on_double_click = "hyprctl dispatch 'hl.dsp.window.fullscreen({mode=\"maximized\",action=\"toggle\"})'",
+    pcall(function()
+        hl.config({
+            plugin = {
+                hyprbars = {
+                    bar_height = 24,
+                    bar_blur = true,
+                    bar_color = "rgba(141822d9)",
+                    ["col.text"] = "rgba(e8eef7ff)",
+                    bar_text_font = "Inter",
+                    bar_text_size = 11,
+                    bar_text_weight = "medium",
+                    bar_text_align = "center",
+                    bar_buttons_alignment = "left",
+                    bar_padding = 10,
+                    bar_button_padding = 6,
+                    bar_part_of_window = true,
+                    inactive_button_color = "rgba(8a8f98ff)",
+                    on_double_click = "hyprctl dispatch 'hl.dsp.window.fullscreen({mode=\"maximized\",action=\"toggle\"})'",
+                },
             },
-        },
-    })
+        })
 
-    -- Buttons are rendered in config order (left to right when the alignment
-    -- is left): close, minimize, maximize — macOS traffic lights.
-    hl.plugin.hyprbars.add_button({
-        bg_color = "rgb(ff5f57)", fg_color = "rgb(4a0d0a)", size = 11, icon = "×",
-        action = "hyprctl dispatch 'hl.dsp.window.close()'",
-    })
-    hl.plugin.hyprbars.add_button({
-        bg_color = "rgb(febc2e)", fg_color = "rgb(4a3504)", size = 11, icon = "–",
-        action = "hyprctl dispatch 'hl.dsp.window.move({workspace=\"special:minimized\",follow=false})'",
-    })
-    hl.plugin.hyprbars.add_button({
-        bg_color = "rgb(28c840)", fg_color = "rgb(064012)", size = 11, icon = "□",
-        action = "hyprctl dispatch 'hl.dsp.window.fullscreen({mode=\"maximized\",action=\"toggle\"})'",
-    })
+        -- Buttons are rendered in config order (left to right when the alignment
+        -- is left): close, minimize, maximize — macOS traffic lights.
+        hl.plugin.hyprbars.add_button({
+            bg_color = "rgb(ff5f57)", fg_color = "rgb(4a0d0a)", size = 11, icon = "×",
+            action = "hyprctl dispatch 'hl.dsp.window.close()'",
+        })
+        hl.plugin.hyprbars.add_button({
+            bg_color = "rgb(febc2e)", fg_color = "rgb(4a3504)", size = 11, icon = "–",
+            action = "sh -c 'cls=$(hyprctl activewindow -j 2>/dev/null | jq -r \".class // empty\" 2>/dev/null); hyprctl dispatch \"hl.dsp.window.move({workspace=\\\"special:minimized\\\",follow=false})\"; [ -n \"$cls\" ] && qs -c clarity-shell ipc call dock bounceClass \"$cls\" >/dev/null 2>&1 || true'",
+        })
+        hl.plugin.hyprbars.add_button({
+            bg_color = "rgb(28c840)", fg_color = "rgb(064012)", size = 11, icon = "□",
+            action = "hyprctl dispatch 'hl.dsp.window.fullscreen({mode=\"maximized\",action=\"toggle\"})'",
+        })
 
-    hl.window_rule({
-        name = "hyprbars-optin",
-        match = { class = ".*" },
-        ["hyprbars:no_bar"] = 1,
-    })
-    hl.window_rule({
-        name = "hyprbars-kitty-only",
-        match = { class = "^(kitty)$" },
-        ["hyprbars:no_bar"] = 0,
-    })
+        hl.window_rule({
+            name = "hyprbars-optin",
+            match = { class = ".*" },
+            ["hyprbars:no_bar"] = 1,
+        })
+        hl.window_rule({
+            name = "hyprbars-kitty-only",
+            match = { class = "^(kitty)$" },
+            ["hyprbars:no_bar"] = 0,
+        })
+    end)
 end
 
 -- ============================================================================
@@ -528,18 +657,14 @@ hl.bind(cmd .. " + M", function()
     local cls = win.class or ""
     hl.dispatch(hl.dsp.window.move({ workspace = "special:minimized", follow = false }))
     if cls ~= "" then
-        hl.dispatch(hl.dsp.exec_cmd("qs -c clarity-shell ipc call dock bounceClass '" .. cls .. "'"))
+        hl.dispatch(hl.dsp.exec_cmd("qs -c clarity-shell ipc call dock bounceClass " .. shell_quote(cls)))
     end
 end, { description = "Minimize active window to Dock" })
 
--- ⌘ + Shift + M : Restore last minimized window to current workspace
-hl.bind(cmd .. " + SHIFT + M", function()
-    local ws = hl.get_workspace("special:minimized")
-    if ws and ws.windows and ws.windows > 0 then
-        hl.dispatch(hl.dsp.workspace.toggle_special("minimized"))
-        hl.dispatch(hl.dsp.window.move({ workspace = "+0" }))
-    end
-end, { description = "Restore last minimized window" })
+-- ⌘ + Shift + M : Restore last minimized window on active workspace
+hl.bind(cmd .. " + SHIFT + M", hl.dsp.exec_cmd("qs -c clarity-shell ipc call dock restoreLastOnActiveWs"), {
+    description = "Restore last minimized window",
+})
 
 -- ⌃ + ⌘ + F : Maximize keeping bottom Dock visible (matches CSD □)
 hl.bind("CTRL + " .. cmd .. " + F", hl.dsp.window.fullscreen({ mode = "maximized", action = "toggle" }), {
@@ -560,9 +685,9 @@ hl.bind(cmd .. " + SHIFT + Tab", hl.dsp.exec_cmd("qs -c clarity-shell ipc call s
     description = "Clarity window switcher (prev)",
 })
 
--- ⌃ + ← / → : macOS Spaces (workspaces)
-hl.bind("CTRL + Left",  hl.dsp.focus({ workspace = "e-1" }), { description = "Previous Space" })
-hl.bind("CTRL + Right", hl.dsp.focus({ workspace = "e+1" }), { description = "Next Space" })
+-- ⌃ + ← / → : macOS Spaces (workspaces on current monitor)
+hl.bind("CTRL + Left",  hl.dsp.focus({ workspace = "m-1" }), { description = "Previous Space" })
+hl.bind("CTRL + Right", hl.dsp.focus({ workspace = "m+1" }), { description = "Next Space" })
 
 for i = 1, 4 do
     hl.bind(cmd .. " + " .. tostring(i), hl.dsp.focus({ workspace = tostring(i) }), {
@@ -582,7 +707,7 @@ hl.bind(cmd .. " + SHIFT + V", hl.dsp.exec_cmd("qs -c clarity-shell ipc call cli
 -- ⌃ + ⌘ + Q : Lock Screen
 hl.bind("CTRL + " .. cmd .. " + Q", hl.dsp.exec_cmd("qs -c clarity-shell ipc call lock lock"), { description = "Clarity lock screen" })
 -- Fallback if the QML shell is not running: hyprlock still locks the session.
-hl.bind("CTRL + " .. cmd .. " + SHIFT + Q", hl.dsp.exec_cmd("hyprlock"), { description = "hyprlock (fallback lock screen)" })
+hl.bind("CTRL + " .. cmd .. " + SHIFT + Q", hl.dsp.exec_cmd("hyprlock --grace 2"), { description = "hyprlock (fallback lock screen)" })
 
 -- Session: log out to SDDM. The Control Center's bottom "Log Out" button
 -- uses the same IPC action, so the UI and the shortcut cannot drift apart.
@@ -623,16 +748,12 @@ hl.bind("XF86MonBrightnessDown", hl.dsp.exec_cmd("qs -c clarity-shell ipc call o
 -- moving, so the script toggles both. It discovers the actual device names
 -- from `hyprctl devices -j`, so it is not tied to one laptop model.
 -- Hyprland has no readable per-device enabled flag, so the last state lives
--- in ~/.cache/hypr_touchpad_state and is re-applied at config load and on
--- hyprland.start (a cold boot creates the pad enabled while the file may
--- still say "off").
+-- in ${XDG_CACHE_HOME:-~/.cache}/hypr_touchpad_state and is re-applied once
+-- during the ordered hyprland.start init sequence (a cold boot creates the
+-- pad enabled while the file may still say "off").
 -- ============================================================================
-local tpScript = home .. "/.config/hypr/scripts/touchpad-toggle.sh"
-hl.exec_cmd("sh " .. tpScript .. " --apply 2>/dev/null || true")
-hl.on("hyprland.start", function()
-    hl.exec_cmd("sh " .. tpScript .. " --apply 2>/dev/null || true")
-end)
-
 -- The toggle itself lives in a script so the Clarity Settings panel can run
 -- exactly the same logic (Fn+F8 and the settings switch stay in sync).
-hl.bind("XF86TouchpadToggle", hl.dsp.exec_cmd("sh " .. tpScript), { locked = true })
+if tpScript then
+    hl.bind("XF86TouchpadToggle", hl.dsp.exec_cmd("sh " .. shell_quote(tpScript)), { locked = true })
+end

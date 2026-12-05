@@ -9,16 +9,19 @@ import "../components"
 PanelWindow {
     id: menu
 
+    screen: DockState.dockScreen || (Quickshell.screens.length > 0 ? Quickshell.screens[0] : null)
+
     readonly property real screenW: menu.screen ? menu.screen.width : 1920
     readonly property real screenH: menu.screen ? menu.screen.height : 1200
     readonly property int menuW: 196
     readonly property int rowH: 32
     readonly property int pad: Theme.spaceSm
-    readonly property int rows: DockState.menuName === "" ? 0 : DockState.menuItems(DockState.menuName).length
+    readonly property var items: DockState.menuKey === "" ? [] : DockState.menuItems(DockState.menuKey)
+    readonly property int rows: menu.items.length
 
     // Map the surface only once the row set is known, at its final size, so it
     // appears in place instead of being resized after it is shown.
-    readonly property bool ready: DockState.menuName !== "" && menu.rows > 0
+    readonly property bool ready: DockState.menuKey !== "" && menu.rows > 0
     property bool shown: false
     property real latchedTop: 8
     property real latchedLeft: 8
@@ -106,7 +109,7 @@ PanelWindow {
             }
 
             Repeater {
-                model: DockState.menuName === "" ? [] : DockState.menuItems(DockState.menuName)
+                model: menu.items
 
                 Rectangle {
                     id: row

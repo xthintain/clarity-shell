@@ -47,29 +47,58 @@ PanelWindow {
         ShellState.launcherOpen = false;
     }
 
+    function revealSelected() {
+        var rowH = launcher.rowHeight + 2; // rowHeight + ColumnLayout spacing
+        var top = LauncherState.selectedIndex * rowH;
+        var bottom = top + launcher.rowHeight;
+        if (top < listFlick.contentY)
+            listFlick.contentY = top;
+        else if (bottom > listFlick.contentY + listFlick.height)
+            listFlick.contentY = Math.max(0, bottom - listFlick.height);
+    }
+
     function commitAndLaunch() {
         if (filterDebounce.running) {
             filterDebounce.stop();
             LauncherState.setQuery(search.text);
         }
-        LauncherState.activate(LauncherState.selectedIndex);
-        launcher.close();
+        if (LauncherState.activate(LauncherState.selectedIndex))
+            launcher.close();
+    }
+
+    property bool _openInitialized: false
+
+    function _onOpened() {
+        if (launcher._openInitialized)
+            return;
+        launcher._openInitialized = true;
+        filterDebounce.stop();
+        LauncherState.setQuery("");
+        search.text = "";
+        listFlick.contentY = 0;
+        search.forceActiveFocus();
     }
 
     onVisibleChanged: {
-        if (visible) {
-            filterDebounce.stop();
-            LauncherState.setQuery("");
-            search.text = "";
-            search.forceActiveFocus();
-        }
+        if (visible)
+            launcher._onOpened();
+        else
+            launcher._openInitialized = false;
+    }
+
+    Component.onCompleted: {
+        if (launcher.visible)
+            launcher._onOpened();
     }
 
     Timer {
         id: filterDebounce
         interval: 60
         repeat: false
-        onTriggered: LauncherState.setQuery(search.text)
+        onTriggered: {
+            LauncherState.setQuery(search.text);
+            listFlick.contentY = 0;
+        }
     }
 
     Item {
@@ -144,8 +173,14 @@ PanelWindow {
                         }
                         Keys.onReturnPressed: launcher.commitAndLaunch()
                         Keys.onEnterPressed: launcher.commitAndLaunch()
-                        Keys.onDownPressed: LauncherState.moveSelection(1)
-                        Keys.onUpPressed: LauncherState.moveSelection(-1)
+                        Keys.onDownPressed: {
+                            LauncherState.moveSelection(1);
+                            launcher.revealSelected();
+                        }
+                        Keys.onUpPressed: {
+                            LauncherState.moveSelection(-1);
+                            launcher.revealSelected();
+                        }
                     }
 
                     Rectangle {
@@ -248,26 +283,32 @@ PanelWindow {
                                 anchors { fill: parent; leftMargin: 12; rightMargin: 12 }
                                 spacing: Theme.spaceMd
 
-                                Image {
-                                    Layout.preferredWidth: 28; Layout.preferredHeight: 28
-                                    sourceSize.width: 56; sourceSize.height: 56
-                                    fillMode: Image.PreserveAspectFit
-                                    smooth: true
-                                    visible: LauncherState.iconFor(modelData) !== ""
-                                    source: LauncherState.iconFor(modelData)
-                                }
+                                Item {
+                                    Layout.preferredWidth: 28
+                                    Layout.preferredHeight: 28
 
-                                Rectangle {
-                                    visible: LauncherState.iconFor(modelData) === ""
-                                    Layout.preferredWidth: 28; Layout.preferredHeight: 28
-                                    radius: 7
-                                    color: Theme.overlay16
-                                    Text {
-                                        anchors.centerIn: parent
-                                        text: LauncherState.initial(modelData)
-                                        color: Theme.textSecondary
-                                        font.pixelSize: Theme.fontLg
-                                        font.weight: Font.Medium
+                                    Rectangle {
+                                        anchors.fill: parent
+                                        visible: appIcon.status !== Image.Ready
+                                        radius: 7
+                                        color: Theme.overlay16
+                                        Text {
+                                            anchors.centerIn: parent
+                                            text: LauncherState.initial(modelData)
+                                            color: Theme.textSecondary
+                                            font.pixelSize: Theme.fontLg
+                                            font.weight: Font.Medium
+                                        }
+                                    }
+
+                                    Image {
+                                        id: appIcon
+                                        anchors.fill: parent
+                                        sourceSize.width: 56; sourceSize.height: 56
+                                        fillMode: Image.PreserveAspectFit
+                                        smooth: true
+                                        opacity: status === Image.Ready ? 1 : 0
+                                        source: LauncherState.iconFor(modelData)
                                     }
                                 }
 
@@ -309,8 +350,8 @@ PanelWindow {
                                 anchors.fill: parent
                                 cursorShape: Qt.PointingHandCursor
                                 onClicked: {
-                                    LauncherState.activate(index);
-                                    launcher.close();
+                                    if (LauncherState.activate(index))
+                                        launcher.close();
                                 }
                             }
                         }

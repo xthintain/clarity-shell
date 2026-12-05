@@ -19,13 +19,29 @@ Item {
     implicitHeight: root.label !== "" ? 46 : 28
     implicitWidth: parent ? parent.width : 280
 
-    readonly property real clampedValue: Math.max(0, Math.min(1, root.value))
+    property real _draftValue: 0.5
+    property bool _settling: false
+
+    readonly property real clampedValue: Math.max(0, Math.min(1, (root.dragging || root._settling) ? root._draftValue : root.value))
 
     Timer {
-        id: debounce
-        interval: root.debounceMs
+        id: throttleTimer
+        interval: 60
         repeat: false
-        onTriggered: root.commit(root.clampedValue)
+        onTriggered: root.commit(root._draftValue)
+    }
+
+    Timer {
+        id: settleTimer
+        interval: 300
+        repeat: false
+        onTriggered: root._settling = false
+    }
+
+    function _updateDraft(mouseX) {
+        root._draftValue = Math.max(0, Math.min(1, mouseX / Math.max(1, trackArea.width)));
+        if (!throttleTimer.running)
+            throttleTimer.start();
     }
 
     // Optional label + right-aligned tabular percentage header
@@ -114,16 +130,28 @@ Item {
             anchors.fill: parent
             cursorShape: Qt.PointingHandCursor
             onPressed: function (m) {
+                settleTimer.stop();
+                root._settling = false;
+                root._draftValue = Math.max(0, Math.min(1, m.x / Math.max(1, trackArea.width)));
                 root.dragging = true;
-                root.value = Math.max(0, Math.min(1, m.x / Math.max(1, trackArea.width)));
+                if (!throttleTimer.running)
+                    throttleTimer.start();
             }
             onPositionChanged: function (m) {
                 if (pressed)
-                    root.value = Math.max(0, Math.min(1, m.x / Math.max(1, trackArea.width)));
+                    root._updateDraft(m.x);
             }
             onReleased: {
+                throttleTimer.stop();
+                root._settling = true;
+                settleTimer.restart();
+                root.commit(root._draftValue);
                 root.dragging = false;
-                debounce.restart();
+            }
+            onCanceled: {
+                throttleTimer.stop();
+                root._settling = false;
+                root.dragging = false;
             }
         }
     }

@@ -19,6 +19,10 @@ PanelWindow {
     readonly property int cellH: 160
 
     visible: SwitcherState.open && SwitcherState.count > 0
+    onVisibleChanged: {
+        if (switcher.visible)
+            focusSink.forceActiveFocus();
+    }
     WlrLayershell.namespace: "clarity-switcher"
     WlrLayershell.layer: WlrLayer.Overlay
     WlrLayershell.keyboardFocus: WlrKeyboardFocus.Exclusive

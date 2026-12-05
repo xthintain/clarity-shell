@@ -11,8 +11,10 @@ Item {
     width: 0
     height: 0
 
-    property string queued: ""
+    property var _activeSteps: []
+    property var _pendingSteps: null
     property bool busy: false
+    property bool _btWantEnabled: false
 
     // Last command's combined output, useful for error surfacing. `lastCode`
     // lets the panel tell a real failure from nmcli's success chatter
@@ -27,46 +29,87 @@ Item {
         onExited: function (code) {
             root.lastOutput = String(out.text || "") + String(err.text || "");
             root.lastCode = code;
-            root.busy = false;
-            if (root.queued !== "") {
-                var next = root.queued;
-                root.queued = "";
-                root._run(next);
+            if (code === 0 && root._activeSteps.length > 0) {
+                var nextArgv = root._activeSteps.shift();
+                proc.exec(nextArgv);
+                return;
             }
+            root._activeSteps = [];
+            if (root._pendingSteps !== null && root._pendingSteps.length > 0) {
+                var batch = root._pendingSteps.slice();
+                root._pendingSteps = null;
+                var first = batch.shift();
+                root._activeSteps = batch;
+                root.lastOutput = "";
+                root.lastCode = 0;
+                proc.exec(first);
+                return;
+            }
+            root.busy = false;
         }
     }
 
-    function _q(s) {
-        return "'" + String(s).replace(/'/g, "'\\''") + "'";
+    // Dedicated Process for Bluetooth rfkill unblock so we enable btAdapter
+    // in onExited without racing rfkill or blocking unrelated nmcli commands.
+    Process {
+        id: btUnblockProc
+        command: ["sh", "-c", "if ! rfkill unblock bluetooth 2>/dev/null; then sudo -n rfkill unblock bluetooth 2>/dev/null || true; fi"]
+        stdout: StdioCollector {}
+        stderr: StdioCollector {}
+        onExited: function (code) {
+            if (root._btWantEnabled && NetState.btAdapter)
+                NetState.btAdapter.enabled = true;
+        }
     }
 
-    function _run(cmd) {
+    function _runSteps(steps) {
+        if (!steps || steps.length === 0)
+            return;
         if (root.busy) {
-            root.queued = cmd;          // keep only the newest
+            root._pendingSteps = steps.slice(); // keep only the newest
             return;
         }
         root.busy = true;
         root.lastOutput = "";           // a new attempt clears the old error
         root.lastCode = 0;
-        proc.exec(["sh", "-c", cmd]);
+        var batch = steps.slice();
+        var first = batch.shift();
+        root._activeSteps = batch;
+        proc.exec(first);
+    }
+
+    function _runArgv(argv) {
+        root._runSteps([argv]);
     }
 
     // ---- WiFi --------------------------------------------------------------
     function wifiOn() {
-        root._run("nmcli radio wifi on");
+        root._runArgv(["nmcli", "radio", "wifi", "on"]);
     }
 
     function wifiOff() {
-        root._run("nmcli radio wifi off");
+        root._runArgv(["nmcli", "radio", "wifi", "off"]);
     }
 
     function connect(name) {
-        root._run("nmcli connection up " + root._q(name));
+        var n = String(name || "");
+        if (n === "")
+            return;
+        root._runArgv(["nmcli", "connection", "up", "id", n]);
+    }
+
+    function connectOpen(ssid) {
+        var n = String(ssid || "").trim();
+        if (n === "")
+            return;
+        root._runArgv(["nmcli", "device", "wifi", "connect", n]);
     }
 
     function connectPsk(name, psk) {
-        root._run("nmcli device wifi connect " + root._q(name)
-                  + " password " + root._q(psk));
+        var n = String(name || "");
+        if (n === "")
+            return;
+        root._runArgv(["nmcli", "device", "wifi", "connect", n, "password", String(psk || "")]);
     }
 
     // Join a non-broadcasting AP by name. nmcli accepts `hidden yes` on
@@ -76,23 +119,32 @@ Item {
         var name = String(ssid || "").trim();
         if (name === "")
             return false;
-        var cmd = "nmcli device wifi connect " + root._q(name);
+        var argv = ["nmcli", "device", "wifi", "connect", name];
         var p = String(psk || "");
-        if (p !== "")
-            cmd += " password " + root._q(p);
-        cmd += " hidden yes";
-        root._run(cmd);
+        if (p !== "") {
+            argv.push("password");
+            argv.push(p);
+        }
+        argv.push("hidden");
+        argv.push("yes");
+        root._runArgv(argv);
         return true;
     }
 
     // Remove a saved connection (nmcli connection delete). Without this the
     // panel could only connect/disconnect, never forget a network.
     function forget(name) {
-        root._run("nmcli connection delete " + root._q(name));
+        var n = String(name || "");
+        if (n === "")
+            return;
+        root._runArgv(["nmcli", "connection", "delete", "id", n]);
     }
 
     function disconnectWifi() {
-        root._run("nmcli device disconnect " + root._q(NetState.wifiAddress));
+        var dev = String(NetState.wifiName || "").trim();
+        if (dev === "")
+            return;
+        root._runArgv(["nmcli", "device", "disconnect", dev]);
     }
 
     // `WifiDevice.scannerEnabled` is writable (qmltypes: setScannerEnabled), so
@@ -113,12 +165,13 @@ Item {
     // NOT survive, while setting the property keeps discovery alive.
     //
     // rfkill: a soft-blocked adapter rejects power-on with
-    // org.bluez.Error.Failed (PowerState: off-blocked), so unblock first.
+    // org.bluez.Error.Failed (PowerState: off-blocked), so unblock first and
+    // enable the adapter in btUnblockProc.onExited.
     function btPower(enable) {
+        root._btWantEnabled = enable === true;
         if (enable) {
-            root._run("sudo -n rfkill unblock bluetooth 2>/dev/null; true");
-            if (NetState.btAdapter)
-                NetState.btAdapter.enabled = true;
+            if (!btUnblockProc.running)
+                btUnblockProc.running = true;
         } else {
             if (NetState.btAdapter) {
                 NetState.btAdapter.discovering = false;
@@ -136,22 +189,38 @@ Item {
     // Unpaired devices must be paired (and trusted) before connect, otherwise
     // bluetoothctl connect fails with "not available" on a fresh device.
     function btPair(mac) {
-        root._run("bluetoothctl pair " + root._q(mac)
-                  + " && bluetoothctl trust " + root._q(mac));
+        var m = String(mac || "").trim();
+        if (m === "")
+            return;
+        root._runSteps([
+            ["bluetoothctl", "pair", m],
+            ["bluetoothctl", "trust", m]
+        ]);
     }
 
     function btConnect(mac) {
-        root._run("bluetoothctl connect " + root._q(mac));
+        var m = String(mac || "").trim();
+        if (m === "")
+            return;
+        root._runArgv(["bluetoothctl", "connect", m]);
     }
 
     // Pair-then-connect: used by the panel for devices that are not paired yet.
     function btPairAndConnect(mac) {
-        root._run("bluetoothctl pair " + root._q(mac)
-                  + "; bluetoothctl trust " + root._q(mac)
-                  + "; bluetoothctl connect " + root._q(mac));
+        var m = String(mac || "").trim();
+        if (m === "")
+            return;
+        root._runSteps([
+            ["bluetoothctl", "pair", m],
+            ["bluetoothctl", "trust", m],
+            ["bluetoothctl", "connect", m]
+        ]);
     }
 
     function btDisconnect(mac) {
-        root._run("bluetoothctl disconnect " + root._q(mac));
+        var m = String(mac || "").trim();
+        if (m === "")
+            return;
+        root._runArgv(["bluetoothctl", "disconnect", m]);
     }
 }

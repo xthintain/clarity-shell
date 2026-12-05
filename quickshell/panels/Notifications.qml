@@ -74,7 +74,7 @@ PanelWindow {
                 anchors.fill: parent
                 cursorShape: Qt.PointingHandCursor
                 onClicked: {
-                    ShellState.notificationCenterOpen = true;
+                    ShellState.openOnly("notifications");
                     NotificationStore.markRead();
                 }
             }

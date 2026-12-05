@@ -27,6 +27,9 @@ Item {
     property bool lockEnabled: true
     property bool dpmsEnabled: true
     property bool suspendEnabled: true
+    // Separate one-shot trigger gate so wake() / configure() never overwrite the
+    // user's suspendEnabled policy toggle.
+    property bool suspendTriggered: false
     // false = suspend only while on battery (default); true = also on AC.
     property bool suspendOnAc: false
 
@@ -63,11 +66,9 @@ Item {
         if (lock >= 0) root.lockTimeout = lock;
         if (dpms >= 0) root.dpmsTimeout = dpms;
         if (suspend >= 0) root.suspendTimeout = suspend;
-        // Re-arm the one-shot suspend gate: `evaluate()` disables it after the
-        // first suspend (or AC skip) so a long idle period cannot suspend
-        // repeatedly. Without this, reconfiguring after one idle cycle left
-        // `suspend: 0` in the snapshot forever.
-        root.suspendEnabled = true;
+        // Re-arm the one-shot suspend trigger without touching the user's
+        // suspendEnabled policy setting.
+        root.suspendTriggered = false;
         root.lastAction = "configure";
         return root.snapshot();
     }
@@ -90,8 +91,9 @@ Item {
 
     function wake() {
         if (root.dimmed) {
-            if (root.savedBrightness > 0)
-                root._run(["brightnessctl", "set", String(root.savedBrightness) + "%"]);
+            if (root.savedBrightness > 0 && PowerState.hasBacklight)
+                root._run(["brightnessctl", "-c", "backlight", "set", String(root.savedBrightness) + "%"]);
+            root._run(["sh", "-c", "brightnessctl -rd rgb:kbd_backlight >/dev/null 2>&1 || true"]);
             root.savedBrightness = -1;
             root.dimmed = false;
         }
@@ -99,7 +101,7 @@ Item {
             root._run(["sh", "-c", "hyprctl dispatch 'hl.dsp.dpms({action = \"on\"})'"]);
             root.dpmsOff = false;
         }
-        root.suspendEnabled = true;
+        root.suspendTriggered = false;
         root.lastAction = "wake";
     }
 
@@ -149,11 +151,15 @@ Item {
         if (root.dimEnabled && root.dimTimeout > 0 && !root.dimmed && t >= root.dimTimeout) {
             root.dimHits += 1;
             root.dimmed = true;
-            // PowerState.brightness is a 0..1 fraction polled every 2s.
-            var cur = Math.round(PowerState.brightness * 100);
-            root.savedBrightness = cur > root.dimBrightness ? cur : -1;
-            root._run(["brightnessctl", "set", String(root.dimBrightness) + "%"]);
-            root._run(["sh", "-c", "brightnessctl -sd rgb:kbd_backlight set 0 || true"]);
+            if (PowerState.hasBacklight) {
+                // PowerState.brightness is a 0..1 fraction polled every 2s.
+                var cur = Math.round(PowerState.brightness * 100);
+                root.savedBrightness = cur > root.dimBrightness ? cur : -1;
+                root._run(["brightnessctl", "-c", "backlight", "set", String(root.dimBrightness) + "%"]);
+            } else {
+                root.savedBrightness = -1;
+            }
+            root._run(["sh", "-c", "brightnessctl -sd rgb:kbd_backlight set 0 >/dev/null 2>&1 || true"]);
             root.lastAction = "dim";
         }
 
@@ -174,10 +180,11 @@ Item {
         // Suspend policy: only on battery. On AC the session stays awake (the
         // screen still goes DPMS-off above), matching the "battery suspends,
         // AC does not" rule in the design tag.
-        if (root.suspendEnabled && root.suspendTimeout > 0 && t >= root.suspendTimeout) {
-            root.suspendEnabled = false; // one shot per idle period
+        if (root.suspendEnabled && !root.suspendTriggered && root.suspendTimeout > 0 && t >= root.suspendTimeout) {
+            root.suspendTriggered = true; // one shot per idle period
             if (root.suspendOnAc || PowerState.onBattery) {
                 root.lastAction = "suspend";
+                LockState.lock();
                 root._run(["systemctl", "suspend"]);
             } else {
                 root.lastAction = "suspend-skipped-ac";

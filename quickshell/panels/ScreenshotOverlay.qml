@@ -12,9 +12,13 @@ import "../components"
 PanelWindow {
     id: overlay
 
-    // Full-screen on every monitor; the selection coordinates are absolute.
+    // Per-monitor overlay (instantiated via Variants in shell.qml).
+    readonly property string screenName: overlay.screen ? overlay.screen.name : ""
     readonly property int screenW: overlay.screen ? overlay.screen.width : 1920
     readonly property int screenH: overlay.screen ? overlay.screen.height : 1200
+    readonly property string framePath: ScreenshotState.frameForScreen(overlay.screenName)
+    readonly property bool showSelection: ScreenshotState.hasSelection
+        && (ScreenshotState.selScreenName === "" || ScreenshotState.selScreenName === overlay.screenName)
 
     visible: ScreenshotState.active
     WlrLayershell.namespace: "clarity-screenshot"
@@ -38,7 +42,9 @@ PanelWindow {
         dragging = true;
         dragStartX = clamp(px, 0, screenW);
         dragStartY = clamp(py, 0, screenH);
-        ScreenshotState.setSelection(dragStartX, dragStartY, 0, 0);
+        ScreenshotState.setSelection(dragStartX, dragStartY, 0, 0,
+            overlay.screenName, overlay.screenW, overlay.screenH,
+            frozenImg.implicitWidth, frozenImg.implicitHeight);
     }
 
     function updateDrag(px, py) {
@@ -49,7 +55,9 @@ PanelWindow {
         ScreenshotState.setSelection(Math.min(dragStartX, cx),
                                      Math.min(dragStartY, cy),
                                      Math.abs(cx - dragStartX),
-                                     Math.abs(cy - dragStartY));
+                                     Math.abs(cy - dragStartY),
+                                     overlay.screenName, overlay.screenW, overlay.screenH,
+                                     frozenImg.implicitWidth, frozenImg.implicitHeight);
     }
 
     function endDrag(px, py) {
@@ -57,10 +65,18 @@ PanelWindow {
         dragging = false;
     }
 
+    // Single-screen focus grab; on multi-screen setups Variants creates one
+    // overlay per monitor, and competing HyprlandFocusGrabs would clear each
+    // other. WlrKeyboardFocus.Exclusive + right-click/Esc handles multi-screen.
     HyprlandFocusGrab {
         windows: [overlay]
-        active: overlay.visible
+        active: overlay.visible && Quickshell.screens.length <= 1
         onCleared: ScreenshotState.cancel()
+    }
+
+    Component.onCompleted: {
+        if (overlay.visible)
+            focusSink.forceActiveFocus();
     }
 
     Item {
@@ -72,7 +88,7 @@ PanelWindow {
         Keys.onReturnPressed: if (ScreenshotState.hasSelection) ScreenshotState.confirm("copy")
         Keys.onEnterPressed: if (ScreenshotState.hasSelection) ScreenshotState.confirm("copy")
         Keys.onPressed: function (ev) {
-            if (ev.key === Qt.Key_S && (ev.modifiers & Qt.SuperModifier)) {
+            if (ev.key === Qt.Key_S && (ev.modifiers & Qt.MetaModifier)) {
                 if (ScreenshotState.hasSelection)
                     ScreenshotState.confirm("save");
                 ev.accepted = true;
@@ -82,24 +98,21 @@ PanelWindow {
 
     // ---- frozen frame + dim ------------------------------------------------
     Image {
+        id: frozenImg
         anchors.fill: parent
-        source: ScreenshotState.frozenPath !== ""
-                ? "file://" + ScreenshotState.frozenPath : ""
-        fillMode: Image.PreserveAspectFit
+        source: overlay.framePath !== "" ? "file://" + overlay.framePath : ""
+        fillMode: Image.Stretch
         cache: false
         smooth: true
     }
 
-    // Dim everything outside the selection with four plain rectangles. The old
-    // approach (full-screen scrim + a second Image cropped with sourceClipRect)
-    // re-cropped a 1920×1200 PNG on every mouse move, which made dragging
-    // stutter badly. Moving/resizing opaque rectangles costs almost nothing.
+    // Dim everything outside the selection with four plain rectangles.
     Rectangle {
         id: dimTop
         x: 0
         y: 0
         width: overlay.screenW
-        height: ScreenshotState.hasSelection ? ScreenshotState.selY : overlay.screenH
+        height: overlay.showSelection ? ScreenshotState.selY : overlay.screenH
         color: Theme.scrim
     }
 
@@ -108,7 +121,7 @@ PanelWindow {
         y: ScreenshotState.selY + ScreenshotState.selH
         width: overlay.screenW
         height: Math.max(0, overlay.screenH - (ScreenshotState.selY + ScreenshotState.selH))
-        visible: ScreenshotState.hasSelection
+        visible: overlay.showSelection
         color: Theme.scrim
     }
 
@@ -117,7 +130,7 @@ PanelWindow {
         y: ScreenshotState.selY
         width: ScreenshotState.selX
         height: ScreenshotState.selH
-        visible: ScreenshotState.hasSelection
+        visible: overlay.showSelection
         color: Theme.scrim
     }
 
@@ -126,13 +139,13 @@ PanelWindow {
         y: ScreenshotState.selY
         width: Math.max(0, overlay.screenW - (ScreenshotState.selX + ScreenshotState.selW))
         height: ScreenshotState.selH
-        visible: ScreenshotState.hasSelection
+        visible: overlay.showSelection
         color: Theme.scrim
     }
 
     // ---- selection border + size label -------------------------------------
     Rectangle {
-        visible: ScreenshotState.hasSelection
+        visible: overlay.showSelection
         x: ScreenshotState.selX
         y: ScreenshotState.selY
         width: ScreenshotState.selW
@@ -165,9 +178,9 @@ PanelWindow {
     }
 
     Rectangle {
-        visible: ScreenshotState.hasSelection
-        x: Math.min(ScreenshotState.selX + ScreenshotState.selW - 96,
-                    overlay.screenW - 110)
+        visible: overlay.showSelection
+        x: Math.max(6, Math.min(ScreenshotState.selX + ScreenshotState.selW - 96,
+                                overlay.screenW - 110))
         y: Math.max(6, ScreenshotState.selY - 30)
         width: 96
         height: 24
@@ -226,6 +239,7 @@ PanelWindow {
         acceptedButtons: Qt.LeftButton | Qt.RightButton
 
         onPressed: function (mouse) {
+            focusSink.forceActiveFocus();
             if (mouse.button === Qt.RightButton) {
                 ScreenshotState.cancel();
                 return;

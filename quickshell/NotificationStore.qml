@@ -29,9 +29,9 @@ Item {
     // already generates it and redeclaring is an illegal override.
     property var toasts: []
 
-    // How many queued toasts are folded behind the "+N more" chip. Recomputed
-    // on every add/remove; the toast stack renders the chip when it is > 0.
-    property int overflowCount: 0
+    // How many queued toasts are folded behind the "+N more" chip. Reactive so
+    // changing maxToasts (Settings -> toastCount) updates it immediately.
+    readonly property int overflowCount: Math.max(0, root.toasts.length - root.maxToasts)
 
     // The first `maxToasts` entries, i.e. what the stack actually draws.
     readonly property var visibleToasts: root.toasts.length > root.maxToasts
@@ -76,11 +76,39 @@ Item {
 
     Component.onCompleted: loader.running = true
 
-    function _shellQuote(s) {
-        return "'" + String(s).replace(/'/g, "'\\''") + "'";
+    property bool _persistDirty: false
+    property string _persistPayload: ""
+
+    Timer {
+        id: persistTimer
+        interval: 250
+        repeat: false
+        onTriggered: root._flushPersist()
+    }
+
+    Process {
+        id: persister
+        stdinEnabled: true
+        command: ["sh", "-c",
+            "mkdir -p \"$1\" && tmp=\"$2.tmp.$$\" && IFS= read -r data "
+            + "&& printf '%s' \"$data\" > \"$tmp\" && mv -f \"$tmp\" \"$2\"",
+            "_", root.storeDir, root.storePath]
+        onStarted: persister.write(root._persistPayload + "\n")
+        onExited: function (code) {
+            if (code !== 0)
+                console.warn("NotificationStore persist failed with exit", code);
+            if (root._persistDirty) {
+                root._persistDirty = false;
+                root._flushPersist();
+            }
+        }
     }
 
     function _persist() {
+        persistTimer.restart();
+    }
+
+    function _flushPersist() {
         var out = [];
         for (var i = 0; i < root.history.length; i++) {
             var e = root.history[i];
@@ -95,10 +123,12 @@ Item {
             });
         }
         var json = JSON.stringify(out);
-        Quickshell.execDetached(["sh", "-c",
-            "mkdir -p " + root._shellQuote(root.storeDir)
-            + " && printf '%s' " + root._shellQuote(json)
-            + " > " + root._shellQuote(root.storePath)]);
+        if (persister.running) {
+            root._persistDirty = true;
+            return;
+        }
+        root._persistPayload = json;
+        persister.running = true;
     }
 
     function _restoreFrom(text) {
@@ -128,8 +158,8 @@ Item {
                 live: null
             });
         }
-        // Anything that arrived before the load finished stays on top.
-        root.history = restored.concat(root.history);
+        // Anything that arrived before the load finished stays on top (newest first).
+        root.history = root.history.concat(restored);
         if (root.history.length > root.historyLimit)
             root.history = root.history.slice(0, root.historyLimit);
     }
@@ -203,7 +233,7 @@ Item {
         root._pushHistory(ntf);
 
         // Locked or do-not-disturb: record only, never show a toast.
-        if (ShellState.locked) {
+        if (LockState.locked || ShellState.locked) {
             root.unreadCount = root.unreadCount + 1;
             var q = root.lockedQueue.slice();
             q.push(ntf);
@@ -230,11 +260,12 @@ Item {
         }
 
         // Consecutive repeats fold into the tail card with a xN counter.
+        // Keep the newest notification handle so the latest summary/body show
+        // and inline replies stay functional; do not dismiss the previous
+        // notification because it remains live in history.
         var tail = list.length > 0 ? list[list.length - 1] : null;
         if (tail && tail.ntf && root._sameSource(tail.ntf, ntf)) {
-            if (tail.ntf !== ntf)
-                root._dismiss(ntf);
-            list[list.length - 1] = { ntf: tail.ntf, count: tail.count + 1, stamp: Date.now() };
+            list[list.length - 1] = { ntf: ntf, count: tail.count + 1, stamp: Date.now() };
             root.toasts = list;
             return;
         }
@@ -243,9 +274,7 @@ Item {
 
         // Over the visible limit: the extra cards are NOT dismissed. They stay
         // tracked (so the history panel still reaches them) and are collapsed
-        // behind a "+N more" chip that the toast stack renders.
-        root.overflowCount = Math.max(0, list.length - root.maxToasts);
-
+        // behind a "+N more" chip driven reactively by overflowCount.
         root.toasts = list;
     }
 
@@ -344,7 +373,6 @@ Item {
                 break;
             }
         }
-        root.overflowCount = Math.max(0, list.length - root.maxToasts);
         root.toasts = list;
     }
 
@@ -358,7 +386,6 @@ Item {
         for (var i = 0; i < root.toasts.length; i++)
             root._dismiss(root.toasts[i].ntf);
         root.toasts = [];
-        root.overflowCount = 0;
     }
 
     // ---- history operations -------------------------------------------------
@@ -418,12 +445,12 @@ Item {
         return shown;
     }
 
-    // Lock -> unlock transition drains the queue. Declared here (not in
-    // shell.qml) so the store owns its own lifecycle.
+    // Lock -> unlock transition drains the queue. Bound to LockState (the
+    // authoritative session-lock state) so ShellState cannot be spoofed.
     Connections {
-        target: ShellState
+        target: LockState
         function onLockedChanged() {
-            if (!ShellState.locked)
+            if (!LockState.locked)
                 root.flushLockedQueue();
         }
     }

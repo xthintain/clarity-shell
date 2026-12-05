@@ -71,7 +71,10 @@ PanelWindow {
     }
 
     function focusWorkspace(wsId) {
-        dispatchLua("hl.dsp.focus({workspace = \"" + wsId + "\"})");
+        var ws = parseInt(wsId, 10);
+        if (isNaN(ws) || ws <= 0)
+            return;
+        dispatchLua("hl.dsp.focus({workspace = \"" + ws + "\"})");
     }
 
     GlassPanel {
@@ -150,6 +153,7 @@ PanelWindow {
 
                 Item {
                     id: appSlot
+                    readonly property string slotKey: DockState.appKey(modelData)
                     readonly property bool running: DockState.isRunning(modelData)
                     readonly property bool focused: DockState.isFocused(modelData)
                     readonly property int winCount: DockState.windowsFor(modelData).length
@@ -177,7 +181,7 @@ PanelWindow {
                                       : (appHover.hovered ? Theme.borderHover : Theme.borderInner)
                         y: appHover.hovered && !appArea.pressed ? Motion.hoverLift : 0
                         scale: appArea.pressed ? Motion.scalePress
-                               : (DockState.bounceName === modelData.name ? 0.82
+                               : (DockState.bounceKey === appSlot.slotKey ? 0.82
                                   : (appHover.hovered ? Motion.scaleHover : 1.0))
 
                         Behavior on color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
@@ -222,7 +226,8 @@ PanelWindow {
                                     TrayMenuState.closeMenu();
                                     DockState.clearPreview();
                                     var p = appSlot.mapToItem(null, appSlot.width / 2, 0);
-                                    DockState.openMenu(modelData.name,
+                                    DockState.dockScreen = dock.screen;
+                                    DockState.openMenu(appSlot.slotKey,
                                                        dock.screenX + p.x,
                                                        dock.screenY + p.y);
                                     return;
@@ -254,22 +259,23 @@ PanelWindow {
                                 if (DockState.previewSuppressed)
                                     return;
                                 var c = appSlot.mapToItem(null, appSlot.width / 2, 0).x;
-                                DockState.requestPreview(modelData.name, dock.screenX + c);
+                                DockState.dockScreen = dock.screen;
+                                DockState.requestPreview(appSlot.slotKey, dock.screenX + c);
                             }
                         }
                         Connections {
                             target: appHover
                             function onHoveredChanged() {
-                                DockState.hoveredName = appHover.hovered ? modelData.name : "";
+                                DockState.setHovered(modelData, appHover.hovered);
                                 if (appHover.hovered) {
                                     DockState.cancelClearPreview();
                                     if (appSlot.running && !DockState.previewSuppressed)
                                         hoverTimer.restart();
                                 } else {
                                     hoverTimer.stop();
-                                    if (DockState.menuName === "")
+                                    if (DockState.menuKey === "")
                                         DockState.previewSuppressed = false;
-                                    if (DockState.previewName === modelData.name)
+                                    if (DockState.previewKey === appSlot.slotKey)
                                         DockState.scheduleClearPreview();
                                 }
                             }
@@ -321,6 +327,7 @@ PanelWindow {
 
                 Item {
                     id: dynSlot
+                    readonly property string slotKey: DockState.appKey(modelData)
                     readonly property bool running: true
                     readonly property bool focused: DockState.isFocused(modelData)
                     readonly property int winCount: DockState.windowsFor(modelData).length
@@ -348,7 +355,7 @@ PanelWindow {
                                       : (dynHover.hovered ? Theme.borderHover : Theme.borderInner)
                         y: dynHover.hovered && !dynArea.pressed ? Motion.hoverLift : 0
                         scale: dynArea.pressed ? Motion.scalePress
-                               : (DockState.bounceName === modelData.name ? 0.82
+                               : (DockState.bounceKey === dynSlot.slotKey ? 0.82
                                   : (dynHover.hovered ? Motion.scaleHover : 1.0))
 
                         Behavior on color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
@@ -359,20 +366,21 @@ PanelWindow {
                         HoverHandler { id: dynHover }
 
                         Image {
+                            id: dynImg
                             anchors.centerIn: parent
                             width: Theme.dockIconImage; height: Theme.dockIconImage
                             sourceSize.width: Theme.dockIconImage * 2
                             sourceSize.height: Theme.dockIconImage * 2
                             fillMode: Image.PreserveAspectFit
                             smooth: true
-                            visible: dynSlot.resolvedIcon !== ""
+                            visible: dynSlot.resolvedIcon !== "" && dynImg.status !== Image.Error
                             source: dynSlot.resolvedIcon
                         }
 
                         // Clean monogram fallback when an XWayland app has no theme icon
                         Text {
                             anchors.centerIn: parent
-                            visible: dynSlot.resolvedIcon === ""
+                            visible: !dynImg.visible
                             text: String(modelData.name || "?").slice(0, 2).toUpperCase()
                             color: Theme.textPrimary
                             font.family: Theme.fontFamily
@@ -401,7 +409,8 @@ PanelWindow {
                                     TrayMenuState.closeMenu();
                                     DockState.clearPreview();
                                     var p = dynSlot.mapToItem(null, dynSlot.width / 2, 0);
-                                    DockState.openMenu(modelData.name,
+                                    DockState.dockScreen = dock.screen;
+                                    DockState.openMenu(dynSlot.slotKey,
                                                        dock.screenX + p.x,
                                                        dock.screenY + p.y);
                                     return;
@@ -423,23 +432,24 @@ PanelWindow {
                                 if (DockState.previewSuppressed)
                                     return;
                                 var c = dynSlot.mapToItem(null, dynSlot.width / 2, 0).x;
-                                DockState.requestPreview(modelData.name, dock.screenX + c);
+                                DockState.dockScreen = dock.screen;
+                                DockState.requestPreview(dynSlot.slotKey, dock.screenX + c);
                             }
                         }
 
                         Connections {
                             target: dynHover
                             function onHoveredChanged() {
-                                DockState.hoveredName = dynHover.hovered ? modelData.name : "";
+                                DockState.setHovered(modelData, dynHover.hovered);
                                 if (dynHover.hovered) {
                                     DockState.cancelClearPreview();
                                     if (!DockState.previewSuppressed)
                                         dynHoverTimer.restart();
                                 } else {
                                     dynHoverTimer.stop();
-                                    if (DockState.menuName === "")
+                                    if (DockState.menuKey === "")
                                         DockState.previewSuppressed = false;
-                                    if (DockState.previewName === modelData.name)
+                                    if (DockState.previewKey === dynSlot.slotKey)
                                         DockState.scheduleClearPreview();
                                 }
                             }

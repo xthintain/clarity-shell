@@ -11,9 +11,11 @@ Item {
     width: 0
     height: 0
 
-    // One shared Process. Commands are queued by last-write-wins semantics:
-    // a fast drag would otherwise spawn dozens of wpctl calls.
-    property string queued: ""
+    // One shared Process. Commands execute as direct argv arrays (no shell
+    // interpolation) with last-write-wins semantics for pending batches: a
+    // fast drag never spawns dozens of concurrent wpctl calls.
+    property var _activeSteps: []
+    property var _pendingSteps: null
     property bool busy: false
 
     Process {
@@ -21,52 +23,90 @@ Item {
         stdout: StdioCollector {}
         stderr: StdioCollector {}
         onExited: function (code) {
-            root.busy = false;
-            if (root.queued !== "") {
-                var next = root.queued;
-                root.queued = "";
-                root._run(next);
+            if (root._activeSteps.length > 0) {
+                var nextArgv = root._activeSteps.shift();
+                proc.exec(nextArgv);
+                return;
             }
+            if (root._pendingSteps !== null && root._pendingSteps.length > 0) {
+                var batch = root._pendingSteps.slice();
+                root._pendingSteps = null;
+                var first = batch.shift();
+                root._activeSteps = batch;
+                proc.exec(first);
+                return;
+            }
+            root.busy = false;
         }
     }
 
-    function _run(cmd) {
+    function _runSteps(steps) {
+        if (!steps || steps.length === 0)
+            return;
         if (root.busy) {
-            root.queued = cmd;          // keep only the newest
+            root._pendingSteps = steps.slice(); // keep only the newest
             return;
         }
         root.busy = true;
-        proc.exec(["sh", "-c", cmd]);
+        var batch = steps.slice();
+        var first = batch.shift();
+        root._activeSteps = batch;
+        proc.exec(first);
+    }
+
+    function _validId(id) {
+        var n = Number(id);
+        return isFinite(n) && Math.floor(n) === n && n > 0;
     }
 
     function _pct(v) {
-        var p = Math.max(0, Math.min(1, v)) * 100;
+        var n = Number(v);
+        if (!isFinite(n))
+            return "";
+        var p = Math.max(0, Math.min(1, n)) * 100;
         return Math.round(p) + "%";
     }
 
     function setSinkVolume(v) {
-        root._run("wpctl set-mute @DEFAULT_AUDIO_SINK@ 0; "
-                  + "wpctl set-volume @DEFAULT_AUDIO_SINK@ " + root._pct(v));
+        var pct = root._pct(v);
+        if (pct === "")
+            return;
+        root._runSteps([
+            ["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0"],
+            ["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", pct]
+        ]);
     }
 
     function setSourceVolume(v) {
-        root._run("wpctl set-mute @DEFAULT_AUDIO_SOURCE@ 0; "
-                  + "wpctl set-volume @DEFAULT_AUDIO_SOURCE@ " + root._pct(v));
+        var pct = root._pct(v);
+        if (pct === "")
+            return;
+        root._runSteps([
+            ["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "0"],
+            ["wpctl", "set-volume", "@DEFAULT_AUDIO_SOURCE@", pct]
+        ]);
     }
 
     function toggleSinkMute() {
-        root._run("wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle");
+        root._runSteps([["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"]]);
     }
 
     function toggleSourceMute() {
-        root._run("wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle");
+        root._runSteps([["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"]]);
     }
 
     function setStreamVolume(id, v) {
-        root._run("wpctl set-volume " + id + " " + root._pct(v));
+        if (!root._validId(id))
+            return;
+        var pct = root._pct(v);
+        if (pct === "")
+            return;
+        root._runSteps([["wpctl", "set-volume", String(Math.floor(Number(id))), pct]]);
     }
 
     function setDefaultSink(id) {
-        root._run("wpctl set-default " + id);
+        if (!root._validId(id))
+            return;
+        root._runSteps([["wpctl", "set-default", String(Math.floor(Number(id)))]]);
     }
 }

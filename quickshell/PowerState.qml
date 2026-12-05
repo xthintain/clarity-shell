@@ -43,6 +43,7 @@ Item {
     property real brightness: 0
     property string _backlightDev: ""
     property real _brightMax: 0
+    readonly property bool hasBacklight: _backlightDev !== ""
     readonly property string _backlightDir: _backlightDev !== ""
         ? "/sys/class/backlight/" + _backlightDev : ""
 
@@ -83,19 +84,19 @@ Item {
         onFileChanged: maxFile.reload()
     }
 
-    // One probe at startup: brightnessctl names the device it would control
-    // (the sysfs class may list more than one) and gives the initial values,
-    // so the first PowerPanel frame is correct before the FileViews load.
+    // One probe at startup: brightnessctl -c backlight restricts discovery to
+    // real display backlights (never keyboard/CapsLock LEDs) and gives the
+    // initial values before the FileViews load.
     Process {
         id: backlightProbe
-        command: ["brightnessctl", "-m", "info"]
+        command: ["brightnessctl", "-c", "backlight", "-m", "info"]
         stdout: StdioCollector { id: backlightOut }
         onExited: function (code) {
             if (code !== 0)
                 return;
             // intel_backlight,backlight,15360,100%,15360
             var parts = String(backlightOut.text || "").trim().split(",");
-            if (parts.length < 3 || parts[0] === "")
+            if (parts.length < 5 || parts[0] === "" || parts[1] !== "backlight")
                 return;
             var max = parseFloat(parts[parts.length - 1]);
             var cur = parseFloat(parts[2]);
@@ -107,7 +108,28 @@ Item {
             root._backlightDev = parts[0];
         }
     }
-    Component.onCompleted: backlightProbe.running = true
+
+    // Probe whether a PowerProfiles D-Bus provider (power-profiles-daemon or
+    // Fedora's tuned-ppd) is active on the system bus.
+    property bool _ppdDetected: false
+    readonly property bool hasPpd: _ppdDetected || PowerProfiles.hasPerformanceProfile === true
+
+    Process {
+        id: ppdProbe
+        command: ["sh", "-c",
+            "busctl --system get-property org.freedesktop.UPower.PowerProfiles /org/freedesktop/UPower/PowerProfiles org.freedesktop.UPower.PowerProfiles ActiveProfile >/dev/null 2>&1 "
+            + "|| busctl --system get-property net.hadess.PowerProfiles /net/hadess/PowerProfiles net.hadess.PowerProfiles ActiveProfile >/dev/null 2>&1"]
+        stdout: StdioCollector {}
+        stderr: StdioCollector {}
+        onExited: function (code) {
+            root._ppdDetected = (code === 0);
+        }
+    }
+
+    Component.onCompleted: {
+        backlightProbe.running = true;
+        ppdProbe.running = true;
+    }
 
     readonly property int profile: PowerProfiles.profile
     readonly property bool hasPerformance: PowerProfiles.hasPerformanceProfile === true
@@ -158,32 +180,28 @@ Item {
     }
 
     // Adwaita ships battery-level-{0,10,...,100}-{symbolic,charging-symbolic,
-    // plugged-in-symbolic}. The legacy battery-*-symbolic names are incomplete
-    // (battery-charging-symbolic does not exist), so build the name from the
-    // rounded level instead of mapping to a fixed list.
+    // plugged-in-symbolic}, and ONLY battery-level-100-charged-symbolic (not
+    // 80-charged etc. when a laptop charge threshold reports FullyCharged below
+    // 100%). Desktops without a battery use ac-adapter-symbolic.
     function batteryIcon() {
+        if (!root.isLaptop)
+            return "ac-adapter-symbolic";
         var lvl = Math.round(Math.max(0, Math.min(1, root.percentage)) * 10) * 10;
+        if (root.isFull)
+            return lvl >= 100 ? "battery-level-100-charged-symbolic"
+                              : ("battery-level-" + lvl + "-plugged-in-symbolic");
         var suffix = "";
         if (root.isCharging)
             suffix = "-charging";
-        else if (root.isFull)
-            suffix = "-charged";
         else if (!root.isDischarging && root.present)
             suffix = "-plugged-in";
         return "battery-level-" + lvl + suffix + "-symbolic";
     }
 
     function batteryIconFallback() {
-        var lvl = Math.round(Math.max(0, Math.min(1, root.percentage)) * 10) * 10;
-        var suffix = "";
-        if (root.isCharging)
-            suffix = "-charging";
-        else if (root.isFull)
-            suffix = "-charged";
-        else if (!root.isDischarging && root.present)
-            suffix = "-plugged-in";
-        return "/usr/share/icons/Adwaita/symbolic/status/battery-level-"
-               + lvl + suffix + "-symbolic.svg";
+        if (!root.isLaptop)
+            return "/usr/share/icons/Adwaita/symbolic/devices/ac-adapter-symbolic.svg";
+        return "/usr/share/icons/Adwaita/symbolic/status/" + root.batteryIcon() + ".svg";
     }
 
     function fmtTime(sec) {
@@ -206,6 +224,8 @@ Item {
             discharging: root.isDischarging,
             timeLeft: root.timeLeft,
             brightness: root.brightness,
+            hasBacklight: root.hasBacklight,
+            hasPpd: root.hasPpd,
             profile: root.profileName(),
             profileLabel: root.profileLabel(),
             hasPerformance: root.hasPerformance

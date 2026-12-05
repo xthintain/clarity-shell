@@ -64,6 +64,7 @@ WlSessionLock {
                     spacing: Theme.spaceXs
 
                     Text {
+                        id: timeText
                         Layout.alignment: Qt.AlignHCenter
                         text: Qt.formatTime(new Date(), ShellState.use24h ? "HH:mm" : "h:mm AP")
                         color: Theme.textPrimary
@@ -75,11 +76,16 @@ WlSessionLock {
                             running: LockState.locked
                             repeat: true
                             triggeredOnStart: true
-                            onTriggered: parent.text = Qt.formatTime(new Date(), ShellState.use24h ? "HH:mm" : "h:mm AP")
+                            onTriggered: {
+                                var now = new Date();
+                                timeText.text = Qt.formatTime(now, ShellState.use24h ? "HH:mm" : "h:mm AP");
+                                dateText.text = Qt.formatDate(now, "dddd, d MMMM");
+                            }
                         }
                     }
 
                     Text {
+                        id: dateText
                         Layout.alignment: Qt.AlignHCenter
                         text: Qt.formatDate(new Date(), "dddd, d MMMM")
                         color: Theme.textMuted
