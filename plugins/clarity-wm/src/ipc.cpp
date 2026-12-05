@@ -45,13 +45,14 @@ namespace Clarity::IPCBridge {
             if (tokens.empty() || tokens[0] != "clarity")
                 return {"error: unknown command"};
             if (tokens.size() == 1 || tokens[1] == "ping")
-                return {"clarity-wm 1.0"};
+                return {std::format("clarity-wm {}", kPluginVersion)};
 
             const std::string& sub = tokens[1];
 
             if (sub == "status") {
                 return {std::format(
-                    "{{\"version\":\"1.0\",\"titlebar\":{},\"snap\":{},\"xwaylandDrag\":{},\"theme\":\"{}\"}}",
+                    "{{\"version\":\"{}\",\"titlebar\":{},\"snap\":{},\"xwaylandDrag\":{},\"theme\":\"{}\"}}",
+                    kPluginVersion,
                     g_state.titlebarEnabled ? "true" : "false",
                     g_state.snapEnabled ? "true" : "false",
                     XWaylandDrag::isHooked() ? "true" : "false",

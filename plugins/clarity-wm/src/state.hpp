@@ -10,6 +10,8 @@
 
 namespace Clarity {
 
+    inline constexpr const char* kPluginVersion = "0.4.0-alpha";
+
     class CClarityTitlebar;
 
     enum class eSnapZone : uint8_t {

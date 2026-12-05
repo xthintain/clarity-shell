@@ -33,7 +33,7 @@ install -Dm755 plugins/clarity-wm/clarity-wm.so ~/.local/lib/clarity-wm.so
 
 ## IPC Reference
 
-- `hyprctl clarity ping` — health check (`clarity-wm 1.0`)
+- `hyprctl clarity ping` — health check (`clarity-wm 0.4.0-alpha`)
 - `hyprctl clarity status` — JSON status (`version`, `titlebar`, `snap`, `xwaylandDrag`, `theme`)
 - `hyprctl clarity windows` — JSON window list with workspace, `minimized`, `maximized`, `active`, `floating`, `fullscreen`
 - `hyprctl clarity minimize [addr|active]` / `unminimize <addr>` / `restore-last [wsId]`

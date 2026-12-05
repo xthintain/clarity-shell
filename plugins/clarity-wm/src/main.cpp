@@ -1,4 +1,4 @@
-// clarity-wm v1.0 — Unified native Hyprland WM plugin for Clarity Shell.
+// clarity-wm — Unified native Hyprland WM plugin for Clarity Shell.
 //
 // Replaces hyprbars, special:minimized, locked FSMODE_MAXIMIZED, and Lua WM
 // workarounds with a clean C++23 plugin behind a single compat.hpp adapter:
@@ -169,13 +169,13 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     IPCBridge::registerAll();
 
     HyprlandAPI::addNotification(handle,
-        "[clarity-wm 1.0] Loaded: floating WM, titlebars, Aero Snap, XWayland drag",
+        std::format("[clarity-wm {}] Loaded: floating WM, titlebars, Aero Snap, XWayland drag", kPluginVersion),
         CHyprColor{0.2, 0.9, 0.4, 1.0}, 3000);
 
     return {"clarity-wm",
             "Unified floating-first WM, native titlebars, Aero Snap, XWayland drag, and Clarity IPC",
             "xthintain",
-            "1.0"};
+            kPluginVersion};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {
