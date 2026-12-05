@@ -372,24 +372,19 @@ ShellRoot {
             + ",repeat_delay=" + ShellState.keyRepeatDelay + "}})"]);
     }
 
-    // ---- kitty frame follows the terminal theme -----------------------------
-    // The frame is drawn by hyprbars in the compositor, so the shell pushes the
-    // background/foreground parsed from kitty.conf (KittyTheme) through the Lua
-    // config API (0.57 rejects `hyprctl keyword plugin:…` as unknown).
-    // set_title(nil) damages every bar, so open windows repaint immediately.
+    // ---- Native clarity-wm titlebar theme sync ------------------------------
+    // clarity-wm draws native titlebars for non-CSD windows (kitty/foot/etc.);
+    // push dark/light mode whenever Clarity Shell's palette variant changes.
     function syncBarTheme() {
-        Quickshell.execDetached(["hyprctl", "eval",
-            "if hl.plugin and hl.plugin.hyprbars then "
-            + "hl.config({plugin={hyprbars={bar_color=\"" + KittyTheme.barColor +
-            "\", [\"col.text\"]=\"" + KittyTheme.barText + "\"}}}); "
-            + "pcall(function() hl.plugin.hyprbars.set_title(\"class:kitty\") end) end"]);
+        var mode = (Theme.variant === "light" || Theme.variant === "warm") ? "light" : "dark";
+        Quickshell.execDetached(["hyprctl", "clarity", "theme", mode]);
     }
 
     Component.onCompleted: root.syncBarTheme()
 
     Connections {
-        target: KittyTheme
-        function onGenerationChanged() { root.syncBarTheme(); }
+        target: Theme
+        function onVariantChanged() { root.syncBarTheme(); }
     }
 
     // ---- Notification server -----------------------------------------------

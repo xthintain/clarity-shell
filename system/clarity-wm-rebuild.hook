@@ -1,0 +1,11 @@
+[Trigger]
+Operation = Upgrade
+Operation = Install
+Type = Package
+Target = hyprland
+Target = hyprland-git
+
+[Action]
+Description = Rebuilding clarity-wm.so for updated Hyprland...
+When = PostTransaction
+Exec = /bin/sh -c 'for d in /home/*/.local/share/clarity-wm/src; do [ -d "$d" ] || continue; u=$(stat -c "%U" "$d"); bin="/home/$u/.local/bin/clarity-wm-ensure.sh"; [ -x "$bin" ] && su -s /bin/sh "$u" -c "\"$bin\" --rebuild-only --force" || true; done'

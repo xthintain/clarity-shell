@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch Hyprland binary for updates and rebuild clarity-wm.so
+
+[Path]
+PathChanged=/usr/bin/Hyprland
+Unit=clarity-wm-rebuild.service
+
+[Install]
+WantedBy=default.target

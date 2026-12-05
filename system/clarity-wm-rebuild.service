@@ -1,0 +1,6 @@
+[Unit]
+Description=Rebuild clarity-wm.so after Hyprland package upgrade
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/clarity-wm-ensure.sh --rebuild-only --force

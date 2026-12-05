@@ -168,11 +168,11 @@ started only if present.
   unblocking Bluetooth fails in your session, rerun the installer with
   `--with-nmcli-sudo` (adds a narrowed `ALL=(root) NOPASSWD` rule limited to
   those two binaries).
-- **Hyprland upgrades:** rebuild the plugin (`make -C
-  hypr/clarity-wm-plugin && install -Dm755
-  hypr/clarity-wm-plugin/clarity-wm.so
-  ~/.local/lib/clarity-wm.so`) after a Hyprland upgrade. The plugin
-  refuses to load on an API-hash mismatch instead of crashing.
+- **Hyprland upgrades:** `clarity-wm` automatically follows Hyprland updates
+  via `~/.local/bin/clarity-wm-ensure.sh` (runs at session start and via
+  `systemd --user` `clarity-wm-rebuild.path` / Arch pacman hook) as well as
+  root `hyprpm.toml` (`hyprpm add https://github.com/xthintain/clarity-shell`).
+  You can also rebuild manually with `~/.local/bin/clarity-wm-ensure.sh --force`.
 
 Verify the shell:
 
@@ -196,6 +196,7 @@ qs -c clarity-shell ipc call core ping     # -> pong
 | `cmd + M` / `cmd + Shift + M` | minimize / restore last minimized window on active workspace |
 | `ctrl + cmd + F` | maximize keeping the dock |
 | `ctrl + cmd + Shift + F` | true fullscreen |
+| `cmd + Option + ←/→/↑/↓` | Aero Snap (left / right / maximize / restore) |
 | `cmd + Tab` / `cmd + Shift + Tab` | workspace-isolated window switcher (next / prev) |
 | `cmd + 1…4`, `ctrl + ←/→` | workspaces |
 | `cmd + Shift + 3` | screenshot to clipboard |
@@ -216,13 +217,15 @@ in this repo).
 
 ```text
 install.sh                         Arch/Fedora installer
-hypr/hyprland.lua                  Hyprland 0.57 Lua configuration
+hyprpm.toml                        hyprpm manifest for clarity-wm
+plugins/clarity-wm/                unified native WM plugin (floating, titlebars, Aero Snap, XWayland drag, IPC)
+scripts/clarity-wm-ensure.sh       self-healing builder & loader for Hyprland upgrades
+hypr/hyprland.lua                  Hyprland 0.57+ Lua configuration
 hypr/hyprlock.conf                 hyprlock fallback lockscreen
 hypr/scripts/touchpad-toggle.sh    model-independent touchpad toggle (Fn+F8)
-hypr/clarity-wm-plugin/            native minimize, resizable maximize & clarity IPC plugin
 quickshell/                        the entire Clarity Shell QML tree
 keyd/                              optional keyd configs (Arch only)
-system/99-ideapad-keyboard.rules   optional Lenovo Fn-key udev rule
+system/                            udev rule + systemd/pacman auto-rebuild hooks
 tests/check.sh                     static/runtime dependency checks
 ```
 
@@ -237,9 +240,9 @@ tests/check.sh                     static/runtime dependency checks
   Wi-Fi and Bluetooth were tested with `virt_wifi` and `btvirt` virtual
   adapters, not physical radios.
 - `keyd` is not packaged in Fedora; the `--with-keyd` option is Arch-only.
-- hyprbars is built by `hyprpm` from the upstream `hyprland-plugins`
-  repository. If that step fails, the shell still works; only kitty's custom
-  title bar is missing.
+- `clarity-wm` includes a built-in native titlebar decoration (`CClarityTitlebar`)
+  for non-CSD windows (`kitty`, `foot`, `Alacritty`, `ghostty`), replacing the
+  external `hyprbars` dependency.
 - The lock screen uses Quickshell's PAM module; PAM is standard on both
   distributions, but only Arch has been exercised on this hardware.
 - The theme is opinionated about fonts (`Inter`, `JetBrains Mono`, Noto CJK)

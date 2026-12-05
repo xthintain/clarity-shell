@@ -67,7 +67,13 @@ trap '[[ -n "${UT_DIR:-}" && -d "$UT_DIR" ]] && rm -rf -- "$UT_DIR"' EXIT
 
 echo "4. Syntax"
 if bash -n "$ROOT/install.sh"; then pass "install.sh (bash -n)"; else fail "install.sh syntax"; fi
+if bash -n "$ROOT/scripts/clarity-wm-ensure.sh"; then pass "clarity-wm-ensure.sh (bash -n)"; else fail "clarity-wm-ensure.sh syntax"; fi
 if sh -n "$ROOT/hypr/scripts/touchpad-toggle.sh"; then pass "touchpad-toggle.sh (sh -n)"; else fail "touchpad-toggle.sh syntax"; fi
+if [[ -f "$ROOT/hyprpm.toml" && -f "$ROOT/plugins/clarity-wm/Makefile" ]]; then
+    pass "clarity-wm hyprpm manifest & plugin Makefile present"
+else
+    fail "missing hyprpm.toml or plugins/clarity-wm/Makefile"
+fi
 if command -v luac >/dev/null 2>&1; then
     if luac -p "$ROOT/hypr/hyprland.lua"; then pass "hyprland.lua (luac -p)"; else fail "hyprland.lua syntax"; fi
 else
@@ -115,7 +121,7 @@ else
     skip "lua not installed"
 fi
 if command -v shellcheck >/dev/null 2>&1; then
-    if shellcheck -x "$ROOT/install.sh" "$ROOT/hypr/scripts/touchpad-toggle.sh"; then
+    if shellcheck -x "$ROOT/install.sh" "$ROOT/scripts/clarity-wm-ensure.sh" "$ROOT/hypr/scripts/touchpad-toggle.sh"; then
         pass "shellcheck"
     else
         fail "shellcheck"
@@ -125,11 +131,11 @@ else
 fi
 
 echo "5. Portability"
-if grep -RIn --exclude='*.bak.*' --exclude='*.so' '/home/' \
-        "$ROOT/quickshell" "$ROOT/hypr" "$ROOT/keyd" >/dev/null 2>&1; then
+if grep -RIn --exclude='*.bak.*' --exclude='*.so' --exclude='*.o' '/home/' \
+        "$ROOT/quickshell" "$ROOT/hypr" "$ROOT/keyd" "$ROOT/plugins" "$ROOT/scripts" >/dev/null 2>&1; then
     fail "hard-coded /home/ path found:"
-    grep -RIn --exclude='*.bak.*' --exclude='*.so' '/home/' \
-        "$ROOT/quickshell" "$ROOT/hypr" "$ROOT/keyd" | head -5
+    grep -RIn --exclude='*.bak.*' --exclude='*.so' --exclude='*.o' '/home/' \
+        "$ROOT/quickshell" "$ROOT/hypr" "$ROOT/keyd" "$ROOT/plugins" "$ROOT/scripts" | head -5
 else
     pass "no hard-coded /home/ paths in deployed files"
 fi

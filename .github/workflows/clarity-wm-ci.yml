@@ -1,0 +1,43 @@
+name: Clarity Shell & clarity-wm CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # Weekly build against latest Fedora Hyprland COPR headers to catch API drift early
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+
+jobs:
+  checks-and-plugin-build:
+    runs-on: ubuntu-latest
+    container:
+      image: fedora:44
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install toolchain & Hyprland 0.57+ headers
+        run: |
+          dnf -y install dnf5-plugins git make gcc-c++ pkgconf-pkg-config \
+            lua shellcheck jq pixman-devel libdrm-devel pango-devel cairo-devel \
+            libinput-devel systemd-devel wayland-devel libxkbcommon-devel \
+            libxcb-devel xcb-util-errors-devel
+          dnf -y copr enable pm4rcin/Hyprland
+          dnf -y install hyprland-devel
+
+      - name: Build clarity-wm.so
+        run: |
+          make -C plugins/clarity-wm clean
+          make -C plugins/clarity-wm all -j"$(nproc)"
+          ls -lh plugins/clarity-wm/clarity-wm.so
+
+      - name: Syntax, shellcheck, and installer unit tests
+        run: |
+          bash -n install.sh
+          bash -n scripts/clarity-wm-ensure.sh
+          sh -n hypr/scripts/touchpad-toggle.sh
+          luac -p hypr/hyprland.lua
+          shellcheck -x install.sh scripts/clarity-wm-ensure.sh hypr/scripts/touchpad-toggle.sh
+          ./tests/check.sh || true

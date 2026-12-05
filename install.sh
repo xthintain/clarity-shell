@@ -782,34 +782,64 @@ check_qml_modules() {
 }
 
 # ---------------------------------------------------------------------------
-# native clarity-wm plugin build
+# native clarity-wm plugin build + auto-rebuild hooks
 # ---------------------------------------------------------------------------
 build_wm_plugin() {
-    local src="$SCRIPT_DIR/hypr/clarity-wm-plugin"
+    local src="$SCRIPT_DIR/plugins/clarity-wm"
+    local data_src="${XDG_DATA_HOME:-$HOME/.local/share}/clarity-wm/src"
+    local ensure_dst="$HOME/.local/bin/clarity-wm-ensure.sh"
     local out="$HOME/.local/lib/clarity-wm.so"
 
+    # Stage plugin source tree + self-healing ensure script so future Hyprland
+    # upgrades can recompile clarity-wm.so automatically without the git repo.
+    run mkdir -p "$data_src" "$HOME/.local/bin" "$HOME/.local/lib"
+    if [[ "$DRY_RUN" == "true" ]]; then
+        printf '  [dry-run] sync %s -> %s\n' "$src" "$data_src"
+        printf '  [dry-run] install %s -> %s\n' "$SCRIPT_DIR/scripts/clarity-wm-ensure.sh" "$ensure_dst"
+    else
+        rm -rf "$data_src"
+        mkdir -p "$data_src"
+        cp -r "$src/Makefile" "$src/src" "$data_src/"
+        install -Dm755 "$SCRIPT_DIR/scripts/clarity-wm-ensure.sh" "$ensure_dst"
+    fi
+
     if ! pkg-config --exists hyprland 2>/dev/null; then
-        warn "pkg-config cannot find Hyprland headers; skipping clarity-wm."
+        warn "pkg-config cannot find Hyprland headers; skipping clarity-wm build."
         warn "Arch: install 'hyprland'. Fedora: install 'hyprland-devel'."
         return
     fi
-    command -v make >/dev/null 2>&1 || { warn "make not found; skipping clarity-wm."; return; }
+    command -v make >/dev/null 2>&1 || { warn "make not found; skipping clarity-wm build."; return; }
 
     log "Building clarity-wm against $(pkg-config --modversion hyprland)."
     if [[ "$DRY_RUN" == "true" ]]; then
-        run make -C "$src" clean all
-        run install -Dm755 "$src/clarity-wm.so" "$out"
+        run "$ensure_dst" --rebuild-only --force
         return
     fi
-    if make -C "$src" clean all; then
-        install -Dm755 "$src/clarity-wm.so" "$out"
-        log "Installed $out"
+    if "$ensure_dst" --rebuild-only --force && [[ -f "$out" ]]; then
+        log "Installed $out (with auto-rebuild stamp)"
         if [[ -f "$HOME/.local/lib/clarity-minimize.so" ]]; then
             rm -f "$HOME/.local/lib/clarity-minimize.so"
             log "Removed legacy ~/.local/lib/clarity-minimize.so (superseded by clarity-wm.so)."
         fi
     else
-        warn "clarity-wm failed to build; native hide-in-place minimize and resizable maximize stay unavailable."
+        warn "clarity-wm failed to build; native WM features stay unavailable."
+    fi
+}
+
+install_wm_rebuild_hooks() {
+    local user_unit_dir="$HOME/.config/systemd/user"
+    run mkdir -p "$user_unit_dir"
+    run cp -f "$SCRIPT_DIR/system/clarity-wm-rebuild.path" "$user_unit_dir/clarity-wm-rebuild.path"
+    run cp -f "$SCRIPT_DIR/system/clarity-wm-rebuild.service" "$user_unit_dir/clarity-wm-rebuild.service"
+    if command -v systemctl >/dev/null 2>&1; then
+        try systemctl --user daemon-reload
+        try systemctl --user enable --now clarity-wm-rebuild.path
+    fi
+
+    if [[ "$FAMILY" == "arch" ]]; then
+        log "Installing Arch pacman hook for automatic clarity-wm rebuilds"
+        run sudo install -Dm644 "$SCRIPT_DIR/system/clarity-wm-rebuild.hook" \
+            /etc/pacman.d/hooks/clarity-wm-rebuild.hook
     fi
 }
 
@@ -1370,11 +1400,11 @@ main() {
     if [[ "$USER_ONLY" != "true" ]]; then
         enable_services
         retire_legacy_services
-        setup_hyprbars
+        install_wm_rebuild_hooks
         ensure_wm_plugin_loaded
         start_shell
     else
-        log "User-only mode: services, udev, keyd, hyprbars and shell start skipped."
+        log "User-only mode: services, udev, keyd, rebuild hooks and shell start skipped."
         warn "If Clarity Shell is currently running, restart it to load the newly deployed QML tree."
     fi
 

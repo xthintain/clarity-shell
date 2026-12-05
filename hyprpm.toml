@@ -1,0 +1,11 @@
+[repository]
+name = "clarity-shell"
+authors = ["xthintain"]
+
+[clarity-wm]
+description = "Clarity Shell unified Hyprland WM plugin: hide-in-place minimize, resizable geometry maximize, native titlebar, Aero Snap preview, XWayland move/resize, and geometry memory"
+authors = ["xthintain"]
+output = "plugins/clarity-wm/clarity-wm.so"
+build = [
+    "make -C plugins/clarity-wm all",
+]
