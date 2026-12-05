@@ -511,29 +511,15 @@ Item {
         return out;
     }
 
-    // Windows parked on special:minimized. ToplevelManager drops hidden
-    // toplevels, so without this the dock would lose the app icon entirely
-    // after minimizing its last window — Windows/macOS keep the item and use a
-    // click on it to restore the window.
+    // Native clarity-wm window tracking (CWindow::setHidden in place on the
+    // window's real workspace — no special:minimized workspace needed).
+    // Falls back gracefully to `hyprctl clients -j` if clarity-wm.so is not loaded.
     property var minimizedClients: []
     property var allClients: []
     property string _minimizedJson: ""
     property bool _clientsLoaded: false
-    // Normalised addresses (no 0x prefix) of the windows currently parked on
-    // special:minimized.
+    property bool _clarityWmAvailable: false
     property var _minimizedAddrs: ({})
-    // Last known normal workspace id (> 0) for each window address so
-    // minimized windows stay bound to their own workspace and never stack onto
-    // another workspace when restored or clicked from elsewhere.
-    property var _windowWs: ({})
-    property string _windowWsJson: ""
-    property bool _windowWsLoaded: false
-    property bool _windowWsSaveQueued: false
-    readonly property string _windowWsPath: Quickshell.statePath("clarity/window-ws.json")
-    // Monotonic timestamps of when each address was moved to special:minimized
-    // so restoreLastOnActiveWs() restores the true most-recently minimized window.
-    property var _minimizedAt: ({})
-    property int _minimizeSeq: 0
     property bool _minRefreshQueued: false
 
     function activeWorkspaceId() {
@@ -546,174 +532,72 @@ Item {
         return s.indexOf("0x") === 0 ? s.slice(2) : s;
     }
 
-    function _eventWindowIsMinimized(data) {
-        var addr = root._normalizedAddress(String(data || "").split(",")[0]);
-        return addr !== "" && root._minimizedAddrs[addr] === true;
-    }
-
-    function _recordWindowWs(addr, wsId) {
-        var a = root._toFullAddress(addr);
-        var w = Number(wsId);
-        if (a === "" || isNaN(w) || w <= 0)
-            return;
-        if (root._windowWs[a] === w)
-            return;
-        root._windowWs[a] = w;
-        root._persistWindowWs();
-    }
-
-    function _recordMinimizedAt(addr) {
-        var a = root._toFullAddress(addr);
-        if (a === "")
-            return;
-        root._minimizeSeq = root._minimizeSeq + 1;
-        root._minimizedAt[a] = Date.now() * 1000 + (root._minimizeSeq % 1000);
-    }
-
-    function _loadWindowWs(text) {
-        root._windowWsLoaded = true;
-        var raw = String(text || "").trim();
-        if (raw === "")
-            return;
-        var parsed;
-        try { parsed = JSON.parse(raw); } catch (e) { return; }
-        if (!parsed || typeof parsed !== "object")
-            return;
-        var changed = false;
-        for (var k in parsed) {
-            if (!root._isValidAddress(k))
-                continue;
-            var w = Number(parsed[k]);
-            if (isNaN(w) || w <= 0)
-                continue;
-            if (!root._windowWs[k]) {
-                root._windowWs[k] = w;
-                changed = true;
-            }
-        }
-        root._windowWsJson = JSON.stringify(root._windowWs);
-        if (changed)
-            root.refreshMinimized();
-    }
-
-    function _persistWindowWs() {
-        if (!root._windowWsLoaded)
-            return;
-        var json = JSON.stringify(root._windowWs);
-        if (json === root._windowWsJson)
-            return;
-        root._windowWsJson = json;
-        windowWsSaveTimer.restart();
-    }
-
-    FileView {
-        id: windowWsFile
-        path: root._windowWsPath
-        preload: true
-        printErrors: false
-        onLoaded: root._loadWindowWs(windowWsFile.text())
-        onLoadFailed: function () { root._windowWsLoaded = true; }
-    }
-
-    Timer {
-        id: windowWsSaveTimer
-        interval: 250
-        repeat: false
-        onTriggered: root._flushWindowWsSave()
-    }
-
-    Process {
-        id: windowWsSaver
-        running: false
-        onExited: function () {
-            if (root._windowWsSaveQueued) {
-                root._windowWsSaveQueued = false;
-                root._flushWindowWsSave();
-            }
-        }
-    }
-
-    function _flushWindowWsSave() {
-        if (windowWsSaver.running) {
-            root._windowWsSaveQueued = true;
+    function _applyClarityWindows(code, text) {
+        if (code !== 0) {
+            root._clarityWmAvailable = false;
+            fallbackPoll.running = true;
             return;
         }
-        windowWsSaver.command = ["sh", "-c",
-            "mkdir -p \"$1\" && tmp=\"$2.tmp.$$\" && printf '%s' \"$3\" > \"$tmp\" && mv -f \"$tmp\" \"$2\"",
-            "_", root._pinDir, root._windowWsPath, root._windowWsJson];
-        windowWsSaver.running = true;
-    }
-
-    function _applyMinimizedClients(code, text) {
-        if (code !== 0)
-            return;
-        // Ignore stale snapshots that started before an optimistic mutation or
-        // while Hyprland dispatches are still draining in the queue.
         if (root._pollStartSeq !== root._mutationSeq
                 || hyprQueueProc.running || root._hyprQueue.length > 0) {
             minRefreshTimer.restart();
             return;
         }
-        var all;
-        try { all = JSON.parse(String(text || "")); } catch (e) { return; }
-        if (!all || all.length === undefined)
+        var raw = String(text || "").trim();
+        if (raw.indexOf("[") !== 0) {
+            root._clarityWmAvailable = false;
+            fallbackPoll.running = true;
             return;
+        }
+        var all;
+        try { all = JSON.parse(raw); } catch (e) {
+            root._clarityWmAvailable = false;
+            fallbackPoll.running = true;
+            return;
+        }
+        if (!all || all.length === undefined) {
+            root._clarityWmAvailable = false;
+            fallbackPoll.running = true;
+            return;
+        }
+        root._clarityWmAvailable = true;
         var out = [];
         var allList = [];
         var addrs = {};
-        var liveAddrs = {};
-        var minLive = {};
         for (var i = 0; i < all.length; i++) {
             var c = all[i];
             if (!c || !root._isValidAddress(c.address))
                 continue;
-            liveAddrs[c.address] = true;
-            var wsName = (c.workspace && c.workspace.name) ? String(c.workspace.name) : "";
-            var wsId = (c.workspace && c.workspace.id) ? Number(c.workspace.id) : 0;
-            var isMin = (wsName === "special:minimized");
-            if (!isMin && wsId > 0)
-                root._windowWs[c.address] = wsId;
-            var origWs = isMin ? (root._windowWs[c.address] || 0) : wsId;
+            var wsId = Number(c.workspaceId || 0);
+            var isMin = Boolean(c.minimized);
             allList.push({
                 address: c.address,
-                class: c.class,
-                title: c.title,
-                workspaceId: isMin ? 0 : wsId,
-                workspaceName: wsName,
+                class: String(c.class || ""),
+                title: String(c.title || ""),
+                workspaceId: wsId,
+                workspaceName: String(c.workspaceName || ""),
                 minimized: isMin,
-                origWs: origWs
+                maximized: Boolean(c.maximized),
+                active: Boolean(c.active),
+                origWs: wsId,
+                minimizedSeq: Number(c.minimizedSeq || 0)
             });
             if (!isMin)
                 continue;
-            minLive[c.address] = true;
-            if (!root._minimizedAt[c.address])
-                root._recordMinimizedAt(c.address);
-            out.push({ address: c.address, class: c.class, title: c.title, origWs: origWs });
+            out.push({
+                address: c.address,
+                class: String(c.class || ""),
+                title: String(c.title || ""),
+                origWs: wsId,
+                minimizedSeq: Number(c.minimizedSeq || 0)
+            });
             var a = root._normalizedAddress(c.address);
             if (a !== "")
                 addrs[a] = true;
         }
-        // Drop closed window addresses from _windowWs and non-minimized from _minimizedAt.
-        var nextWs = {};
-        for (var k in root._windowWs) {
-            if (liveAddrs[k])
-                nextWs[k] = root._windowWs[k];
-        }
-        root._windowWs = nextWs;
-        root._persistWindowWs();
-
-        var nextMinAt = {};
-        for (var mk in root._minimizedAt) {
-            if (minLive[mk])
-                nextMinAt[mk] = root._minimizedAt[mk];
-        }
-        root._minimizedAt = nextMinAt;
-
         root._clientsLoaded = true;
         root.allClients = allList;
         var s = JSON.stringify(out);
-        // Re-assigning an identical array would rebuild dynamic-app delegates
-        // and reset hover state. Only commit a real change.
         if (s !== root._minimizedJson) {
             root._minimizedJson = s;
             root.minimizedClients = out;
@@ -725,113 +609,99 @@ Item {
         }
     }
 
-    // `hyprctl clients -j` is a couple of KB of JSON; parsing it here avoids
-    // spawning `sh` + `jq` on every refresh.
-    Process {
-        id: minPoll
-        command: ["hyprctl", "clients", "-j"]
-        stdout: StdioCollector { id: minOut }
-        onExited: function (code) { root._applyMinimizedClients(code, minOut.text); }
+    function _applyFallbackClients(code, text) {
+        if (code !== 0)
+            return;
+        if (root._pollStartSeq !== root._mutationSeq
+                || hyprQueueProc.running || root._hyprQueue.length > 0) {
+            minRefreshTimer.restart();
+            return;
+        }
+        var all;
+        try { all = JSON.parse(String(text || "")); } catch (e) { return; }
+        if (!all || all.length === undefined)
+            return;
+        var allList = [];
+        for (var i = 0; i < all.length; i++) {
+            var c = all[i];
+            if (!c || !root._isValidAddress(c.address))
+                continue;
+            var wsName = (c.workspace && c.workspace.name) ? String(c.workspace.name) : "";
+            var wsId = (c.workspace && c.workspace.id) ? Number(c.workspace.id) : 0;
+            if (wsName.indexOf("special:") === 0)
+                continue;
+            allList.push({
+                address: c.address,
+                class: String(c.class || ""),
+                title: String(c.title || ""),
+                workspaceId: wsId,
+                workspaceName: wsName,
+                minimized: false,
+                maximized: false,
+                active: false,
+                origWs: wsId,
+                minimizedSeq: 0
+            });
+        }
+        root._clientsLoaded = true;
+        root.allClients = allList;
+        if (root._minimizedJson !== "[]") {
+            root._minimizedJson = "[]";
+            root.minimizedClients = [];
+        }
+        root._minimizedAddrs = ({});
+        if (root._minRefreshQueued) {
+            root._minRefreshQueued = false;
+            root.refreshMinimized();
+        }
     }
 
-    // Refresh when the compositor says window/workspace state changed so
-    // allClients and _windowWs stay accurate for workspace isolation.
-    // Synchronously capture addr -> wsId from openwindow / movewindowv2 BEFORE
-    // the 40ms poll so rapid minimize never loses origWs.
+    // Primary poll: native `hyprctl clarity windows` from clarity-wm.so.
+    Process {
+        id: minPoll
+        command: ["hyprctl", "clarity", "windows"]
+        stdout: StdioCollector { id: minOut }
+        onExited: function (code) { root._applyClarityWindows(code, minOut.text); }
+    }
+
+    // Fallback poll when clarity-wm.so is not loaded in the current session.
+    Process {
+        id: fallbackPoll
+        command: ["hyprctl", "clients", "-j"]
+        stdout: StdioCollector { id: fallbackOut }
+        onExited: function (code) { root._applyFallbackClients(code, fallbackOut.text); }
+    }
+
     Connections {
         target: Hyprland
         function onRawEvent(event) {
             var name = String(event.name || "");
-            var data = String(event.data || "");
-            var relevant = false;
-            var settle = false;
-            if (name === "openwindow") {
-                relevant = true;
-                var oParts = data.split(",");
-                if (oParts.length >= 2) {
-                    var oAddr = root._toFullAddress(oParts[0]);
-                    var oWsStr = String(oParts[1] || "").trim();
-                    if (oAddr !== "" && oWsStr.indexOf("special:") !== 0 && /^[1-9][0-9]*$/.test(oWsStr))
-                        root._recordWindowWs(oAddr, parseInt(oWsStr, 10));
-                }
-            } else if (name === "movewindowv2") {
-                relevant = true;
-                settle = data.indexOf("special:minimized") !== -1
-                      || root._eventWindowIsMinimized(data);
-                var m2Parts = data.split(",");
-                if (m2Parts.length >= 3) {
-                    var m2Addr = root._toFullAddress(m2Parts[0]);
-                    var m2WsId = parseInt(m2Parts[1], 10);
-                    var m2WsName = String(m2Parts[2] || "").trim();
-                    if (m2Addr !== "") {
-                        if (m2WsName === "special:minimized") {
-                            root._recordMinimizedAt(m2Addr);
-                        } else if (!isNaN(m2WsId) && m2WsId > 0 && m2WsName.indexOf("special:") !== 0) {
-                            root._recordWindowWs(m2Addr, m2WsId);
-                            delete root._minimizedAt[m2Addr];
-                        }
-                    }
-                }
-            } else if (name === "movewindow") {
-                relevant = true;
-                settle = data.indexOf("special:minimized") !== -1
-                      || root._eventWindowIsMinimized(data);
-                var mParts = data.split(",");
-                if (mParts.length >= 2) {
-                    var mAddr = root._toFullAddress(mParts[0]);
-                    var mWsStr = String(mParts[1] || "").trim();
-                    if (mAddr !== "") {
-                        if (mWsStr === "special:minimized") {
-                            root._recordMinimizedAt(mAddr);
-                        } else if (/^[1-9][0-9]*$/.test(mWsStr)) {
-                            root._recordWindowWs(mAddr, parseInt(mWsStr, 10));
-                            delete root._minimizedAt[mAddr];
-                        }
-                    }
-                }
-            } else if (name === "closewindow" || name === "destroywindow") {
-                relevant = true;
-                settle = data.indexOf("special:minimized") !== -1
-                      || root._eventWindowIsMinimized(data);
-                var cAddr = root._toFullAddress(data.split(",")[0]);
-                if (cAddr !== "")
-                    delete root._minimizedAt[cAddr];
-            } else if (name === "createworkspace" || name === "createworkspacev2"
-                    || name === "destroyworkspace" || name === "destroyworkspacev2"
-                    || name === "activespecial" || name === "activespecialv2") {
-                relevant = data.indexOf("special:minimized") !== -1;
-                settle = relevant;
-            }
-            if (relevant) {
+            if (name === "claritywm"
+                    || name === "openwindow"
+                    || name === "closewindow"
+                    || name === "destroywindow"
+                    || name === "movewindow"
+                    || name === "movewindowv2"
+                    || name === "activewindow"
+                    || name === "activewindowv2"
+                    || name === "windowtitlev2") {
                 minRefreshTimer.restart();
-                if (settle)
-                    minSettleTimer.restart();
             }
         }
         function onFocusedWorkspaceChanged() {
             root.syncPreview();
+            minRefreshTimer.restart();
         }
     }
 
-    // Events arrive in bursts (move + activespecial + destroyworkspace);
-    // coalesce them into one refresh.
     Timer {
         id: minRefreshTimer
-        interval: 40
+        interval: 35
         repeat: false
         onTriggered: root.refreshMinimized()
     }
 
-    Timer {
-        id: minSettleTimer
-        interval: 700
-        repeat: false
-        onTriggered: root.refreshMinimized()
-    }
-
-    // Safety net only: the event stream covers minimise / restore / close, and
-    // a 5 s silence costs one short `hyprctl`, versus the old 800 ms poll of
-    // three processes (sh + hyprctl + jq).
+    // Safety net poll in case a compositor event is missed.
     Timer {
         interval: 5000
         running: true
@@ -841,9 +711,7 @@ Item {
     }
 
     function refreshMinimized() {
-        if (minPoll.running) {
-            // A poll started before this event may return stale data; queue
-            // exactly one follow-up instead of dropping the event.
+        if (minPoll.running || fallbackPoll.running) {
             root._minRefreshQueued = true;
             return;
         }
@@ -905,6 +773,13 @@ Item {
     }
 
     function isFocusedOnWorkspace(app, wsId) {
+        if (root._clarityWmAvailable && wsId > 0) {
+            for (var j = 0; j < root.allClients.length; j++) {
+                var c = root.allClients[j];
+                if (c && c.active && !c.minimized && c.workspaceId === wsId && root._matches(c.class, app))
+                    return true;
+            }
+        }
         var w = root.windowsForWorkspace(app, wsId);
         for (var i = 0; i < w.length; i++) {
             if (w[i].activated)
@@ -1393,21 +1268,25 @@ Item {
         for (var j = 0; j < root.allClients.length; j++) {
             var c = root.allClients[j];
             if (c && addrSet[c.address]) {
-                var updated = {
+                var orig = c.workspaceId > 0 ? c.workspaceId : ws;
+                nextAll.push({
                     address: c.address,
                     class: c.class,
                     title: c.title,
-                    workspaceId: 0,
-                    workspaceName: "special:minimized",
+                    workspaceId: orig,
+                    workspaceName: c.workspaceName || String(orig),
                     minimized: true,
-                    origWs: ws
-                };
-                nextAll.push(updated);
+                    maximized: Boolean(c.maximized),
+                    active: false,
+                    origWs: orig,
+                    minimizedSeq: Number(c.minimizedSeq || 0)
+                });
                 newlyMin.push({
                     address: c.address,
                     class: c.class,
                     title: c.title,
-                    origWs: ws
+                    origWs: orig,
+                    minimizedSeq: Number(c.minimizedSeq || 0)
                 });
             } else {
                 nextAll.push(c);
@@ -1440,28 +1319,40 @@ Item {
     function _optimisticMarkRestored(addrs, ws) {
         root._mutationSeq = root._mutationSeq + 1;
         var addrSet = {};
-        for (var i = 0; i < addrs.length; i++) {
+        for (var i = 0; i < addrs.length; i++)
             addrSet[addrs[i]] = true;
-            delete root._minimizedAt[addrs[i]];
-            if (ws > 0)
-                root._recordWindowWs(addrs[i], ws);
-        }
 
+        var lastAddr = addrs.length > 0 ? addrs[addrs.length - 1] : "";
         var nextAll = [];
         for (var j = 0; j < root.allClients.length; j++) {
             var c = root.allClients[j];
             if (c && addrSet[c.address]) {
+                var orig = c.workspaceId > 0 ? c.workspaceId : ws;
                 nextAll.push({
                     address: c.address,
                     class: c.class,
                     title: c.title,
-                    workspaceId: ws,
-                    workspaceName: String(ws),
+                    workspaceId: orig,
+                    workspaceName: c.workspaceName || String(orig),
                     minimized: false,
-                    origWs: ws
+                    maximized: Boolean(c.maximized),
+                    active: c.address === lastAddr,
+                    origWs: orig,
+                    minimizedSeq: 0
                 });
-            } else {
-                nextAll.push(c);
+            } else if (c) {
+                nextAll.push({
+                    address: c.address,
+                    class: c.class,
+                    title: c.title,
+                    workspaceId: c.workspaceId,
+                    workspaceName: c.workspaceName,
+                    minimized: c.minimized,
+                    maximized: Boolean(c.maximized),
+                    active: false,
+                    origWs: c.origWs,
+                    minimizedSeq: Number(c.minimizedSeq || 0)
+                });
             }
         }
         root.allClients = nextAll;
@@ -1482,95 +1373,73 @@ Item {
         root._minimizedAddrs = keptAddrs;
     }
 
-    // Restore one window from special:minimized to its original (or active)
-    // normal workspace.
+    // Restore one minimized window in place via clarity-wm.
     property string lastRestoreCmd: ""
 
     function restoreMinimized(addr) {
         if (!root._isValidAddress(addr))
             return false;
-        var origWs = root._windowWs[addr] || 0;
-        var targetWs = origWs > 0 ? Number(origWs) : root.activeWorkspaceId();
+        var targetWs = 0;
+        for (var i = 0; i < root.allClients.length; i++) {
+            if (root.allClients[i] && root.allClients[i].address === addr) {
+                targetWs = Number(root.allClients[i].workspaceId || 0);
+                break;
+            }
+        }
         if (targetWs <= 0)
-            return false;
-        var cmd = "hyprctl dispatch \"hl.dsp.focus({workspace = \\\"" + targetWs + "\\\"})\" >/dev/null; "
-            + "hyprctl dispatch \"hl.dsp.window.move({window = \\\"address:" + addr + "\\\", "
-            + "workspace = \\\"" + targetWs + "\\\", follow = false})\" >/dev/null; "
-            + "hyprctl dispatch \"hl.dsp.focus({window = \\\"address:" + addr + "\\\"})\" >/dev/null; "
-            + "hyprctl dispatch \"hl.dsp.window.alter_zorder({window = \\\"address:" + addr + "\\\", "
-            + "mode = \\\"top\\\"})\" >/dev/null";
-        root.lastRestoreCmd = cmd;
-        root._enqueueHypr(["sh", "-c", cmd]);
+            targetWs = root.activeWorkspaceId();
+        var argv = ["hyprctl", "clarity", "unminimize", addr];
+        root.lastRestoreCmd = argv.join(" ");
+        root._enqueueHypr(argv);
         root._optimisticMarkRestored([addr], targetWs);
         minRefreshTimer.restart();
         return true;
     }
 
     // Restore ONLY the most recently minimized window belonging to the active
-    // workspace (CMD+Shift+M via Ipc.qml dock.restoreLastOnActiveWs).
+    // workspace (CMD+Shift+M / IPC dock.restoreLastOnActiveWs).
     function restoreLastOnActiveWs() {
         var curWs = root.activeWorkspaceId();
         if (curWs <= 0)
             return false;
         var best = null;
-        var bestTs = -1;
-        // Pass 1: windows whose origWs explicitly matches active workspace.
+        var bestSeq = -1;
         for (var i = 0; i < root.minimizedClients.length; i++) {
             var m = root.minimizedClients[i];
             if (!m || !root._isValidAddress(m.address) || m.origWs !== curWs)
                 continue;
-            var ts = root._minimizedAt[m.address] || 0;
-            if (best === null || ts >= bestTs) {
+            var seq = Number(m.minimizedSeq || 0);
+            if (best === null || seq >= bestSeq) {
                 best = m;
-                bestTs = ts;
+                bestSeq = seq;
             }
         }
-        // Pass 2: fallback for minimized windows with unknown origWs (<= 0).
-        if (!best) {
-            for (var j = 0; j < root.minimizedClients.length; j++) {
-                var m2 = root.minimizedClients[j];
-                if (!m2 || !root._isValidAddress(m2.address) || m2.origWs > 0)
-                    continue;
-                var ts2 = root._minimizedAt[m2.address] || 0;
-                if (best === null || ts2 >= bestTs) {
-                    best = m2;
-                    bestTs = ts2;
-                }
-            }
-        }
-        if (!best)
-            return false;
-
-        var addr = best.address;
-        var bestCls = String(best.class || "").toLowerCase();
-        if (bestCls !== "") {
-            for (var pk in root._pendingMinimizeUntil) {
-                var pe = root._pendingMinimizeUntil[pk];
-                if (!pe || !pe.classes)
-                    continue;
-                for (var ci = 0; ci < pe.classes.length; ci++) {
-                    if (String(pe.classes[ci] || "").toLowerCase() === bestCls) {
-                        delete root._pendingMinimizeUntil[pk];
-                        break;
+        var argv = ["hyprctl", "clarity", "restore-last", String(curWs)];
+        root.lastRestoreCmd = argv.join(" ");
+        root._enqueueHypr(argv);
+        if (best) {
+            var bestCls = String(best.class || "").toLowerCase();
+            if (bestCls !== "") {
+                for (var pk in root._pendingMinimizeUntil) {
+                    var pe = root._pendingMinimizeUntil[pk];
+                    if (!pe || !pe.classes)
+                        continue;
+                    for (var ci = 0; ci < pe.classes.length; ci++) {
+                        if (String(pe.classes[ci] || "").toLowerCase() === bestCls) {
+                            delete root._pendingMinimizeUntil[pk];
+                            break;
+                        }
                     }
                 }
             }
+            root._optimisticMarkRestored([best.address], curWs);
         }
-        var cmd = "hyprctl dispatch \"hl.dsp.window.move({window = \\\"address:" + addr + "\\\", "
-            + "workspace = \\\"" + curWs + "\\\", follow = false})\" >/dev/null; "
-            + "hyprctl dispatch \"hl.dsp.focus({window = \\\"address:" + addr + "\\\"})\" >/dev/null; "
-            + "hyprctl dispatch \"hl.dsp.window.alter_zorder({window = \\\"address:" + addr + "\\\", "
-            + "mode = \\\"top\\\"})\" >/dev/null";
-        root.lastRestoreCmd = cmd;
-        root._enqueueHypr(["sh", "-c", cmd]);
-        root._optimisticMarkRestored([addr], curWs);
         minRefreshTimer.restart();
-        return true;
+        return best !== null;
     }
 
     // Track recent minimizeAll() calls by app key + workspace so rapid
-    // click-to-toggle on the same workspace still restores immediately and
-    // single-window apps never flash off the dock during the ~60ms settle.
+    // click-to-toggle on the same workspace still restores immediately.
     property var _pendingMinimizeUntil: ({})
 
     function _wasJustMinimized(app, wsId) {
@@ -1589,8 +1458,7 @@ Item {
             delete root._pendingMinimizeUntil[key];
     }
 
-    // Restore minimized windows of `app` strictly onto `targetWs` (never
-    // pulling minimized windows that belong to a different workspace).
+    // Restore minimized windows of `app` in place on `targetWs` via clarity-wm.
     function restoreAllMinimized(app, targetWs) {
         if (!app)
             return false;
@@ -1603,29 +1471,16 @@ Item {
             var m = root.minimizedClients[i];
             if (!m || !root._isValidAddress(m.address) || !root._matches(m.class, app))
                 continue;
-            if (m.origWs > 0 && m.origWs !== ws)
+            if (m.origWs !== ws)
                 continue;
             addrs.push(m.address);
         }
         if (addrs.length === 0)
             return false;
 
-        var lines = [];
-        for (var j = 0; j < addrs.length; j++) {
-            var a = addrs[j];
-            lines.push("hyprctl dispatch \"hl.dsp.window.move({window = \\\"address:" + a + "\\\", "
-                + "workspace = \\\"" + ws + "\\\", follow = false})\" >/dev/null");
-        }
-        var last = addrs[addrs.length - 1];
-        lines.push("hyprctl dispatch \"hl.dsp.focus({window = \\\"address:" + last + "\\\"})\" >/dev/null");
-        lines.push("hyprctl dispatch \"hl.dsp.window.alter_zorder({window = \\\"address:" + last + "\\\", "
-            + "mode = \\\"top\\\"})\" >/dev/null");
-        var cmd = lines.join("; ");
-        root.lastRestoreCmd = cmd;
-        root._enqueueHypr(["sh", "-c", cmd]);
-
-        // Optimistically update BOTH allClients and minimizedClients so a rapid
-        // follow-up click sees consistent state without waiting on async poll.
+        var argv = ["hyprctl", "clarity", "unminimize-ws", String(ws), addrs.join(",")];
+        root.lastRestoreCmd = argv.join(" ");
+        root._enqueueHypr(argv);
         root._optimisticMarkRestored(addrs, ws);
         minRefreshTimer.restart();
         return true;
@@ -1640,10 +1495,14 @@ Item {
         return true;
     }
 
-    // Focus and raise a specific window on the current workspace.
+    // Focus and raise a specific window on the current workspace via clarity-wm.
     function focusAddress(addr) {
         if (!root._isValidAddress(addr))
             return false;
+        if (root._clarityWmAvailable) {
+            root._enqueueHypr(["hyprctl", "clarity", "focus", addr]);
+            return true;
+        }
         var cmd = "hyprctl dispatch \"hl.dsp.focus({window = \\\"address:" + addr + "\\\"})\" >/dev/null; "
             + "hyprctl dispatch \"hl.dsp.window.alter_zorder({window = \\\"address:" + addr + "\\\", "
             + "mode = \\\"top\\\"})\" >/dev/null";
@@ -1807,9 +1666,8 @@ Item {
     }
 
     // ---- window actions -----------------------------------------------------
-    // Moves visible windows of `app` strictly on workspace `ws` to
-    // special:minimized and bounces the icon. Operates on validated addresses
-    // directly from allClients (matching ALL classes of `app`).
+    // Hides visible windows of `app` in place on workspace `ws` via clarity-wm
+    // (CWindow::setHidden — never uses special:minimized) and bounces the icon.
     function minimizeAll(app, onlyWs) {
         if (!app)
             return false;
@@ -1840,15 +1698,7 @@ Item {
         };
         root.bounce(key);
 
-        var lines = [];
-        for (var j = 0; j < addrs.length; j++) {
-            var a = addrs[j];
-            root._recordWindowWs(a, ws);
-            root._recordMinimizedAt(a);
-            lines.push("hyprctl dispatch \"hl.dsp.window.move({window = \\\"address:" + a + "\\\", "
-                + "workspace = \\\"special:minimized\\\", follow = false})\" >/dev/null");
-        }
-        root._enqueueHypr(["sh", "-c", lines.join("; ")]);
+        root._enqueueHypr(["hyprctl", "clarity", "minimize-ws", String(ws), addrs.join(",")]);
         root._optimisticMarkMinimized(addrs, ws);
         minRefreshTimer.restart();
         return true;

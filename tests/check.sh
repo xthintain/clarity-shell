@@ -81,10 +81,10 @@ else
 fi
 
 echo "5. Portability"
-if grep -RIn --exclude='*.bak.*' --exclude='clarity-minimize.so' '/home/' \
+if grep -RIn --exclude='*.bak.*' --exclude='*.so' '/home/' \
         "$ROOT/quickshell" "$ROOT/hypr" "$ROOT/keyd" >/dev/null 2>&1; then
     fail "hard-coded /home/ path found:"
-    grep -RIn --exclude='*.bak.*' --exclude='clarity-minimize.so' '/home/' \
+    grep -RIn --exclude='*.bak.*' --exclude='*.so' '/home/' \
         "$ROOT/quickshell" "$ROOT/hypr" "$ROOT/keyd" | head -5
 else
     pass "no hard-coded /home/ paths in deployed files"

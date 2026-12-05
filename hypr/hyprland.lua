@@ -30,7 +30,7 @@ hl.monitor({
 -- --- Autostart (true exec-once semantics via hyprland.start; won't re-run on reload) ---
 -- Run a single ordered init sequence so:
 --   1. D-Bus and systemd --user receive the full Wayland + IM environment first,
---   2. hyprpm reload finishes before loading clarity-minimize.so and before
+--   2. hyprpm reload finishes before loading clarity-wm.so and before
 --      quickshell syncs hyprbars theme colors,
 --   3. hyprpaper, fcitx5, clipboard watchers, and touchpad state are started
 --      before quickshell launches (and touchpad --apply runs exactly once).
@@ -40,7 +40,7 @@ hl.on("hyprland.start", function()
         "hyprpm reload -n >/dev/null 2>&1 || true",
     }
     if home ~= "" then
-        steps[#steps + 1] = "hyprctl plugin load " .. shell_quote(home .. "/.local/lib/clarity-minimize.so") .. " >/dev/null 2>&1 || true"
+        steps[#steps + 1] = "hyprctl plugin load " .. shell_quote(home .. "/.local/lib/clarity-wm.so") .. " >/dev/null 2>&1 || true"
     end
     steps[#steps + 1] = "hyprpaper >/dev/null 2>&1 &"
     steps[#steps + 1] = "fcitx5 -d --replace >/dev/null 2>&1 &"
@@ -437,8 +437,6 @@ local size_memory = size_memory_read()
 
 local function size_memory_capture(w, defer_write)
     if is_size_memory_excluded(w) or not w.floating then return false end
-    -- A window parked on special:minimized has no meaningful screen position;
-    -- skip capture completely so saved coordinates are never overwritten.
     local ws = w.workspace
     if ws and ws.special then return false end
     local cls = sanitize_tsv_field(w.class)
@@ -446,6 +444,12 @@ local function size_memory_capture(w, defer_write)
     local e = { w = w.size and w.size.x, h = w.size and w.size.y }
     local mon = w.monitor
     if mon then
+        local mw, mh = monitor_logical_size(mon)
+        -- Do not overwrite the user's normal floating geometry with a
+        -- geometry-maximized workarea box.
+        if mw and mh and e.w and e.h and e.w >= mw - 24 and e.h >= mh - 90 then
+            return false
+        end
         e.mon = sanitize_tsv_field(mon.name or "")
         if e.mon == "" then e.mon = nil end
         if w.at then
@@ -599,7 +603,7 @@ if hl.plugin and hl.plugin.hyprbars then
                     bar_button_padding = 6,
                     bar_part_of_window = true,
                     inactive_button_color = "rgba(8a8f98ff)",
-                    on_double_click = "hyprctl dispatch 'hl.dsp.window.fullscreen({mode=\"maximized\",action=\"toggle\"})'",
+                    on_double_click = "hyprctl clarity maximize",
                 },
             },
         })
@@ -612,11 +616,11 @@ if hl.plugin and hl.plugin.hyprbars then
         })
         hl.plugin.hyprbars.add_button({
             bg_color = "rgb(febc2e)", fg_color = "rgb(4a3504)", size = 11, icon = "–",
-            action = "sh -c 'cls=$(hyprctl activewindow -j 2>/dev/null | jq -r \".class // empty\" 2>/dev/null); hyprctl dispatch \"hl.dsp.window.move({workspace=\\\"special:minimized\\\",follow=false})\"; [ -n \"$cls\" ] && qs -c clarity-shell ipc call dock bounceClass \"$cls\" >/dev/null 2>&1 || true'",
+            action = "sh -c 'cls=$(hyprctl activewindow -j 2>/dev/null | jq -r \".class // empty\" 2>/dev/null); hyprctl clarity minimize >/dev/null 2>&1; [ -n \"$cls\" ] && qs -c clarity-shell ipc call dock bounceClass \"$cls\" >/dev/null 2>&1 || true'",
         })
         hl.plugin.hyprbars.add_button({
             bg_color = "rgb(28c840)", fg_color = "rgb(064012)", size = 11, icon = "□",
-            action = "hyprctl dispatch 'hl.dsp.window.fullscreen({mode=\"maximized\",action=\"toggle\"})'",
+            action = "hyprctl clarity maximize",
         })
 
         hl.window_rule({
@@ -651,28 +655,39 @@ hl.bind(cmd .. " + N", hl.dsp.exec_cmd("qs -c clarity-shell ipc call nc toggle")
 -- ⌘ + Q : Graceful Close (matches CSD ×)
 hl.bind(cmd .. " + Q", hl.dsp.window.close(), { description = "Close active window" })
 
--- ⌘ + M : Minimize active window to special:minimized, then let the Dock
--- bounce the matching icon. The bounce is a separate IPC call so the keybind
--- and the dock right-click "Minimize All" share the same visual path.
+-- ⌘ + M : Minimize active window in place via clarity-wm (CWindow::setHidden),
+-- then bounce its Dock icon. Never moves the window to special:minimized.
 hl.bind(cmd .. " + M", function()
     local win = hl.get_active_window()
     if not win then return end
     local cls = win.class or ""
-    hl.dispatch(hl.dsp.window.move({ workspace = "special:minimized", follow = false }))
+    if hl.plugin and hl.plugin.clarity and hl.plugin.clarity.minimize then
+        pcall(hl.plugin.clarity.minimize)
+    else
+        hl.dispatch(hl.dsp.exec_cmd("hyprctl clarity minimize"))
+    end
     if cls ~= "" then
         hl.dispatch(hl.dsp.exec_cmd("qs -c clarity-shell ipc call dock bounceClass " .. shell_quote(cls)))
     end
 end, { description = "Minimize active window to Dock" })
 
--- ⌘ + Shift + M : Restore last minimized window on active workspace
-hl.bind(cmd .. " + SHIFT + M", hl.dsp.exec_cmd("qs -c clarity-shell ipc call dock restoreLastOnActiveWs"), {
-    description = "Restore last minimized window",
-})
+-- ⌘ + Shift + M : Restore last minimized window on the active workspace
+hl.bind(cmd .. " + SHIFT + M", function()
+    if hl.plugin and hl.plugin.clarity and hl.plugin.clarity.restore_last then
+        pcall(hl.plugin.clarity.restore_last)
+    else
+        hl.dispatch(hl.dsp.exec_cmd("hyprctl clarity restore-last"))
+    end
+end, { description = "Restore last minimized window" })
 
--- ⌃ + ⌘ + F : Maximize keeping bottom Dock visible (matches CSD □)
-hl.bind("CTRL + " .. cmd .. " + F", hl.dsp.window.fullscreen({ mode = "maximized", action = "toggle" }), {
-    description = "Maximize window (keep Dock)",
-})
+-- ⌃ + ⌘ + F : Resizable geometry maximize keeping bottom Dock visible (matches CSD □)
+hl.bind("CTRL + " .. cmd .. " + F", function()
+    if hl.plugin and hl.plugin.clarity and hl.plugin.clarity.maximize then
+        pcall(hl.plugin.clarity.maximize)
+    else
+        hl.dispatch(hl.dsp.exec_cmd("hyprctl clarity maximize"))
+    end
+end, { description = "Maximize window (resizable, keep Dock)" })
 
 -- ⌃ + ⌘ + Shift + F : True Fullscreen
 hl.bind("CTRL + " .. cmd .. " + SHIFT + F", hl.dsp.window.fullscreen({ mode = "fullscreen", action = "toggle" }), {

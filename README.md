@@ -56,8 +56,9 @@ The installer:
 4. Backs up existing configs, moves an old `hyprland.conf` aside (Hyprland
    prefers it over `hyprland.lua`), and deploys `~/.config/hypr` and
    `~/.config/quickshell/clarity-shell`.
-5. Builds `clarity-minimize.so` against the installed Hyprland headers and
-   installs it to `~/.local/lib/clarity-minimize.so`.
+5. Builds `clarity-wm.so` (native in-place `CWindow::setHidden` minimize,
+   resizable geometry maximize, and `hyprctl clarity` IPC) against the installed
+   Hyprland headers and installs it to `~/.local/lib/clarity-wm.so`.
 6. Enables NetworkManager, Bluetooth, UPower, power-profiles-daemon, PipeWire
    and WirePlumber; retires conflicting notification bars/daemons.
 7. Optionally sets up hyprbars via `hyprpm` (kitty title bar). This requires
@@ -150,7 +151,7 @@ started only if present.
 ## After installation
 
 - **Log out and back in.** The Lua config, `hyprpm` plugins and the
-  `clarity-minimize` plugin load at compositor start. A `hyprctl reload` picks
+  `clarity-wm` plugin load at compositor start. A `hyprctl reload` picks
   up most config changes but does not re-run the autostart block. If you ran
   with `--user-only`, restart any running `quickshell` instance so it picks up
   the new QML directory.
@@ -168,9 +169,9 @@ started only if present.
   `--with-nmcli-sudo` (adds a narrowed `ALL=(root) NOPASSWD` rule limited to
   those two binaries).
 - **Hyprland upgrades:** rebuild the plugin (`make -C
-  hypr/clarity-minimize-plugin && install -Dm755
-  hypr/clarity-minimize-plugin/clarity-minimize.so
-  ~/.local/lib/clarity-minimize.so`) after a Hyprland upgrade. The plugin
+  hypr/clarity-wm-plugin && install -Dm755
+  hypr/clarity-wm-plugin/clarity-wm.so
+  ~/.local/lib/clarity-wm.so`) after a Hyprland upgrade. The plugin
   refuses to load on an API-hash mismatch instead of crashing.
 
 Verify the shell:
@@ -218,7 +219,7 @@ install.sh                         Arch/Fedora installer
 hypr/hyprland.lua                  Hyprland 0.57 Lua configuration
 hypr/hyprlock.conf                 hyprlock fallback lockscreen
 hypr/scripts/touchpad-toggle.sh    model-independent touchpad toggle (Fn+F8)
-hypr/clarity-minimize-plugin/      CSD minimize → special:minimized plugin
+hypr/clarity-wm-plugin/            native minimize, resizable maximize & clarity IPC plugin
 quickshell/                        the entire Clarity Shell QML tree
 keyd/                              optional keyd configs (Arch only)
 system/99-ideapad-keyboard.rules   optional Lenovo Fn-key udev rule

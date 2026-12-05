@@ -782,31 +782,34 @@ check_qml_modules() {
 }
 
 # ---------------------------------------------------------------------------
-# optional plugin build
+# native clarity-wm plugin build
 # ---------------------------------------------------------------------------
-build_minimize_plugin() {
-    local src="$SCRIPT_DIR/hypr/clarity-minimize-plugin"
-    local out="$HOME/.local/lib/clarity-minimize.so"
+build_wm_plugin() {
+    local src="$SCRIPT_DIR/hypr/clarity-wm-plugin"
+    local out="$HOME/.local/lib/clarity-wm.so"
 
     if ! pkg-config --exists hyprland 2>/dev/null; then
-        warn "pkg-config cannot find Hyprland headers; skipping clarity-minimize."
+        warn "pkg-config cannot find Hyprland headers; skipping clarity-wm."
         warn "Arch: install 'hyprland'. Fedora: install 'hyprland-devel'."
         return
     fi
-    command -v make >/dev/null 2>&1 || { warn "make not found; skipping clarity-minimize."; return; }
+    command -v make >/dev/null 2>&1 || { warn "make not found; skipping clarity-wm."; return; }
 
-    log "Building clarity-minimize against $(pkg-config --modversion hyprland)."
+    log "Building clarity-wm against $(pkg-config --modversion hyprland)."
     if [[ "$DRY_RUN" == "true" ]]; then
         run make -C "$src" clean all
-        run install -Dm755 "$src/clarity-minimize.so" "$out"
+        run install -Dm755 "$src/clarity-wm.so" "$out"
         return
     fi
     if make -C "$src" clean all; then
-        install -Dm755 "$src/clarity-minimize.so" "$out"
+        install -Dm755 "$src/clarity-wm.so" "$out"
         log "Installed $out"
+        if [[ -f "$HOME/.local/lib/clarity-minimize.so" ]]; then
+            rm -f "$HOME/.local/lib/clarity-minimize.so"
+            log "Removed legacy ~/.local/lib/clarity-minimize.so (superseded by clarity-wm.so)."
+        fi
     else
-        warn "clarity-minimize failed to build; CSD minimize buttons stay unavailable."
-        warn "⌘M, the dock menu and hyprbars still minimize normally."
+        warn "clarity-wm failed to build; native hide-in-place minimize and resizable maximize stay unavailable."
     fi
 }
 
@@ -1226,28 +1229,28 @@ setup_hyprbars() {
 }
 
 # hyprpm ensures its own plugin load state by unloading plugins it does not
-# manage, which includes clarity-minimize. Reload it after hyprpm runs so CSD
-# minimize keeps working in the current session too.
-ensure_minimize_plugin_loaded() {
-    local out="$HOME/.local/lib/clarity-minimize.so"
+# manage, which includes clarity-wm. Reload it after hyprpm runs so native
+# minimize, resizable maximize, and `hyprctl clarity` keep working immediately.
+ensure_wm_plugin_loaded() {
+    local out="$HOME/.local/lib/clarity-wm.so"
     [[ -f "$out" ]] || return 0
     [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]] || return 0
     command -v hyprctl >/dev/null 2>&1 || return 0
 
     if [[ "$DRY_RUN" == "true" ]]; then
-        log "Would ensure clarity-minimize is loaded from $out"
+        log "Would ensure clarity-wm is loaded from $out"
         return 0
     fi
     if ! hyprland_matches_running; then
-        warn "Running Hyprland (${HYPR_RUNNING_VER:-unknown}) ABI/commit differs from installed Hyprland (${HYPR_DISK_VER:-unknown}); skipping hot-load of clarity-minimize."
+        warn "Running Hyprland (${HYPR_RUNNING_VER:-unknown}) ABI/commit differs from installed Hyprland (${HYPR_DISK_VER:-unknown}); skipping hot-load of clarity-wm."
         warn "Log out and back in to load the newly built plugin under Hyprland ${HYPR_DISK_VER:-new}."
         return 0
     fi
-    if hyprctl plugin list 2>/dev/null | grep -q 'clarity-minimize'; then
-        log "clarity-minimize is loaded."
+    if hyprctl plugin list 2>/dev/null | grep -q 'clarity-wm'; then
+        log "clarity-wm is loaded."
         return 0
     fi
-    log "Loading clarity-minimize from $out"
+    log "Loading clarity-wm from $out"
     try hyprctl plugin load "$out"
 }
 
@@ -1363,12 +1366,12 @@ main() {
         configure_nmcli_sudo
     fi
 
-    build_minimize_plugin
+    build_wm_plugin
     if [[ "$USER_ONLY" != "true" ]]; then
         enable_services
         retire_legacy_services
         setup_hyprbars
-        ensure_minimize_plugin_loaded
+        ensure_wm_plugin_loaded
         start_shell
     else
         log "User-only mode: services, udev, keyd, hyprbars and shell start skipped."
