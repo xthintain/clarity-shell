@@ -17,11 +17,14 @@ end
 local tpScript = (home ~= "") and (home .. "/.config/hypr/scripts/touchpad-toggle.sh") or nil
 
 -- --- Monitor ----------------------------------------------------------------
+-- Keep native 1x scaling by default: "auto" picks 1.5x fractional scaling on
+-- 15.6" 1080p laptops, shrinking logical space to 1280x720, enlarging the Dock,
+-- and blurring XWayland/Electron apps.
 hl.monitor({
     output = "",
     mode = "preferred",
     position = "auto",
-    scale = "auto",
+    scale = 1,
 })
 
 -- --- Autostart (true exec-once semantics via hyprland.start; won't re-run on reload) ---
