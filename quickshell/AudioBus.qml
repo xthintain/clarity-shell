@@ -109,4 +109,10 @@ Item {
             return;
         root._runSteps([["wpctl", "set-default", String(Math.floor(Number(id)))]]);
     }
+
+    function setDefaultSource(id) {
+        if (!root._validId(id))
+            return;
+        root._runSteps([["wpctl", "set-default", String(Math.floor(Number(id)))]]);
+    }
 }

@@ -28,8 +28,8 @@ namespace Clarity {
     struct STitlebarTheme {
         std::string mode        = "dark"; // "dark" | "light" | "warm"
         int         barHeight   = 28;
-        CHyprColor bgActive    = CHyprColor{0x14 / 255.0, 0x18 / 255.0, 0x22 / 255.0, 0.88};
-        CHyprColor bgInactive  = CHyprColor{0x14 / 255.0, 0x18 / 255.0, 0x22 / 255.0, 0.76};
+        CHyprColor  bgActive    = CHyprColor{0x18 / 255.0, 0x1d / 255.0, 0x28 / 255.0, 1.0};
+        CHyprColor  bgInactive  = CHyprColor{0x15 / 255.0, 0x19 / 255.0, 0x23 / 255.0, 0.96};
         CHyprColor textActive  = CHyprColor{0xe8 / 255.0, 0xee / 255.0, 0xf7 / 255.0, 0.96};
         CHyprColor textInact   = CHyprColor{0x9a / 255.0, 0xa4 / 255.0, 0xb2 / 255.0, 0.72};
         CHyprColor borderLine  = CHyprColor{1.0, 1.0, 1.0, 0.08};

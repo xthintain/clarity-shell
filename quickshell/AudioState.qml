@@ -98,7 +98,7 @@ Item {
     }
 
     // Physical / virtual output devices (default-sink candidates).
-    function sinks() {
+    readonly property var sinkList: {
         var out = [];
         var list = root._nodes();
         if (!list)
@@ -119,6 +119,42 @@ Item {
         return out;
     }
 
+    // Physical / virtual input devices (default-source candidates), excluding
+    // sink monitor streams.
+    readonly property var sourceList: {
+        var out = [];
+        var list = root._nodes();
+        if (!list)
+            return out;
+        var defId = root.source ? root.source.id : -1;
+        for (var i = 0; i < list.length; i++) {
+            var n = list[i];
+            if (!n || !n.audio)
+                continue;
+            if (n.isStream || n.isSink)
+                continue;
+            var mc = n.properties ? String(n.properties["media.class"] || "") : "";
+            if (mc !== "" && mc.indexOf("Audio/Source") !== 0)
+                continue;
+            if (n.name && /\.monitor$/.test(String(n.name)))
+                continue;
+            out.push({
+                id: n.id,
+                label: root.labelFor(n),
+                isDefault: n.id === defId
+            });
+        }
+        return out;
+    }
+
+    function sinks() {
+        return root.sinkList;
+    }
+
+    function sources() {
+        return root.sourceList;
+    }
+
     function snapshot() {
         return JSON.stringify({
             sink: root.sinkName,
@@ -128,7 +164,8 @@ Item {
             sourceVolume: root.sourceVolume,
             sourceMuted: root.sourceMuted,
             streams: root.streams().length,
-            sinks: root.sinks().length
+            sinks: root.sinkList.length,
+            sources: root.sourceList.length
         });
     }
 }

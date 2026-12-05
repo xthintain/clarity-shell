@@ -119,7 +119,10 @@ hl.config({
             size = 6,
             passes = 2,
             new_optimizations = true,
-            xray = true,
+            -- Keep xray off on regular windows to avoid Hyprland 0.57 stencil/blur
+            -- flicker on floating windows with titlebar decorations (layer-shell
+            -- glass panels still opt into xray via clarity-shell-glass below).
+            xray = false,
             vibrancy = 0.20,
             noise = 0.015,
             popups = false,

@@ -113,30 +113,51 @@ namespace Clarity {
         if (barGlobal.width <= 1.0 || barGlobal.height <= 1.0)
             return;
 
-        const float scale  = mon->m_scale;
-        const bool  active = Compat::isWindowActive(win);
+        const float scale    = mon->m_scale;
+        const bool  active   = Compat::isWindowActive(win);
+        // Use workspace/fade alpha instead of window opacity `a` (e.g. kitty's
+        // 0.88 opacity rule) so the titlebar stays cleanly opaque while open
+        // and never triggers Hyprland's semi-transparent blur/stencil flicker
+        // on partial damage frames, while still fading smoothly on open/close.
+        const float barAlpha = std::clamp(presentation.fadeAlpha * presentation.workspaceAlpha, 0.0f, 1.0f);
 
         CBox barLocal = barGlobal;
         barLocal.translate(-mon->m_position).scale(scale).round();
 
-        // Background bar with blur and subtle top rounding seamlessly joining window
+        // Solid macOS-style titlebar kept strictly inside `barLocal` (never
+        // extending into the client surface's boundingBox). Top rect provides
+        // rounded top corners; bottom half rect squares off the lower corners
+        // so the join with the terminal surface is seamless with zero notch.
+        const int    roundPx = std::min(static_cast<int>(std::lround(win->presentation().rounding() * scale)),
+                                        std::max(0, static_cast<int>(std::floor(barLocal.height * 0.5))));
+        const double halfH   = std::floor(barLocal.height * 0.5);
+
         CRectPassElement::SRectData bgData;
         bgData.box                   = barLocal;
         bgData.color                 = active ? g_state.theme.bgActive : g_state.theme.bgInactive;
-        bgData.color.a              *= a;
-        bgData.blur                  = true;
-        bgData.blurA                 = a;
-        bgData.round                 = static_cast<int>(std::lround(win->presentation().rounding() * scale));
+        bgData.color.a              *= barAlpha;
+        bgData.blur                  = false;
+        bgData.round                 = roundPx;
         bgData.roundingPower         = win->presentation().roundingPower();
         bgData.workspacePresentation = presentation;
         Render::IHyprRenderer::addPassElement(ctx, makeUnique<CRectPassElement>(bgData));
+
+        if (roundPx > 0 && barLocal.height > halfH) {
+            CRectPassElement::SRectData lowerBg;
+            lowerBg.box                   = CBox{barLocal.x, barLocal.y + halfH, barLocal.width, barLocal.height - halfH};
+            lowerBg.color                 = bgData.color;
+            lowerBg.blur                  = false;
+            lowerBg.round                 = 0;
+            lowerBg.workspacePresentation = presentation;
+            Render::IHyprRenderer::addPassElement(ctx, makeUnique<CRectPassElement>(lowerBg));
+        }
 
         // Subtle bottom hairline separator between titlebar and client surface
         const double sepH             = std::max(1.0, std::floor(static_cast<double>(scale)));
         CRectPassElement::SRectData sepData;
         sepData.box                   = CBox{barLocal.x, barLocal.y + barLocal.height - sepH, barLocal.width, sepH};
         sepData.color                 = g_state.theme.borderLine;
-        sepData.color.a              *= a;
+        sepData.color.a              *= barAlpha;
         sepData.workspacePresentation = presentation;
         Render::IHyprRenderer::addPassElement(ctx, makeUnique<CRectPassElement>(sepData));
 
@@ -158,7 +179,7 @@ namespace Clarity {
                 dot.color.g = std::min(1.0, dot.color.g + 0.10);
                 dot.color.b = std::min(1.0, dot.color.b + 0.10);
             }
-            dot.color.a              *= a;
+            dot.color.a              *= barAlpha;
             dot.round                 = std::max(2, static_cast<int>(std::lround(btn.height * 0.5)));
             dot.roundingPower         = 2.0f;
             dot.workspacePresentation = presentation;
@@ -178,7 +199,7 @@ namespace Clarity {
             CTexPassElement::SRenderData texData;
             texData.tex                   = m_titleTex;
             texData.box                   = CBox{tx, ty, tw, th};
-            texData.a                     = a;
+            texData.a                     = barAlpha;
             texData.workspacePresentation = presentation;
             Render::IHyprRenderer::addPassElement(ctx, makeUnique<CTexPassElement>(std::move(texData)));
         }
@@ -238,7 +259,8 @@ namespace Clarity {
 
             if (ev.state == WL_POINTER_BUTTON_STATE_PRESSED) {
                 m_pressedBtn = hit;
-                WM::focusWindow(win);
+                if (!Compat::isWindowActive(win))
+                    WM::focusWindow(win);
 
                 if (hit < 0) {
                     const auto now  = std::chrono::steady_clock::now();
@@ -273,7 +295,7 @@ namespace Clarity {
     }
 
     eDecorationLayer CClarityTitlebar::getDecorationLayer() {
-        return DECORATION_LAYER_OVER;
+        return DECORATION_LAYER_UNDER;
     }
 
     uint64_t CClarityTitlebar::getDecorationFlags() {
@@ -338,24 +360,24 @@ namespace Clarity {
         void setTheme(const std::string& mode) {
             if (mode == "light") {
                 g_state.theme.mode        = "light";
-                g_state.theme.bgActive    = CHyprColor{0xf4 / 255.0, 0xf6 / 255.0, 0xfa / 255.0, 0.92};
-                g_state.theme.bgInactive  = CHyprColor{0xeb / 255.0, 0xee / 255.0, 0xf4 / 255.0, 0.84};
+                g_state.theme.bgActive    = CHyprColor{0xf4 / 255.0, 0xf6 / 255.0, 0xfa / 255.0, 1.0};
+                g_state.theme.bgInactive  = CHyprColor{0xeb / 255.0, 0xee / 255.0, 0xf4 / 255.0, 0.96};
                 g_state.theme.textActive  = CHyprColor{0x18 / 255.0, 0x1e / 255.0, 0x29 / 255.0, 0.95};
                 g_state.theme.textInact   = CHyprColor{0x5a / 255.0, 0x64 / 255.0, 0x73 / 255.0, 0.72};
                 g_state.theme.borderLine  = CHyprColor{0.0, 0.0, 0.0, 0.08};
                 g_state.theme.btnInactive = CHyprColor{0xb0 / 255.0, 0xb8 / 255.0, 0xc4 / 255.0, 0.85};
             } else if (mode == "warm") {
                 g_state.theme.mode        = "warm";
-                g_state.theme.bgActive    = CHyprColor{0xfa / 255.0, 0xf3 / 255.0, 0xe6 / 255.0, 0.94};
-                g_state.theme.bgInactive  = CHyprColor{0xf2 / 255.0, 0xe8 / 255.0, 0xd8 / 255.0, 0.86};
+                g_state.theme.bgActive    = CHyprColor{0xfa / 255.0, 0xf3 / 255.0, 0xe6 / 255.0, 1.0};
+                g_state.theme.bgInactive  = CHyprColor{0xf2 / 255.0, 0xe8 / 255.0, 0xd8 / 255.0, 0.96};
                 g_state.theme.textActive  = CHyprColor{0x2a / 255.0, 0x21 / 255.0, 0x18 / 255.0, 0.96};
                 g_state.theme.textInact   = CHyprColor{0x7e / 255.0, 0x6c / 255.0, 0x59 / 255.0, 0.76};
                 g_state.theme.borderLine  = CHyprColor{0x2a / 255.0, 0x1a / 255.0, 0x08 / 255.0, 0.12};
                 g_state.theme.btnInactive = CHyprColor{0xc4 / 255.0, 0xb4 / 255.0, 0x9e / 255.0, 0.85};
             } else {
                 g_state.theme.mode        = "dark";
-                g_state.theme.bgActive    = CHyprColor{0x14 / 255.0, 0x18 / 255.0, 0x22 / 255.0, 0.88};
-                g_state.theme.bgInactive  = CHyprColor{0x14 / 255.0, 0x18 / 255.0, 0x22 / 255.0, 0.76};
+                g_state.theme.bgActive    = CHyprColor{0x18 / 255.0, 0x1d / 255.0, 0x28 / 255.0, 1.0};
+                g_state.theme.bgInactive  = CHyprColor{0x15 / 255.0, 0x19 / 255.0, 0x23 / 255.0, 0.96};
                 g_state.theme.textActive  = CHyprColor{0xe8 / 255.0, 0xee / 255.0, 0xf7 / 255.0, 0.96};
                 g_state.theme.textInact   = CHyprColor{0x9a / 255.0, 0xa4 / 255.0, 0xb2 / 255.0, 0.72};
                 g_state.theme.borderLine  = CHyprColor{1.0, 1.0, 1.0, 0.08};

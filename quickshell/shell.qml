@@ -462,7 +462,6 @@ ShellRoot {
     Notifications {}
     NotificationCenter {}
     Osd {}
-    MediaCard {}
     AudioPanel {}
     NetworkPanel {}
     PowerPanel {}

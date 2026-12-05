@@ -1045,12 +1045,31 @@ Item {
             AudioBus.setDefaultSink(nid);
         }
 
+        function setDefaultSource(id: string): void {
+            var nid = ipcRoot._parseStrictInt(id);
+            if (isNaN(nid) || nid <= 0)
+                return;
+            AudioBus.setDefaultSource(nid);
+        }
+
+        function listSinks(): string {
+            return JSON.stringify(AudioState.sinkList);
+        }
+
+        function listSources(): string {
+            return JSON.stringify(AudioState.sourceList);
+        }
+
         function streams(): string {
             return String(AudioState.streams().length);
         }
 
         function sinks(): string {
             return String(AudioState.sinks().length);
+        }
+
+        function sources(): string {
+            return String(AudioState.sources().length);
         }
 
         function toggle(): void {

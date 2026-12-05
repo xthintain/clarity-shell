@@ -18,11 +18,12 @@ PanelWindow {
     anchors { bottom: true; right: true }
     margins { bottom: 64; right: 16 }
     implicitWidth: 360
-    implicitHeight: 440
+    implicitHeight: Math.min(540, Math.max(360, bodyCol.implicitHeight + 92))
     color: "transparent"
 
     readonly property var streamNodes: AudioState.streamNodes
-    readonly property var sinkList: AudioState.sinks()
+    readonly property var sinkList: AudioState.sinkList
+    readonly property var sourceList: AudioState.sourceList
 
     function close() {
         ShellState.audioOpen = false;
@@ -79,154 +80,176 @@ PanelWindow {
 
             Rectangle { Layout.fillWidth: true; height: 1; color: Theme.separator }
 
-            Text {
-                Layout.fillWidth: true
-                visible: !AudioState.ready
-                text: "PipeWire not ready"
-                color: Theme.textMuted
-                font.pixelSize: Theme.fontMd
-            }
-
-            // ---- output ------------------------------------------------------
-            ColumnLayout {
-                Layout.fillWidth: true
-                spacing: Theme.spaceXs
-                visible: AudioState.ready
-
-                Text {
-                    Layout.fillWidth: true
-                    text: AudioState.sinkName
-                    color: Theme.textSecondary
-                    font.pixelSize: Theme.fontXs
-                    elide: Text.ElideRight
-                }
-
-                SliderRow {
-                    Layout.fillWidth: true
-                    label: "Output"
-                    iconSource: Theme.themedIcon("audio-volume-high-symbolic",
-                            "/usr/share/icons/Adwaita/symbolic/status/audio-volume-high-symbolic.svg")
-                    value: AudioState.sinkVolume
-                    muted: AudioState.sinkMuted
-                    onCommit: function (v) { AudioBus.setSinkVolume(v); }
-                }
-
-                ToggleRow {
-                    Layout.fillWidth: true
-                    label: "Mute output"
-                    checked: AudioState.sinkMuted
-                    onToggled: AudioBus.toggleSinkMute()
-                }
-            }
-
-            Rectangle { Layout.fillWidth: true; height: 1; color: Theme.separator }
-
-            // ---- input -------------------------------------------------------
-            ColumnLayout {
-                Layout.fillWidth: true
-                spacing: Theme.spaceXs
-                visible: AudioState.ready
-
-                Text {
-                    Layout.fillWidth: true
-                    text: AudioState.sourceName
-                    color: Theme.textSecondary
-                    font.pixelSize: Theme.fontXs
-                    elide: Text.ElideRight
-                }
-
-                SliderRow {
-                    Layout.fillWidth: true
-                    label: "Input"
-                    iconSource: Theme.themedIcon("audio-input-microphone-symbolic",
-                            "/usr/share/icons/Adwaita/symbolic/devices/audio-input-microphone-symbolic.svg")
-                    value: AudioState.sourceVolume
-                    muted: AudioState.sourceMuted
-                    onCommit: function (v) { AudioBus.setSourceVolume(v); }
-                }
-
-                ToggleRow {
-                    Layout.fillWidth: true
-                    label: "Mute input"
-                    checked: AudioState.sourceMuted
-                    onToggled: AudioBus.toggleSourceMute()
-                }
-            }
-
-            // ---- application streams -----------------------------------------
-            Rectangle {
-                Layout.fillWidth: true
-                height: 1
-                color: Theme.separator
-                visible: panel.streamNodes.length > 0
-            }
-
-            SectionHeader {
-                section: "Applications"
-                visible: panel.streamNodes.length > 0
-            }
-
             Flickable {
                 Layout.fillWidth: true
-                Layout.preferredHeight: Math.min(120, streamCol.implicitHeight)
-                visible: panel.streamNodes.length > 0
+                Layout.fillHeight: true
                 clip: true
                 contentWidth: width
-                contentHeight: streamCol.implicitHeight
+                contentHeight: bodyCol.implicitHeight
                 boundsBehavior: Flickable.StopAtBounds
 
                 ColumnLayout {
-                    id: streamCol
+                    id: bodyCol
                     width: parent.width
-                    spacing: Theme.spaceXs
+                    spacing: Theme.spaceMd
 
-                    Repeater {
-                        model: panel.streamNodes
+                    Text {
+                        Layout.fillWidth: true
+                        visible: !AudioState.ready
+                        text: "PipeWire not ready"
+                        color: Theme.textMuted
+                        font.pixelSize: Theme.fontMd
+                    }
+
+                    // ---- output ----------------------------------------------
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: Theme.spaceXs
+                        visible: AudioState.ready
+
+                        Text {
+                            Layout.fillWidth: true
+                            text: AudioState.sinkName
+                            color: Theme.textSecondary
+                            font.pixelSize: Theme.fontXs
+                            elide: Text.ElideRight
+                        }
 
                         SliderRow {
                             Layout.fillWidth: true
-                            label: AudioState.streamLabel(modelData)
-                            iconSource: Theme.themedIcon("audio-x-generic-symbolic",
-                                    "/usr/share/icons/Adwaita/symbolic/mimetypes/audio-x-generic-symbolic.svg")
-                            value: (modelData && modelData.audio) ? modelData.audio.volume : 0
-                            muted: (modelData && modelData.audio) ? (modelData.audio.muted === true) : false
-                            onCommit: function (v) {
-                                if (modelData)
-                                    AudioBus.setStreamVolume(modelData.id, v);
+                            label: "Output"
+                            iconSource: Theme.themedIcon("audio-volume-high-symbolic",
+                                    "/usr/share/icons/Adwaita/symbolic/status/audio-volume-high-symbolic.svg")
+                            value: AudioState.sinkVolume
+                            muted: AudioState.sinkMuted
+                            onCommit: function (v) { AudioBus.setSinkVolume(v); }
+                        }
+
+                        ToggleRow {
+                            Layout.fillWidth: true
+                            label: "Mute output"
+                            checked: AudioState.sinkMuted
+                            onToggled: AudioBus.toggleSinkMute()
+                        }
+                    }
+
+                    // ---- output devices --------------------------------------
+                    SectionHeader {
+                        section: "Output device"
+                        visible: AudioState.ready && panel.sinkList.length > 0
+                    }
+
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 2
+                        visible: AudioState.ready && panel.sinkList.length > 0
+
+                        Repeater {
+                            model: panel.sinkList
+
+                            ListRow {
+                                Layout.fillWidth: true
+                                rowHeight: 34
+                                title: modelData.label
+                                subtitle: modelData.isDefault ? "default" : ""
+                                selected: modelData.isDefault
+                                onClicked: AudioBus.setDefaultSink(modelData.id)
                             }
                         }
                     }
-                }
-            }
 
-            // ---- output devices ----------------------------------------------
-            Rectangle { Layout.fillWidth: true; height: 1; color: Theme.separator }
+                    Rectangle { Layout.fillWidth: true; height: 1; color: Theme.separator; visible: AudioState.ready }
 
-            SectionHeader { section: "Output device" }
+                    // ---- input -----------------------------------------------
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: Theme.spaceXs
+                        visible: AudioState.ready
 
-            Flickable {
-                Layout.fillWidth: true
-                Layout.preferredHeight: Math.min(136, sinkCol.implicitHeight)
-                clip: true
-                contentWidth: width
-                contentHeight: sinkCol.implicitHeight
-                boundsBehavior: Flickable.StopAtBounds
-
-                ColumnLayout {
-                    id: sinkCol
-                    width: parent.width
-                    spacing: 2
-
-                    Repeater {
-                        model: panel.sinkList
-
-                        ListRow {
+                        Text {
                             Layout.fillWidth: true
-                            rowHeight: 34
-                            title: modelData.label
-                            subtitle: modelData.isDefault ? "default" : ""
-                            selected: modelData.isDefault
-                            onClicked: AudioBus.setDefaultSink(modelData.id)
+                            text: AudioState.sourceName
+                            color: Theme.textSecondary
+                            font.pixelSize: Theme.fontXs
+                            elide: Text.ElideRight
+                        }
+
+                        SliderRow {
+                            Layout.fillWidth: true
+                            label: "Input"
+                            iconSource: Theme.themedIcon("audio-input-microphone-symbolic",
+                                    "/usr/share/icons/Adwaita/symbolic/devices/audio-input-microphone-symbolic.svg")
+                            value: AudioState.sourceVolume
+                            muted: AudioState.sourceMuted
+                            onCommit: function (v) { AudioBus.setSourceVolume(v); }
+                        }
+
+                        ToggleRow {
+                            Layout.fillWidth: true
+                            label: "Mute input"
+                            checked: AudioState.sourceMuted
+                            onToggled: AudioBus.toggleSourceMute()
+                        }
+                    }
+
+                    // ---- input devices ---------------------------------------
+                    SectionHeader {
+                        section: "Input device"
+                        visible: AudioState.ready && panel.sourceList.length > 0
+                    }
+
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 2
+                        visible: AudioState.ready && panel.sourceList.length > 0
+
+                        Repeater {
+                            model: panel.sourceList
+
+                            ListRow {
+                                Layout.fillWidth: true
+                                rowHeight: 34
+                                title: modelData.label
+                                subtitle: modelData.isDefault ? "default" : ""
+                                selected: modelData.isDefault
+                                onClicked: AudioBus.setDefaultSource(modelData.id)
+                            }
+                        }
+                    }
+
+                    // ---- application streams ---------------------------------
+                    Rectangle {
+                        Layout.fillWidth: true
+                        height: 1
+                        color: Theme.separator
+                        visible: panel.streamNodes.length > 0
+                    }
+
+                    SectionHeader {
+                        section: "Applications"
+                        visible: panel.streamNodes.length > 0
+                    }
+
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: Theme.spaceXs
+                        visible: panel.streamNodes.length > 0
+
+                        Repeater {
+                            model: panel.streamNodes
+
+                            SliderRow {
+                                Layout.fillWidth: true
+                                label: AudioState.streamLabel(modelData)
+                                iconSource: Theme.themedIcon("audio-x-generic-symbolic",
+                                        "/usr/share/icons/Adwaita/symbolic/mimetypes/audio-x-generic-symbolic.svg")
+                                value: (modelData && modelData.audio) ? modelData.audio.volume : 0
+                                muted: (modelData && modelData.audio) ? (modelData.audio.muted === true) : false
+                                onCommit: function (v) {
+                                    if (modelData)
+                                        AudioBus.setStreamVolume(modelData.id, v);
+                                }
+                            }
                         }
                     }
                 }

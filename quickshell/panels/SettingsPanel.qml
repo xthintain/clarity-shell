@@ -1024,6 +1024,15 @@ PanelWindow {
                                     width: parent ? parent.width : implicitWidth
                             spacing: Theme.spaceMd
 
+                            Text {
+                                Layout.fillWidth: true
+                                text: "输出"
+                                color: Theme.textMuted
+                                font.family: Theme.fontFamily
+                                font.pixelSize: Theme.fontSm
+                                font.weight: Font.Medium
+                            }
+
                             SettingsGroup {
                                 SettingsSlider {
                                     Layout.fillWidth: true
@@ -1032,16 +1041,109 @@ PanelWindow {
                                     value: AudioState.sinkVolume
                                     onMoved: function (v) { AudioBus.setSinkVolume(v) }
                                 }
-                            }
-
-                            SettingsGroup {
+                                Rectangle { Layout.fillWidth: true; height: 1; color: Theme.separator }
                                 SettingsRow {
                                     Layout.fillWidth: true
-                                    title: "静音"
-                                    subtitle: AudioState.sinkName
+                                    title: "输出静音"
+                                    subtitle: AudioState.sinkName || "无输出设备"
                                     hasSwitch: true
                                     switchOn: AudioState.sinkMuted
                                     onSwitchToggled: AudioBus.toggleSinkMute()
+                                }
+                            }
+
+                            SettingsGroup {
+                                visible: AudioState.sinkList.length > 0
+
+                                Repeater {
+                                    model: AudioState.sinkList
+
+                                    SettingsRow {
+                                        Layout.fillWidth: true
+                                        title: modelData.label
+                                        subtitle: modelData.isDefault ? "当前默认输出设备" : "点击切换为输出设备"
+                                        valueText: modelData.isDefault ? "✓ 已选" : ""
+                                        clickable: true
+                                        divider: index < AudioState.sinkList.length - 1
+                                        onClicked: AudioBus.setDefaultSink(modelData.id)
+                                    }
+                                }
+                            }
+
+                            Text {
+                                Layout.fillWidth: true
+                                Layout.topMargin: 4
+                                text: "输入"
+                                color: Theme.textMuted
+                                font.family: Theme.fontFamily
+                                font.pixelSize: Theme.fontSm
+                                font.weight: Font.Medium
+                            }
+
+                            SettingsGroup {
+                                SettingsSlider {
+                                    Layout.fillWidth: true
+                                    title: "输入音量"
+                                    valueLabel: Math.round(AudioState.sourceVolume * 100) + "%"
+                                    value: AudioState.sourceVolume
+                                    onMoved: function (v) { AudioBus.setSourceVolume(v) }
+                                }
+                                Rectangle { Layout.fillWidth: true; height: 1; color: Theme.separator }
+                                SettingsRow {
+                                    Layout.fillWidth: true
+                                    title: "麦克风静音"
+                                    subtitle: AudioState.sourceName || "无输入设备"
+                                    hasSwitch: true
+                                    switchOn: AudioState.sourceMuted
+                                    onSwitchToggled: AudioBus.toggleSourceMute()
+                                }
+                            }
+
+                            SettingsGroup {
+                                visible: AudioState.sourceList.length > 0
+
+                                Repeater {
+                                    model: AudioState.sourceList
+
+                                    SettingsRow {
+                                        Layout.fillWidth: true
+                                        title: modelData.label
+                                        subtitle: modelData.isDefault ? "当前默认输入设备" : "点击切换为输入设备"
+                                        valueText: modelData.isDefault ? "✓ 已选" : ""
+                                        clickable: true
+                                        divider: index < AudioState.sourceList.length - 1
+                                        onClicked: AudioBus.setDefaultSource(modelData.id)
+                                    }
+                                }
+                            }
+
+                            Text {
+                                Layout.fillWidth: true
+                                Layout.topMargin: 4
+                                visible: AudioState.streamNodes.length > 0
+                                text: "应用音量"
+                                color: Theme.textMuted
+                                font.family: Theme.fontFamily
+                                font.pixelSize: Theme.fontSm
+                                font.weight: Font.Medium
+                            }
+
+                            SettingsGroup {
+                                visible: AudioState.streamNodes.length > 0
+
+                                Repeater {
+                                    model: AudioState.streamNodes
+
+                                    SettingsSlider {
+                                        Layout.fillWidth: true
+                                        title: AudioState.streamLabel(modelData)
+                                        valueLabel: Math.round(((modelData && modelData.audio) ? modelData.audio.volume : 0) * 100) + "%"
+                                        value: (modelData && modelData.audio) ? modelData.audio.volume : 0
+                                        onMoved: function (v) {
+                                            if (modelData)
+                                                AudioBus.setStreamVolume(modelData.id, v);
+                                        }
+                                    }
                                 }
                             }
                                 }
