@@ -37,6 +37,7 @@ hl.monitor({
 hl.on("hyprland.start", function()
     local steps = {
         "dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE HYPRLAND_INSTANCE_SIGNATURE DISPLAY INPUT_METHOD XMODIFIERS QT_IM_MODULE GTK_IM_MODULE ELECTRON_OZONE_PLATFORM_HINT >/dev/null 2>&1 || true",
+        "gsettings set org.gnome.desktop.wm.preferences button-layout 'appmenu:minimize,maximize,close' >/dev/null 2>&1 || true",
         "hyprpm reload -n >/dev/null 2>&1 || true",
     }
     if home ~= "" then
@@ -341,8 +342,14 @@ hl.bind(cmd .. " + comma", hl.dsp.exec_cmd("qs -c clarity-shell ipc call setting
 -- ⌘ + N : Notification history center (Clarity Shell v4)
 hl.bind(cmd .. " + N", hl.dsp.exec_cmd("qs -c clarity-shell ipc call nc toggle"), { description = "Notification history" })
 
--- ⌘ + Q : Graceful Close (matches CSD ×)
-hl.bind(cmd .. " + Q", hl.dsp.window.close(), { description = "Close active window" })
+-- ⌘ + Q : Graceful Close — dismiss open Clarity Shell panel/overlay first
+-- (Settings, Finder, Launcher, Clipboard, Control Center, etc.), otherwise
+-- close the active application window (matches CSD ×).
+hl.bind(cmd .. " + Q", hl.dsp.exec_cmd(
+    "sh -c 'res=$(qs -c clarity-shell ipc call core closeActiveOverlay 2>/dev/null); "
+    .. "case \"$res\" in closed|locked) exit 0 ;; esac; "
+    .. "hyprctl dispatch \"hl.dsp.window.close()\"'"
+), { description = "Close active Clarity panel or window" })
 
 -- ⌘ + M : Minimize active window in place via clarity-wm (CWindow::setHidden),
 -- then bounce its Dock icon. Never moves the window to special:minimized.

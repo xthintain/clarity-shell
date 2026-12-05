@@ -40,7 +40,7 @@ namespace Clarity {
         SP<Render::ITexture>                  m_titleTex;
         std::string                           m_cachedTitle;
         bool                                  m_cachedActive    = false;
-        bool                                  m_cachedLightMode = false;
+        std::string                           m_cachedThemeMode;
         float                                 m_cachedScale     = 0.0f;
         int                                   m_cachedMaxW      = 0;
     };
@@ -50,7 +50,7 @@ namespace Clarity {
         void syncForWindow(const PHLWINDOW& win);
         void syncAll();
         void removeAll();
-        void setLightTheme(bool light);
+        void setTheme(const std::string& mode);
         void onWindowTitleChanged(const PHLWINDOW& win);
     } // namespace Titlebar
 

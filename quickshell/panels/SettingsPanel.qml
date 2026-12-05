@@ -353,6 +353,12 @@ PanelWindow {
             else
                 panel.close();
         }
+        Keys.onPressed: function (ev) {
+            if ((ev.modifiers & Qt.ControlModifier) && ev.key === Qt.Key_W) {
+                ev.accepted = true;
+                panel.close();
+            }
+        }
     }
 
     GlassPanel {
@@ -588,7 +594,7 @@ PanelWindow {
 
                             SettingsGroup {
                                 SettingsRow { Layout.fillWidth: true; title: "Clarity Shell"; subtitle: "桌面外壳 · Quickshell"; valueText: "v4.3"; divider: true }
-                                SettingsRow { Layout.fillWidth: true; title: "窗口管理"; subtitle: "自由重叠窗口 · 点击聚焦 · hyprbars 仅用于 kitty"; valueText: panel.hyprlandVersion }
+                                SettingsRow { Layout.fillWidth: true; title: "窗口管理"; subtitle: "自由重叠窗口 · 点击聚焦 · clarity-wm 原生引擎"; valueText: panel.hyprlandVersion }
                             }
 
                             SettingsGroup {
@@ -603,7 +609,10 @@ PanelWindow {
                                     subtitle: "重新载入 QML，设置保持不变"
                                     clickable: true
                                     chevron: true
-                                    onClicked: Quickshell.reload(false)
+                                    onClicked: {
+                                        ShellState.flushSettingsRequested();
+                                        Quickshell.reload(false);
+                                    }
                                 }
                             }
                                 }
@@ -672,7 +681,7 @@ PanelWindow {
 
                             Text {
                                 Layout.fillWidth: true
-                                text: "所有面板、Dock 和菜单会立即换色。kitty 标题栏不跟随这里，它跟随 kitty.conf。"
+                                text: "所有面板、Dock、菜单和 clarity-wm 原生标题栏会立即换色，并自动保存到 settings.json。"
                                 color: Theme.textMuted
                                 font.family: Theme.fontFamily
                                 font.pixelSize: Theme.fontXs
@@ -743,12 +752,17 @@ PanelWindow {
                                     model: ["dark", "light", "warm"]
 
                                     Rectangle {
+                                        readonly property bool active: Theme.variant === modelData
                                         Layout.fillWidth: true
                                         Layout.preferredHeight: 84
                                         radius: Theme.radiusCard
                                         color: Theme.palettes[modelData] ? Theme.palettes[modelData].glass : "transparent"
-                                        border.width: 1
-                                        border.color: Theme.palettes[modelData] ? Theme.palettes[modelData].border : Theme.border
+                                        border.width: active ? 2 : 1
+                                        border.color: active
+                                                      ? (Theme.palettes[modelData] ? Theme.palettes[modelData].accent : Theme.accent)
+                                                      : (cardHover.hovered ? Theme.borderHover
+                                                         : (Theme.palettes[modelData] ? Theme.palettes[modelData].border : Theme.border))
+                                        HoverHandler { id: cardHover }
 
                                         Column {
                                             anchors { left: parent.left; leftMargin: 12; verticalCenter: parent.verticalCenter }
@@ -778,8 +792,14 @@ PanelWindow {
                                             height: 14
                                             radius: 7
                                             color: Theme.palettes[modelData] ? Theme.palettes[modelData].accent : Theme.accent
-                                            border.width: Theme.variant === modelData ? 2 : 0
+                                            border.width: parent.active ? 2 : 0
                                             border.color: Theme.palettes[modelData] ? Theme.palettes[modelData].textPrimary : Theme.textPrimary
+                                        }
+
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: Theme.variant = modelData
                                         }
                                     }
                                 }

@@ -56,7 +56,7 @@ namespace Clarity::IPCBridge {
                     g_state.titlebarEnabled ? "true" : "false",
                     g_state.snapEnabled ? "true" : "false",
                     XWaylandDrag::isHooked() ? "true" : "false",
-                    g_state.theme.lightMode ? "light" : "dark")};
+                    g_state.theme.mode)};
             }
 
             if (sub == "windows")
@@ -152,8 +152,8 @@ namespace Clarity::IPCBridge {
 
             if (sub == "theme") {
                 if (tokens.size() < 3)
-                    return {g_state.theme.lightMode ? "light" : "dark"};
-                Titlebar::setLightTheme(tokens[2] == "light");
+                    return {g_state.theme.mode};
+                Titlebar::setTheme(tokens[2]);
                 return {"ok"};
             }
 

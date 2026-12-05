@@ -46,10 +46,12 @@ Item {
                 console.warn("Ipc core.reload refused while locked");
                 return;
             }
+            ShellState.flushSettingsRequested();
             Quickshell.reload(true);
         }
 
         function reloadSoft(): void {
+            ShellState.flushSettingsRequested();
             Quickshell.reload(false);
         }
 
@@ -59,7 +61,52 @@ Item {
                 console.warn("Ipc core.reloadHard refused while locked");
                 return;
             }
+            ShellState.flushSettingsRequested();
             Quickshell.reload(true);
+        }
+
+        // Closes the topmost open Clarity Shell layer-shell overlay or window
+        // (Settings, Finder, Launcher, Clipboard, Control Center, menus, etc.)
+        // so SUPER+Q closes Clarity UI before falling through to killactive.
+        function closeActiveOverlay(): string {
+            if (LockState.locked)
+                return "locked";
+            if (ScreenshotState.active) {
+                ScreenshotState.cancel();
+                return "closed";
+            }
+            if (SwitcherState.open) {
+                SwitcherState.closeSwitcher();
+                return "closed";
+            }
+            if (TrayMenuState.menuVisible || TrayMenuState.openItem !== null) {
+                TrayMenuState.closeMenu();
+                return "closed";
+            }
+            if (DockState.menuKey !== "") {
+                DockState.closeMenu();
+                return "closed";
+            }
+            if (ShellState.anyPopoverOpen) {
+                ShellState.controlCenterOpen = false;
+                ShellState.trayOpen = false;
+                ShellState.notificationCenterOpen = false;
+                ShellState.audioOpen = false;
+                ShellState.networkOpen = false;
+                ShellState.powerOpen = false;
+                ShellState.clipboardOpen = false;
+                ShellState.launcherOpen = false;
+                return "closed";
+            }
+            if (ShellState.settingsOpen) {
+                ShellState.settingsOpen = false;
+                return "closed";
+            }
+            if (ShellState.finderOpen) {
+                ShellState.finderOpen = false;
+                return "closed";
+            }
+            return "none";
         }
 
         function version(): string {

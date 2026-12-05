@@ -234,11 +234,14 @@ namespace Clarity::Snap {
 
         const int roundPx = static_cast<int>(std::lround(14.0 * mon->m_scale));
 
+        const bool isLight = (g_state.theme.mode == "light");
+        const bool isWarm  = (g_state.theme.mode == "warm");
+
         CRectPassElement::SRectData rectData;
         rectData.box           = localBox;
-        rectData.color         = g_state.theme.lightMode
-                                     ? CHyprColor{0x3b / 255.0, 0x82 / 255.0, 0xf6 / 255.0, 0.22}
-                                     : CHyprColor{0x5b / 255.0, 0x9b / 255.0, 0xf8 / 255.0, 0.24};
+        rectData.color         = isWarm  ? CHyprColor{0xc0 / 255.0, 0x56 / 255.0, 0x21 / 255.0, 0.22}
+                                 : isLight ? CHyprColor{0x3b / 255.0, 0x82 / 255.0, 0xf6 / 255.0, 0.22}
+                                           : CHyprColor{0x5b / 255.0, 0x9b / 255.0, 0xf8 / 255.0, 0.24};
         rectData.round         = roundPx;
         rectData.roundingPower = 3.0f;
         rectData.blur          = true;
@@ -249,8 +252,9 @@ namespace Clarity::Snap {
         CBorderPassElement::SBorderData borderData;
         borderData.box           = localBox;
         borderData.grad1         = Config::CGradientValueData(
-            g_state.theme.lightMode ? CHyprColor{0x25 / 255.0, 0x63 / 255.0, 0xeb / 255.0, 0.85}
-                                    : CHyprColor{0x74 / 255.0, 0xb0 / 255.0, 0xff / 255.0, 0.88});
+            isWarm  ? CHyprColor{0xc0 / 255.0, 0x56 / 255.0, 0x21 / 255.0, 0.88}
+            : isLight ? CHyprColor{0x25 / 255.0, 0x63 / 255.0, 0xeb / 255.0, 0.85}
+                      : CHyprColor{0x74 / 255.0, 0xb0 / 255.0, 0xff / 255.0, 0.88});
         borderData.borderSize    = std::max(2, static_cast<int>(std::lround(2.0 * mon->m_scale)));
         borderData.round         = roundPx;
         borderData.roundingPower = 3.0f;

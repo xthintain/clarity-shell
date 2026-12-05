@@ -81,7 +81,7 @@ namespace Clarity {
             return;
         }
         if (m_titleTex && m_cachedTitle == title && m_cachedActive == active &&
-            m_cachedLightMode == g_state.theme.lightMode && std::abs(m_cachedScale - scale) < 0.01f &&
+            m_cachedThemeMode == g_state.theme.mode && std::abs(m_cachedScale - scale) < 0.01f &&
             std::abs(m_cachedMaxW - maxW) < 8) {
             return;
         }
@@ -91,7 +91,7 @@ namespace Clarity {
         m_titleTex           = g_pHyprRenderer->renderText(title, col, pt, false, "Inter", maxW, 500);
         m_cachedTitle        = title;
         m_cachedActive       = active;
-        m_cachedLightMode    = g_state.theme.lightMode;
+        m_cachedThemeMode    = g_state.theme.mode;
         m_cachedScale        = scale;
         m_cachedMaxW         = maxW;
     }
@@ -335,16 +335,25 @@ namespace Clarity {
             }
         }
 
-        void setLightTheme(bool light) {
-            g_state.theme.lightMode = light;
-            if (light) {
+        void setTheme(const std::string& mode) {
+            if (mode == "light") {
+                g_state.theme.mode        = "light";
                 g_state.theme.bgActive    = CHyprColor{0xf4 / 255.0, 0xf6 / 255.0, 0xfa / 255.0, 0.92};
                 g_state.theme.bgInactive  = CHyprColor{0xeb / 255.0, 0xee / 255.0, 0xf4 / 255.0, 0.84};
                 g_state.theme.textActive  = CHyprColor{0x18 / 255.0, 0x1e / 255.0, 0x29 / 255.0, 0.95};
                 g_state.theme.textInact   = CHyprColor{0x5a / 255.0, 0x64 / 255.0, 0x73 / 255.0, 0.72};
                 g_state.theme.borderLine  = CHyprColor{0.0, 0.0, 0.0, 0.08};
                 g_state.theme.btnInactive = CHyprColor{0xb0 / 255.0, 0xb8 / 255.0, 0xc4 / 255.0, 0.85};
+            } else if (mode == "warm") {
+                g_state.theme.mode        = "warm";
+                g_state.theme.bgActive    = CHyprColor{0xfa / 255.0, 0xf3 / 255.0, 0xe6 / 255.0, 0.94};
+                g_state.theme.bgInactive  = CHyprColor{0xf2 / 255.0, 0xe8 / 255.0, 0xd8 / 255.0, 0.86};
+                g_state.theme.textActive  = CHyprColor{0x2a / 255.0, 0x21 / 255.0, 0x18 / 255.0, 0.96};
+                g_state.theme.textInact   = CHyprColor{0x7e / 255.0, 0x6c / 255.0, 0x59 / 255.0, 0.76};
+                g_state.theme.borderLine  = CHyprColor{0x2a / 255.0, 0x1a / 255.0, 0x08 / 255.0, 0.12};
+                g_state.theme.btnInactive = CHyprColor{0xc4 / 255.0, 0xb4 / 255.0, 0x9e / 255.0, 0.85};
             } else {
+                g_state.theme.mode        = "dark";
                 g_state.theme.bgActive    = CHyprColor{0x14 / 255.0, 0x18 / 255.0, 0x22 / 255.0, 0.88};
                 g_state.theme.bgInactive  = CHyprColor{0x14 / 255.0, 0x18 / 255.0, 0x22 / 255.0, 0.76};
                 g_state.theme.textActive  = CHyprColor{0xe8 / 255.0, 0xee / 255.0, 0xf7 / 255.0, 0.96};

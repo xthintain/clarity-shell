@@ -522,6 +522,7 @@ namespace Clarity::WM {
                 .lastMaximizeChangeAt = {},
             });
 
+        Compat::advertiseWmCapabilities(win);
         Titlebar::syncForWindow(win);
         return &it->second;
     }

@@ -877,6 +877,34 @@ deploy_hypr() {
     run chmod 755 "$HYPR_DIR/scripts/touchpad-toggle.sh"
 
     deploy_wallpaper
+    configure_csd_buttons
+}
+
+configure_csd_buttons() {
+    # Fedora/GNOME defaults org.gnome.desktop.wm.preferences button-layout to
+    # 'appmenu:close', hiding minimize/maximize CSD buttons in Wayland apps
+    # (Chrome, Electron, Firefox, GTK3/4). Ensure – □ × are always enabled.
+    local layout="appmenu:minimize,maximize,close"
+    if command -v gsettings >/dev/null 2>&1; then
+        try gsettings set org.gnome.desktop.wm.preferences button-layout "$layout"
+    fi
+    local ini
+    for ini in "$HOME/.config/gtk-3.0/settings.ini" "$HOME/.config/gtk-4.0/settings.ini"; do
+        if [[ "$DRY_RUN" == "true" ]]; then
+            printf '  [dry-run] ensure gtk-decoration-layout=%s in %s\n' "$layout" "$ini"
+            continue
+        fi
+        mkdir -p "$(dirname "$ini")"
+        if [[ ! -f "$ini" ]]; then
+            printf '[Settings]\ngtk-decoration-layout=%s\n' "$layout" > "$ini"
+        elif grep -q '^gtk-decoration-layout=' "$ini"; then
+            sed -i "s|^gtk-decoration-layout=.*|gtk-decoration-layout=$layout|" "$ini"
+        elif grep -q '^\[Settings\]' "$ini"; then
+            printf 'gtk-decoration-layout=%s\n' "$layout" >> "$ini"
+        else
+            printf '\n[Settings]\ngtk-decoration-layout=%s\n' "$layout" >> "$ini"
+        fi
+    done
 }
 
 deploy_wallpaper() {

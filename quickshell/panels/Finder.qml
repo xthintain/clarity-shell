@@ -466,6 +466,12 @@ PanelWindow {
         }
         Keys.onReturnPressed: finder.openSelected()
         Keys.onUpPressed: finder.goUp()
+        Keys.onPressed: function (ev) {
+            if ((ev.modifiers & Qt.ControlModifier) && ev.key === Qt.Key_W) {
+                ev.accepted = true;
+                finder.close();
+            }
+        }
     }
 
     GlassPanel {

@@ -120,7 +120,7 @@ ShellRoot {
 
     Timer {
         id: settingsSaveTimer
-        interval: 400
+        interval: 150
         repeat: false
         onTriggered: root.flushSettingsSave()
     }
@@ -143,15 +143,10 @@ ShellRoot {
         }
     }
 
-    function scheduleSettingsSave() {
-        if (root._restoringSettings || !root._diskLoaded)
-            return;
-        settingsSaveTimer.restart();
-    }
-
-    function flushSettingsSave() {
-        var payload = JSON.stringify({
+    function buildSettingsPayload() {
+        return JSON.stringify({
             themeVariant: Theme.variant,
+            dndEnabled: ShellState.dndEnabled,
             dockIconSize: ShellState.dockIconSize,
             toastCount: ShellState.toastCount,
             use24h: ShellState.use24h,
@@ -166,12 +161,41 @@ ShellRoot {
             hasCustomKeyRepeat: ShellState.hasCustomKeyRepeat,
             pinnedDockApps: ShellState.pinnedDockApps
         });
+    }
+
+    function scheduleSettingsSave() {
+        if (root._restoringSettings || !root._diskLoaded)
+            return;
+        settingsSaveTimer.restart();
+    }
+
+    function saveSettingsNow() {
+        if (root._restoringSettings || !root._diskLoaded)
+            return;
+        settingsSaveTimer.stop();
+        root.flushSettingsSave();
+    }
+
+    function flushSettingsSave() {
+        var payload = root.buildSettingsPayload();
         if (settingsWriter.running) {
             root._settingsSaveDirty = true;
             return;
         }
         root._pendingSettingsJson = payload;
         settingsWriter.running = true;
+    }
+
+    // Detached atomic write used right before a reload or teardown so a pending
+    // save cannot be aborted when the QML tree shuts down.
+    function flushSettingsDetached() {
+        if (!root._diskLoaded)
+            return;
+        settingsSaveTimer.stop();
+        var payload = root.buildSettingsPayload();
+        Quickshell.execDetached(["sh", "-c",
+            "mkdir -p \"$1\" && tmp=\"$2.tmp.$$\" && printf '%s\\n' \"$3\" > \"$tmp\" && mv -f \"$tmp\" \"$2\"",
+            "_", root.settingsDir, root.settingsPath, payload]);
     }
 
     function loadSettingsFromDisk(text) {
@@ -194,6 +218,8 @@ ShellRoot {
         root._restoringSettings = true;
         if (typeof data.themeVariant === "string" && Theme.palettes[data.themeVariant] !== undefined)
             Theme.variant = data.themeVariant;
+        if (typeof data.dndEnabled === "boolean")
+            ShellState.dndEnabled = data.dndEnabled;
         if (typeof data.dockIconSize === "number" && isFinite(data.dockIconSize))
             ShellState.dockIconSize = Math.max(20, Math.min(48, Math.round(data.dockIconSize)));
         if (typeof data.toastCount === "number" && isFinite(data.toastCount))
@@ -226,25 +252,27 @@ ShellRoot {
         root.applyWallpaper();
         if (ShellState.hasCustomKeyRepeat)
             root.applyKeyRepeat();
+        root.syncBarTheme();
     }
 
     Connections {
         target: Theme
-        function onVariantChanged() { root.scheduleSettingsSave(); }
+        function onVariantChanged() { root.saveSettingsNow(); }
     }
 
     Connections {
         target: ShellState
+        function onDndEnabledChanged()       { root.saveSettingsNow(); }
         function onDockIconSizeChanged()     { root.scheduleSettingsSave(); }
         function onToastCountChanged()       { root.scheduleSettingsSave(); }
-        function onUse24hChanged()           { root.scheduleSettingsSave(); }
-        function onUiFontChanged()           { root.scheduleSettingsSave(); }
-        function onMonoFontChanged()         { root.scheduleSettingsSave(); }
-        function onWallpaperPathChanged()    { root.scheduleSettingsSave(); }
-        function onFinderPathChanged()       { root.scheduleSettingsSave(); }
-        function onFinderViewChanged()       { root.scheduleSettingsSave(); }
-        function onFinderShowHiddenChanged() { root.scheduleSettingsSave(); }
-        function onPinnedDockAppsChanged()   { root.scheduleSettingsSave(); }
+        function onUse24hChanged()           { root.saveSettingsNow(); }
+        function onUiFontChanged()           { root.saveSettingsNow(); }
+        function onMonoFontChanged()         { root.saveSettingsNow(); }
+        function onWallpaperPathChanged()    { root.saveSettingsNow(); }
+        function onFinderPathChanged()       { root.saveSettingsNow(); }
+        function onFinderViewChanged()       { root.saveSettingsNow(); }
+        function onFinderShowHiddenChanged() { root.saveSettingsNow(); }
+        function onPinnedDockAppsChanged()   { root.saveSettingsNow(); }
         function onKeyRepeatRateChanged() {
             if (!root._restoringSettings && root._diskLoaded)
                 ShellState.hasCustomKeyRepeat = true;
@@ -254,6 +282,9 @@ ShellRoot {
             if (!root._restoringSettings && root._diskLoaded)
                 ShellState.hasCustomKeyRepeat = true;
             root.scheduleSettingsSave();
+        }
+        function onFlushSettingsRequested() {
+            root.flushSettingsDetached();
         }
     }
 
@@ -304,6 +335,11 @@ ShellRoot {
         root.applyWallpaper();
         if (ShellState.hasCustomKeyRepeat)
             root.applyKeyRepeat();
+        root.syncBarTheme();
+        // After a soft reload, re-sync persisted RAM state to disk in case a
+        // change happened right before reload and missed its timer.
+        if (isReload)
+            root.scheduleSettingsSave();
     }
 
     // Re-apply a wallpaper picked in Settings (hyprpaper IPC, every monitor).
@@ -374,13 +410,24 @@ ShellRoot {
 
     // ---- Native clarity-wm titlebar theme sync ------------------------------
     // clarity-wm draws native titlebars for non-CSD windows (kitty/foot/etc.);
-    // push dark/light mode whenever Clarity Shell's palette variant changes.
+    // push dark/light/warm mode whenever Clarity Shell's palette variant changes.
     function syncBarTheme() {
-        var mode = (Theme.variant === "light" || Theme.variant === "warm") ? "light" : "dark";
+        var mode = (Theme.variant === "light" || Theme.variant === "warm") ? Theme.variant : "dark";
         Quickshell.execDetached(["hyprctl", "clarity", "theme", mode]);
     }
 
-    Component.onCompleted: root.syncBarTheme()
+    Component.onCompleted: {
+        // Ensure settings.json finishes loading before startup side effects
+        // (such as DockState hydrating pinnedDockApps) can trigger a write.
+        if (!root._diskLoaded && !root._reloaded)
+            settingsFile.waitForJob();
+        root.syncBarTheme();
+    }
+
+    Component.onDestruction: {
+        if (settingsSaveTimer.running || root._settingsSaveDirty)
+            root.flushSettingsDetached();
+    }
 
     Connections {
         target: Theme

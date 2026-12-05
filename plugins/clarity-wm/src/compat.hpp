@@ -26,7 +26,15 @@
 #include <hyprland/src/output/Monitor.hpp>
 #include <hyprland/src/plugins/HookSystem.hpp>
 #include <hyprland/src/plugins/PluginAPI.hpp>
+#include <hyprland/protocols/xdg-shell.hpp>
+#include <hyprland/src/protocols/WaylandProtocol.hpp>
+#include <hyprland/src/protocols/types/SurfaceRole.hpp>
+// Expose CXDGToplevelResource::m_resource so clarity-wm can advertise
+// XDG_TOPLEVEL_WM_CAPABILITIES_MINIMIZE over xdg_shell v5+ (vanilla Hyprland
+// only sends MAXIMIZE + FULLSCREEN, causing Chrome/Electron/GTK4 to hide "–").
+#define private public
 #include <hyprland/src/protocols/XDGShell.hpp>
+#undef private
 #include <hyprland/src/protocols/core/Compositor.hpp>
 #include <hyprland/src/render/Context.hpp>
 #include <hyprland/src/render/Renderer.hpp>
@@ -211,6 +219,42 @@ namespace Clarity::Compat {
             return;
         if (auto& fc = Fullscreen::controller(); fc && fc->isFullscreen(win))
             fc->setFullscreenMode(win, Fullscreen::FSMODE_NONE, Fullscreen::FSMODE_NONE);
+    }
+
+    // Advertise full desktop wm_capabilities (including MINIMIZE) to Wayland
+    // xdg_shell v5+ clients so Chrome/Electron/Firefox/GTK4 render "– □ ×".
+    inline void advertiseWmCapabilities(const PHLWINDOW& win) {
+        if (!validWindow(win))
+            return;
+        auto surf = win->backend().surface();
+        if (!surf || !surf->m_role || surf->m_role->role() != SURFACE_ROLE_XDG_SHELL)
+            return;
+        auto* xdgRole = static_cast<CXDGSurfaceRole*>(surf->m_role.get());
+        auto  xdgSurf = xdgRole->m_xdgSurface.lock();
+        if (!xdgSurf)
+            return;
+        auto tl = xdgSurf->m_toplevel.lock();
+        if (!tl || !tl->good() || !tl->m_resource || !tl->m_resource->resource())
+            return;
+        if (tl->m_resource->version() < 5)
+            return;
+
+        wl_array caps;
+        wl_array_init(&caps);
+        auto push = [&caps](uint32_t cap) {
+            if (auto* p = static_cast<uint32_t*>(wl_array_add(&caps, sizeof(uint32_t))))
+                *p = cap;
+        };
+        push(XDG_TOPLEVEL_WM_CAPABILITIES_WINDOW_MENU);
+        push(XDG_TOPLEVEL_WM_CAPABILITIES_MAXIMIZE);
+        push(XDG_TOPLEVEL_WM_CAPABILITIES_FULLSCREEN);
+        push(XDG_TOPLEVEL_WM_CAPABILITIES_MINIMIZE);
+        tl->m_resource->sendWmCapabilities(&caps);
+        wl_array_release(&caps);
+
+        // Schedule a configure so already-mapped clients apply the updated
+        // capabilities immediately without requiring an app restart.
+        tl->setActive(isWindowActive(win));
     }
 
 } // namespace Clarity::Compat

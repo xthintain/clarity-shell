@@ -318,6 +318,7 @@ PanelWindow {
             // Divider between pinned apps and dynamic running desktop apps
             Rectangle {
                 visible: DockState.unpinnedRunningApps.length > 0
+                         || ShellState.settingsOpen || ShellState.finderOpen
                 width: 1; height: 20; color: Theme.separatorSoft
             }
 
@@ -481,6 +482,100 @@ PanelWindow {
                             font.pixelSize: 8
                             font.bold: true
                         }
+                    }
+                }
+            }
+
+            // Built-in Clarity Shell standalone windows (layer-shell surfaces
+            // like Settings and Finder do not appear in Hyprland toplevels, so
+            // surface them in the dynamic Dock zone while open).
+            Repeater {
+                model: [
+                    {
+                        key: "settings",
+                        label: "设置",
+                        iconName: "preferences-system-symbolic",
+                        fallback: "/usr/share/icons/Adwaita/symbolic/categories/preferences-system-symbolic.svg",
+                        badgeColor: "#636366"
+                    },
+                    {
+                        key: "finder",
+                        label: "访达",
+                        iconName: "folder-symbolic",
+                        fallback: "/usr/share/icons/Adwaita/symbolic/places/folder-symbolic.svg",
+                        badgeColor: "#0A84FF"
+                    }
+                ]
+
+                Item {
+                    id: shellWinSlot
+                    readonly property bool isOpen: modelData.key === "settings"
+                                                   ? ShellState.settingsOpen
+                                                   : ShellState.finderOpen
+                    visible: isOpen
+                    width: isOpen ? Theme.dockIcon : 0
+                    height: Theme.dockIcon
+
+                    Rectangle {
+                        anchors { fill: parent; margins: -3 }
+                        radius: Theme.radiusButton + 2
+                        color: Theme.accentGlow
+                        border.width: 1
+                        border.color: Theme.accentBorderSoft
+                    }
+
+                    Rectangle {
+                        anchors.fill: parent
+                        radius: Theme.radiusButton
+                        color: shellWinHover.hovered ? Theme.squircleHi : Theme.squircle
+                        border.width: 1
+                        border.color: shellWinHover.hovered ? Theme.borderHover : Theme.accentBorder
+                        y: shellWinHover.hovered && !shellWinArea.pressed ? Motion.hoverLift : 0
+                        scale: shellWinArea.pressed ? Motion.scalePress
+                               : (shellWinHover.hovered ? Motion.scaleHover : 1.0)
+
+                        Behavior on color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
+                        Behavior on border.color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
+                        Behavior on scale { NumberAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
+                        Behavior on y { NumberAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
+
+                        HoverHandler { id: shellWinHover }
+
+                        Rectangle {
+                            anchors.centerIn: parent
+                            width: Theme.dockIconImage
+                            height: Theme.dockIconImage
+                            radius: Math.max(5, Math.round(Theme.dockIconImage * 0.28))
+                            color: modelData.badgeColor
+
+                            TintedIcon {
+                                anchors { fill: parent; margins: Math.max(3, Math.round(Theme.dockIconImage * 0.18)) }
+                                tint: "#FFFFFF"
+                                source: Theme.themedIcon(modelData.iconName, modelData.fallback)
+                            }
+                        }
+
+                        MouseArea {
+                            id: shellWinArea
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                dock.dismissMenus();
+                                if (modelData.key === "settings")
+                                    ShellState.settingsOpen = false;
+                                else
+                                    ShellState.finderOpen = false;
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        anchors { horizontalCenter: parent.horizontalCenter; bottom: parent.bottom }
+                        anchors.bottomMargin: -5
+                        width: 14
+                        height: 3
+                        radius: 1.5
+                        color: Theme.accent
                     }
                 }
             }

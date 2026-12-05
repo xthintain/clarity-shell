@@ -45,6 +45,10 @@ QtObject {
     // JSON array of dock entries; "" = never customized (DockState defaults).
     property string pinnedDockApps: ""
 
+    // Emitted before an explicit shell reload so shell.qml flushes any debounced
+    // settings write to disk synchronously before the QML tree tears down.
+    signal flushSettingsRequested()
+
     // True whenever any dismissible overlay popover is visible (used by MenuCatcher).
     readonly property bool anyPopoverOpen:
         controlCenterOpen || trayOpen || notificationCenterOpen
