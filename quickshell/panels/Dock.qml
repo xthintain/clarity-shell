@@ -609,6 +609,7 @@ PanelWindow {
 
             // Overflow chevron — a visible chip, not a faint 12px glyph.
             Rectangle {
+                id: trayChevronBtn
                 width: 22; height: 18
                 radius: Theme.radiusSmall
                 visible: TrayState.hasOverflow
@@ -616,26 +617,121 @@ PanelWindow {
                        ? Theme.overlay1E : Theme.overlay0A
                 Behavior on color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
 
-                Image {
+                TintedIcon {
                     anchors.centerIn: parent
                     width: 14; height: 14
-                    sourceSize.width: 28; sourceSize.height: 28
-                    fillMode: Image.PreserveAspectFit
                     opacity: trayChevHover.hovered || ShellState.trayOpen ? 1.0 : 0.85
+                    tint: Theme.textPrimary
                     source: ShellState.trayOpen
                         ? Theme.themedIcon("pan-down-symbolic", "/usr/share/icons/Adwaita/symbolic/ui/pan-down-symbolic.svg")
                         : Theme.themedIcon("pan-up-symbolic",   "/usr/share/icons/Adwaita/symbolic/ui/pan-up-symbolic.svg")
+                }
+                function syncAnchor() {
+                    var p = trayChevronBtn.mapToItem(null, trayChevronBtn.width / 2, 0);
+                    TrayState.popupScreen = dock.screen;
+                    TrayState.popupAnchorX = dock.screenX + p.x;
+                }
+                Connections {
+                    target: ShellState
+                    function onTrayOpenChanged() {
+                        if (ShellState.trayOpen)
+                            trayChevronBtn.syncAnchor();
+                    }
                 }
                 HoverHandler { id: trayChevHover }
                 MouseArea {
                     anchors.fill: parent
                     anchors.margins: -4
                     cursorShape: Qt.PointingHandCursor
-                    onClicked: { dock.dismissMenus(); ShellState.toggleOnly("tray"); }
+                    onClicked: {
+                        dock.dismissMenus();
+                        trayChevronBtn.syncAnchor();
+                        ShellState.toggleOnly("tray");
+                    }
                 }
             }
 
-            // Live Control Center status pill (real NetState + AudioState + PowerState)
+            // Dedicated Task Manager quick-launch / focus button (activity pulse logo).
+            // Shows an active highlight while Clarity Monitor is running; clicking
+            // launches it or focuses/minimizes the running window.
+            Rectangle {
+                id: monitorPill
+                readonly property var monitorApp: ({
+                    name: "Monitor",
+                    appId: "io.clarity.Monitor",
+                    cmd: "clarity-monitor",
+                    match: ["io.clarity.monitor", "clarity-monitor"]
+                })
+                readonly property bool monitorRunning: DockState.isRunning(monitorApp)
+                readonly property bool monitorFocused: DockState.isFocused(monitorApp)
+
+                width: 32
+                height: 30
+                radius: Theme.radiusButton
+                color: monitorFocused ? Theme.accentSoft
+                       : (monitorHover.hovered ? Theme.overlay14 : Theme.glassFaint)
+                border.width: 1
+                border.color: monitorFocused ? Theme.accentBorder
+                              : (monitorHover.hovered ? Theme.border : "transparent")
+                Behavior on color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
+                Behavior on border.color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
+
+                HoverHandler { id: monitorHover }
+
+                Canvas {
+                    id: monitorPulseIcon
+                    anchors.centerIn: parent
+                    width: 18
+                    height: 14
+                    property color strokeColor: monitorPill.monitorFocused ? Theme.accent
+                                                : (monitorPill.monitorRunning ? Theme.success : Theme.textPrimary)
+                    onStrokeColorChanged: requestPaint()
+                    Component.onCompleted: requestPaint()
+                    onPaint: {
+                        var ctx = getContext("2d");
+                        ctx.clearRect(0, 0, width, height);
+                        ctx.strokeStyle = strokeColor;
+                        ctx.lineWidth = 1.8;
+                        ctx.lineCap = "round";
+                        ctx.lineJoin = "round";
+                        ctx.beginPath();
+                        ctx.moveTo(1.0, 8.2);
+                        ctx.lineTo(4.2, 8.2);
+                        ctx.lineTo(6.2, 3.6);
+                        ctx.lineTo(8.8, 12.2);
+                        ctx.lineTo(11.4, 1.8);
+                        ctx.lineTo(13.4, 8.2);
+                        ctx.lineTo(17.0, 8.2);
+                        ctx.stroke();
+                    }
+                }
+
+                // Subtle bottom dot when running
+                Rectangle {
+                    visible: monitorPill.monitorRunning
+                    anchors { horizontalCenter: parent.horizontalCenter; bottom: parent.bottom; bottomMargin: 2 }
+                    width: monitorPill.monitorFocused ? 10 : 4
+                    height: 2
+                    radius: 1
+                    color: monitorPill.monitorFocused ? Theme.accent : Theme.success
+                    Behavior on width { NumberAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
+                }
+
+                MouseArea {
+                    anchors.fill: parent
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: {
+                        dock.dismissMenus();
+                        ShellState.closeAll();
+                        if (monitorPill.monitorRunning)
+                            DockState.activateApp(monitorPill.monitorApp);
+                        else
+                            Quickshell.execDetached(["sh", "-c", "\"$HOME/.local/bin/clarity-monitor\" 2>/dev/null || clarity-monitor"]);
+                    }
+                }
+            }
+
+            // Live Control Center status pill (real NetState + AudioState)
             Rectangle {
                 implicitWidth: statusRow.implicitWidth + 20
                 height: 30; radius: Theme.radiusButton
@@ -653,40 +749,26 @@ PanelWindow {
                     anchors.centerIn: parent
                     spacing: Theme.spaceSm
 
-                    Image {
+                    TintedIcon {
                         anchors.verticalCenter: parent.verticalCenter
                         width: 14; height: 14
-                        sourceSize.width: 28; sourceSize.height: 28
-                        fillMode: Image.PreserveAspectFit
-                        smooth: true
-                        opacity: NetState.wifiEnabled ? 0.92 : 0.42
+                        opacity: NetState.wifiEnabled ? 0.92 : 0.50
+                        tint: Theme.textPrimary
                         source: Theme.themedIcon(
                             NetState.wifiConnected ? "network-wireless-signal-excellent-symbolic"
                                                    : "network-wireless-offline-symbolic",
                             "/usr/share/icons/Adwaita/symbolic/devices/network-wireless-symbolic.svg")
                     }
 
-                    Image {
+                    TintedIcon {
                         anchors.verticalCenter: parent.verticalCenter
                         width: 14; height: 14
-                        sourceSize.width: 28; sourceSize.height: 28
-                        fillMode: Image.PreserveAspectFit
-                        smooth: true
-                        opacity: AudioState.sinkMuted ? 0.45 : 0.92
+                        opacity: AudioState.sinkMuted ? 0.50 : 0.92
+                        tint: Theme.textPrimary
                         source: Theme.themedIcon(
                             AudioState.sinkMuted ? "audio-volume-muted-symbolic"
                                                  : "audio-volume-high-symbolic",
                             "/usr/share/icons/Adwaita/symbolic/status/audio-volume-high-symbolic.svg")
-                    }
-
-                    Text {
-                        visible: PowerState.isLaptop
-                        anchors.verticalCenter: parent.verticalCenter
-                        text: Math.round(PowerState.percentage * 100) + "%"
-                        color: PowerState.percentage < 0.2 ? Theme.warn : Theme.textSecondary
-                        font.family: Theme.monoFamily
-                        font.pixelSize: Theme.fontXs
-                        font.weight: Font.Medium
                     }
                 }
 
@@ -694,6 +776,131 @@ PanelWindow {
                     anchors.fill: parent
                     cursorShape: Qt.PointingHandCursor
                     onClicked: { dock.dismissMenus(); ShellState.toggleOnly("controlCenter"); }
+                }
+            }
+
+            // Dedicated live battery pill (visual gauge + charging state + percentage).
+            // Clicking toggles PowerPanel directly for power mode, time left, and brightness.
+            Rectangle {
+                id: batteryPill
+                visible: PowerState.isLaptop
+                readonly property real clampedPct: Math.max(0, Math.min(1, PowerState.percentage))
+                readonly property int pctInt: Math.round(clampedPct * 100)
+                readonly property bool isPlugged: PowerState.isCharging || PowerState.isFull || !PowerState.onBattery
+                readonly property bool isCritical: !PowerState.isCharging && clampedPct <= 0.15
+                readonly property bool isLow: !PowerState.isCharging && !isCritical && clampedPct <= 0.25
+                readonly property color gaugeColor: isCritical ? Theme.danger
+                                                    : (isLow ? Theme.warn
+                                                       : (isPlugged ? Theme.success : Theme.textPrimary))
+                readonly property color frameColor: isCritical ? Theme.danger
+                                                    : (isLow ? Theme.warn
+                                                       : (PowerState.isCharging ? Theme.success : Theme.textSecondary))
+
+                implicitWidth: batteryRow.implicitWidth + 18
+                height: 30
+                radius: Theme.radiusButton
+                color: ShellState.powerOpen ? Theme.overlay1E
+                       : (batteryHover.hovered ? Theme.overlay14
+                          : (isCritical ? Theme.dangerTint : Theme.glassFaint))
+                border.width: 1
+                border.color: ShellState.powerOpen ? Theme.borderStrong
+                              : (isCritical ? Theme.dangerBorder
+                                 : (PowerState.isCharging ? Theme.successBorder
+                                    : (batteryHover.hovered ? Theme.border : "transparent")))
+
+                Behavior on color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
+                Behavior on border.color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
+
+                HoverHandler { id: batteryHover }
+
+                Row {
+                    id: batteryRow
+                    anchors.centerIn: parent
+                    spacing: 6
+
+                    // Precision vector battery body + positive terminal nub
+                    Row {
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: 1.5
+
+                        Rectangle {
+                            id: batteryBody
+                            width: 24
+                            height: 12
+                            radius: 3.5
+                            color: "transparent"
+                            border.width: 1.5
+                            border.color: batteryPill.frameColor
+
+                            Behavior on border.color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
+
+                            Rectangle {
+                                anchors { left: parent.left; top: parent.top; bottom: parent.bottom; margins: 2.5 }
+                                width: Math.max(2, Math.round((parent.width - 5) * batteryPill.clampedPct))
+                                radius: 1.5
+                                color: batteryPill.gaugeColor
+
+                                Behavior on width { NumberAnimation { duration: Motion.animMed; easing.type: Motion.easeType } }
+                                Behavior on color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
+                            }
+                        }
+
+                        Rectangle {
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: 2
+                            height: 5
+                            radius: 1
+                            color: batteryPill.frameColor
+                            opacity: 0.85
+
+                            Behavior on color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
+                        }
+                    }
+
+                    // Crisp vector charging bolt (only visible while actively charging)
+                    Canvas {
+                        id: chargeBolt
+                        visible: PowerState.isCharging
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 7
+                        height: 11
+                        property color boltColor: Theme.success
+                        onBoltColorChanged: requestPaint()
+                        onVisibleChanged: if (visible) requestPaint()
+                        onPaint: {
+                            var ctx = getContext("2d");
+                            ctx.clearRect(0, 0, width, height);
+                            ctx.fillStyle = boltColor;
+                            ctx.beginPath();
+                            ctx.moveTo(4.6, 0.2);
+                            ctx.lineTo(0.4, 6.0);
+                            ctx.lineTo(3.4, 6.0);
+                            ctx.lineTo(2.4, 10.8);
+                            ctx.lineTo(6.6, 4.8);
+                            ctx.lineTo(3.6, 4.8);
+                            ctx.closePath();
+                            ctx.fill();
+                        }
+                    }
+
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: batteryPill.pctInt + "%"
+                        color: batteryPill.isCritical ? Theme.danger
+                               : (batteryPill.isLow ? Theme.warn
+                                  : (PowerState.isCharging ? Theme.success : Theme.textPrimary))
+                        font.family: Theme.monoFamily
+                        font.pixelSize: Theme.fontSm
+                        font.weight: Font.Medium
+
+                        Behavior on color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
+                    }
+                }
+
+                MouseArea {
+                    anchors.fill: parent
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: { dock.dismissMenus(); ShellState.toggleOnly("power"); }
                 }
             }
 

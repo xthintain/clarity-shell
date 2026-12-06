@@ -100,15 +100,13 @@ Item {
         }
 
         // Left-end embedded icon inside the pill
-        Image {
+        TintedIcon {
             anchors { left: parent.left; leftMargin: 7; verticalCenter: parent.verticalCenter }
             width: 13; height: 13
-            sourceSize.width: 26; sourceSize.height: 26
-            fillMode: Image.PreserveAspectFit
-            smooth: true
             visible: root.iconSource !== ""
-            opacity: root.muted ? 0.55 : 0.92
+            opacity: root.muted ? 0.55 : 0.94
             source: root.iconSource
+            tint: Theme.white
         }
 
         // Floating tactile knob at right edge of fillBar

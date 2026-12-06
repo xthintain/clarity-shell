@@ -14,6 +14,12 @@ Item {
     // How many icons fit inline in the dock before collapsing into the popup.
     readonly property int inlineLimit: 5
 
+    // Screen-space X center & screen of the Dock's overflow chevron button so
+    // TrayPopup aligns directly above the chevron instead of floating at screen right.
+    property real popupAnchorX: 0
+    property var popupScreen: null
+    property string hoveredLabel: ""
+
     readonly property var allItems: {
         if (!SystemTray.items)
             return [];
@@ -55,8 +61,27 @@ Item {
         "magpie": "magpie",
         "snipaste": "Snipaste",
         "fcitx": "fcitx",
-        "input method": "input-keyboard-symbolic",
-        "vicinae": "vicinae"
+        "fcitx-rime": "fcitx-rime",
+        "input method": "input-keyboard",
+        "输入法": "fcitx",
+        "vicinae": "vicinae",
+        "nm-applet": "nm-device-wired",
+        "blueman": "blueman-tray"
+    })
+
+    // Direct scalable SVG fallbacks for common Linux tray icons whose theme
+    // names sometimes miss in Adwaita (which causes Quickshell's image://icon/
+    // provider to render a magenta/black missing-texture checkerboard) or resolve
+    // to blurry 16px bitmaps.
+    readonly property var svgFallbacks: ({
+        "input-keyboard-symbolic": "file:///usr/share/icons/Adwaita/scalable/devices/input-keyboard.svg",
+        "input-keyboard":          "file:///usr/share/icons/Adwaita/scalable/devices/input-keyboard.svg",
+        "fcitx-rime":              "file:///usr/share/icons/hicolor/scalable/apps/fcitx-rime.svg",
+        "fcitx":                   "file:///usr/share/icons/hicolor/scalable/apps/fcitx.svg",
+        "fcitx-kbd":               "file:///usr/share/icons/Adwaita/scalable/devices/input-keyboard.svg",
+        "nm-device-wired":         "file:///usr/share/icons/hicolor/scalable/apps/nm-device-wired.svg",
+        "blueman-tray":            "file:///usr/share/icons/hicolor/scalable/status/blueman-tray.svg",
+        "blueman":                 "file:///usr/share/icons/hicolor/scalable/status/blueman-tray.svg"
     })
 
     function _mapped(item) {
@@ -81,31 +106,49 @@ Item {
         return "";
     }
 
+    function _resolveName(name) {
+        var n = String(name || "").trim();
+        if (n === "")
+            return "";
+        var low = n.toLowerCase();
+        // Prefer crisp scalable SVG when we know a theme ships blurry 16px PNG
+        // or misses the symbolic variant in Adwaita.
+        if (root.svgFallbacks[low] !== undefined)
+            return root.svgFallbacks[low];
+        var p = Quickshell.iconPath(n, true);
+        if (p !== "")
+            return p;
+        var ps = Quickshell.iconPath(n + "-symbolic", true);
+        if (ps !== "")
+            return ps;
+        return "";
+    }
+
     function iconFor(item) {
         if (!item)
             return "";
 
         var ic = String(item.icon || "");
-        // 1) Already a URL (theme icon or IconPixmap passthrough): use as-is.
-        if (ic.indexOf("://") !== -1)
+        // 1) Pixmap or explicit file-path URL (image://qspixmap/... or
+        //    image://icon//abs/path.png?path=...): pass straight through.
+        if (ic.indexOf("image://qspixmap/") === 0
+                || ic.indexOf("file://") === 0
+                || ic.indexOf("image://icon//") === 0
+                || (ic.indexOf("://") !== -1 && ic.indexOf("image://icon/") !== 0))
             return ic;
 
-        // 2) Bare icon name -> theme lookup, symbolic variant, then item id.
-        var cands = [ic, ic + "-symbolic", String(item.id || "")];
-        for (var i = 0; i < cands.length; i++) {
-            if (cands[i] === "")
-                continue;
-            var p = Quickshell.iconPath(cands[i], true);
-            if (p !== "")
-                return p;
-        }
+        // 2) Theme-name URL ("image://icon/<name>"): strip prefix and verify it
+        //    actually resolves so missing names never draw a magenta checkerboard.
+        var bare = ic.indexOf("image://icon/") === 0 ? ic.slice("image://icon/".length) : ic;
+        var qIdx = bare.indexOf("?");
+        if (qIdx >= 0)
+            bare = bare.slice(0, qIdx);
 
-        // 3) App-class mapping (covers IconPixmap-only items with no theme name).
-        var mapped = root._mapped(item);
-        if (mapped !== "") {
-            var mp = Quickshell.iconPath(mapped, true);
-            if (mp !== "")
-                return mp;
+        var cands = [bare, String(item.id || ""), root._mapped(item)];
+        for (var i = 0; i < cands.length; i++) {
+            var r = root._resolveName(cands[i]);
+            if (r !== "")
+                return r;
         }
         return "";
     }

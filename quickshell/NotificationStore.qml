@@ -24,19 +24,32 @@ Item {
     // Critical notifications never auto-expire.
 
     // ---- state --------------------------------------------------------------
-    // Each toast entry: { ntf: <Notification>, count: <int>, stamp: <ms> }
+    // Each toast entry: { id: <int>, ntf: <Notification>, count: <int>, stamp: <ms> }
     // NOTE: do not declare `signal toastsChanged()` — `property var toasts`
     // already generates it and redeclaring is an illegal override.
     property var toasts: []
+    property var _closedBound: ({})
+
+    // Live (non-destroyed) toasts only: guards against QML nulling out a
+    // destroyed Notification QObject if a client closes it via D-Bus.
+    readonly property var _liveToasts: {
+        var out = [];
+        for (var i = 0; i < root.toasts.length; i++) {
+            var e = root.toasts[i];
+            if (e && e.ntf)
+                out.push(e);
+        }
+        return out;
+    }
 
     // How many queued toasts are folded behind the "+N more" chip. Reactive so
     // changing maxToasts (Settings -> toastCount) updates it immediately.
-    readonly property int overflowCount: Math.max(0, root.toasts.length - root.maxToasts)
+    readonly property int overflowCount: Math.max(0, root._liveToasts.length - root.maxToasts)
 
     // The first `maxToasts` entries, i.e. what the stack actually draws.
-    readonly property var visibleToasts: root.toasts.length > root.maxToasts
-                                         ? root.toasts.slice(0, root.maxToasts)
-                                         : root.toasts
+    readonly property var visibleToasts: root._liveToasts.length > root.maxToasts
+                                         ? root._liveToasts.slice(0, root.maxToasts)
+                                         : root._liveToasts
 
     // Persisted history, newest first. Each entry:
     //   { key, id, appName, appIcon, summary, body, urgency, time, live }
@@ -221,14 +234,90 @@ Item {
         root._persist();
     }
 
+    function _onNotificationClosed(closedId) {
+        delete root._closedBound[closedId];
+
+        var nextToasts = [];
+        var toastChanged = false;
+        for (var i = 0; i < root.toasts.length; i++) {
+            var e = root.toasts[i];
+            if (!e || !e.ntf || e.id === closedId || e.ntf.id === closedId) {
+                toastChanged = true;
+                continue;
+            }
+            nextToasts.push(e);
+        }
+        if (toastChanged)
+            root.toasts = nextToasts;
+
+        if (root.lockedQueue.length > 0) {
+            var nextLocked = [];
+            var lockedChanged = false;
+            for (var k = 0; k < root.lockedQueue.length; k++) {
+                var ln = root.lockedQueue[k];
+                if (!ln || ln.id === closedId) {
+                    lockedChanged = true;
+                    continue;
+                }
+                nextLocked.push(ln);
+            }
+            if (lockedChanged)
+                root.lockedQueue = nextLocked;
+        }
+
+        // Keep history text intact in Notification Center, just clear the dead live handle.
+        var histChanged = false;
+        var nextHist = root.history.slice();
+        for (var j = 0; j < nextHist.length; j++) {
+            var h = nextHist[j];
+            if (h && h.id === closedId && h.live) {
+                nextHist[j] = {
+                    key: h.key,
+                    id: h.id,
+                    appName: h.appName,
+                    appIcon: h.appIcon,
+                    summary: h.summary,
+                    body: h.body,
+                    urgency: h.urgency,
+                    time: h.time,
+                    live: null
+                };
+                histChanged = true;
+            }
+        }
+        if (histChanged)
+            root.history = nextHist;
+    }
+
+    function _watchClosed(ntf) {
+        if (!ntf || ntf.id === undefined)
+            return;
+        var nid = ntf.id;
+        if (root._closedBound[nid])
+            return;
+        root._closedBound[nid] = true;
+        try {
+            ntf.closed.connect(function () {
+                root._onNotificationClosed(nid);
+            });
+        } catch (e) {}
+    }
+
     // Called from the server's onNotification handler.
     function add(ntf) {
         if (!ntf)
             return;
 
+        // Ignore completely empty ghost notifications with no text at all.
+        if (String(ntf.summary || "").trim() === ""
+                && String(ntf.body || "").trim() === ""
+                && String(ntf.appName || "").trim() === "")
+            return;
+
         // Keep the object alive past the signal handler, otherwise the card's
         // close button would dereference a destroyed QObject.
         ntf.tracked = true;
+        root._watchClosed(ntf);
 
         root._pushHistory(ntf);
 
@@ -246,14 +335,18 @@ Item {
         if (ShellState.dndEnabled)
             return;
 
-        var list = root.toasts.slice();
+        var list = [];
+        for (var p = 0; p < root.toasts.length; p++) {
+            if (root.toasts[p] && root.toasts[p].ntf)
+                list.push(root.toasts[p]);
+        }
 
         // A re-emit of a tracked notification (keepOnReload on soft reload):
         // same id anywhere in the queue -> bump the stamp, never add a card.
         for (var i = list.length - 1; i >= 0; i--) {
             var e = list[i];
             if (e && e.ntf && e.ntf.id === ntf.id) {
-                list[i] = { ntf: e.ntf, count: e.count, stamp: Date.now() };
+                list[i] = { id: ntf.id, ntf: e.ntf, count: e.count, stamp: Date.now() };
                 root.toasts = list;
                 return;
             }
@@ -265,12 +358,12 @@ Item {
         // notification because it remains live in history.
         var tail = list.length > 0 ? list[list.length - 1] : null;
         if (tail && tail.ntf && root._sameSource(tail.ntf, ntf)) {
-            list[list.length - 1] = { ntf: ntf, count: tail.count + 1, stamp: Date.now() };
+            list[list.length - 1] = { id: ntf.id, ntf: ntf, count: tail.count + 1, stamp: Date.now() };
             root.toasts = list;
             return;
         }
 
-        list.push({ ntf: ntf, count: 1, stamp: Date.now() });
+        list.push({ id: ntf.id, ntf: ntf, count: 1, stamp: Date.now() });
 
         // Over the visible limit: the extra cards are NOT dismissed. They stay
         // tracked (so the history panel still reaches them) and are collapsed
@@ -365,41 +458,54 @@ Item {
 
     // ---- toast operations ---------------------------------------------------
     function remove(id) {
-        var list = root.toasts.slice();
-        for (var i = 0; i < list.length; i++) {
-            if (list[i].ntf && list[i].ntf.id === id) {
-                root._dismiss(list[i].ntf);
-                list.splice(i, 1);
-                break;
+        var next = [];
+        var dismissed = [];
+        for (var i = 0; i < root.toasts.length; i++) {
+            var item = root.toasts[i];
+            if (!item || !item.ntf)
+                continue;
+            if (item.id === id || item.ntf.id === id) {
+                dismissed.push(item.ntf);
+                continue;
             }
+            next.push(item);
         }
-        root.toasts = list;
+        // Mutate toasts BEFORE calling ntf.dismiss() so the synchronous
+        // ntf.closed signal cannot re-enter remove() or see stale entries.
+        root.toasts = next;
+        for (var j = 0; j < dismissed.length; j++)
+            root._dismiss(dismissed[j]);
     }
 
     function dismissLast() {
         if (root.toasts.length === 0)
             return;
-        root.remove(root.toasts[root.toasts.length - 1].ntf.id);
+        var last = root.toasts[root.toasts.length - 1];
+        var lastId = last ? (last.id !== undefined ? last.id : (last.ntf ? last.ntf.id : -1)) : -1;
+        root.remove(lastId);
     }
 
     function clear() {
-        for (var i = 0; i < root.toasts.length; i++)
-            root._dismiss(root.toasts[i].ntf);
+        var prev = root.toasts;
         root.toasts = [];
+        for (var i = 0; i < prev.length; i++)
+            root._dismiss(prev[i] ? prev[i].ntf : null);
     }
 
     // ---- history operations -------------------------------------------------
     function dismissEntry(key) {
         var h = root.history.slice();
+        var live = null;
         for (var i = 0; i < h.length; i++) {
             if (h[i] && h[i].key === key) {
-                root._dismiss(h[i].live);
+                live = h[i].live;
                 h.splice(i, 1);
                 break;
             }
         }
         root.history = h;
         root._persist();
+        root._dismiss(live);
     }
 
     function replyTo(key, text) {
@@ -414,11 +520,12 @@ Item {
     }
 
     function clearHistory() {
-        for (var i = 0; i < root.history.length; i++)
-            root._dismiss(root.history[i].live);
+        var prev = root.history;
         root.history = [];
         root.unreadCount = 0;
         root._persist();
+        for (var i = 0; i < prev.length; i++)
+            root._dismiss(prev[i] ? prev[i].live : null);
     }
 
     function markRead() {

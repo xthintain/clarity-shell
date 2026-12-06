@@ -698,8 +698,8 @@ Item {
             if (t === "")
                 return;
 
-            if (kind === "brightness") {
-                // brightnessctl -c backlight -m info -> intel_backlight,backlight,15360,100%,15360
+            if (kind === "brightness" || kind === "kbd") {
+                // brightnessctl -m info -> device,class,cur,pct%,max
                 var parts = t.split(",");
                 var pct = NaN;
                 for (var i = 0; i < parts.length; i++) {
@@ -713,7 +713,26 @@ Item {
                 }
                 if (isNaN(pct) || !isFinite(pct) || pct < 0 || pct > 100)
                     return;
-                OsdState.show("brightness", pct / 100.0, "Brightness", false);
+                if (kind === "kbd")
+                    OsdState.show("kbd", pct / 100.0, "Keyboard Light", pct <= 0, pct <= 0 ? "OFF" : (Math.round(pct) + "%"));
+                else
+                    OsdState.show("brightness", pct / 100.0, "Brightness", false);
+                return;
+            }
+
+            if (kind === "rfkill") {
+                var blocked = (t === "blocked");
+                OsdState.show("rfkill", blocked ? 0.0 : 1.0,
+                    blocked ? "Airplane Mode" : "Wireless Enabled",
+                    blocked, blocked ? "ON" : "OFF");
+                return;
+            }
+
+            if (kind === "camera") {
+                var off = (t === "off");
+                OsdState.show("camera", off ? 0.0 : 1.0,
+                    off ? "Camera Disabled" : "Camera Enabled",
+                    off, off ? "OFF" : "ON");
                 return;
             }
 
@@ -774,6 +793,37 @@ Item {
         function brightnessDown(): void {
             osdRunner.run("brightness",
                 "brightnessctl -c backlight -n 1 set 5%- >/dev/null 2>&1 && brightnessctl -c backlight -m info");
+        }
+
+        function kbdBrightnessUp(): void {
+            osdRunner.run("kbd",
+                "brightnessctl -d '*::kbd_backlight' set +1 >/dev/null 2>&1 && brightnessctl -d '*::kbd_backlight' -m info");
+        }
+
+        function kbdBrightnessDown(): void {
+            osdRunner.run("kbd",
+                "brightnessctl -d '*::kbd_backlight' set 1- >/dev/null 2>&1 && brightnessctl -d '*::kbd_backlight' -m info");
+        }
+
+        function kbdBrightnessToggle(): void {
+            osdRunner.run("kbd",
+                "cur=$(brightnessctl -d '*::kbd_backlight' g 2>/dev/null || echo 0); "
+                + "max=$(brightnessctl -d '*::kbd_backlight' m 2>/dev/null || echo 0); "
+                + "[ \"$max\" -gt 0 ] || exit 0; "
+                + "if [ \"$cur\" -ge \"$max\" ]; then next=0; else next=$((cur + 1)); fi; "
+                + "brightnessctl -d '*::kbd_backlight' set \"$next\" >/dev/null 2>&1 && brightnessctl -d '*::kbd_backlight' -m info");
+        }
+
+        function rfkillStatus(): void {
+            // Delay briefly so kernel rfkill finishes toggling before reading state.
+            osdRunner.run("rfkill",
+                "sleep 0.12; if rfkill list wifi 2>/dev/null | grep -q 'Soft blocked: yes'; then echo blocked; else echo unblocked; fi");
+        }
+
+        function cameraStatus(): void {
+            osdRunner.run("camera",
+                "sleep 0.08; f=/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/camera_power; "
+                + "if [ -r \"$f\" ] && [ \"$(cat \"$f\" 2>/dev/null)\" = '0' ]; then echo off; else echo on; fi");
         }
 
         function state(): string {
@@ -1298,6 +1348,25 @@ Item {
 
         function clearPreview(): void {
             DockState.clearPreview();
+        }
+
+        function peek(name: string): string {
+            var app = DockState.appByName(name);
+            var w = DockState.windowsFor(app);
+            if (w.length === 0)
+                return "no-windows";
+            DockState.startPeek(w[0]);
+            return JSON.stringify({
+                title: DockState.peekTitle,
+                x: DockState.peekX,
+                y: DockState.peekY,
+                width: DockState.peekW,
+                height: DockState.peekH
+            });
+        }
+
+        function clearPeek(): void {
+            DockState.clearPeek();
         }
 
         function activate(name: string): string {

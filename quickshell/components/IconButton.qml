@@ -29,6 +29,8 @@ Rectangle {
 
     HoverHandler { id: hover }
 
+    readonly property bool isSymbolic: String(root.iconSource || "").indexOf("symbolic") !== -1
+
     Image {
         anchors.centerIn: parent
         width: root.iconSize
@@ -37,7 +39,17 @@ Rectangle {
         sourceSize.height: root.iconSize * 2
         fillMode: Image.PreserveAspectFit
         smooth: true
-        source: root.iconSource
+        visible: !root.isSymbolic
+        source: !root.isSymbolic ? root.iconSource : ""
+    }
+
+    TintedIcon {
+        anchors.centerIn: parent
+        width: root.iconSize
+        height: root.iconSize
+        visible: root.isSymbolic
+        source: root.isSymbolic ? root.iconSource : ""
+        tint: Theme.textPrimary
     }
 
     MouseArea {

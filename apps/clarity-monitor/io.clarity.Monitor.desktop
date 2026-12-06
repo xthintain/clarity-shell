@@ -1,0 +1,15 @@
+[Desktop Entry]
+Name=Clarity Monitor
+Name[zh_CN]=任务管理器
+GenericName=Task Manager
+GenericName[zh_CN]=进程与资源监控
+Comment=Native Wayland task manager and real-time hardware resource monitor for Clarity Shell
+Comment[zh_CN]=Clarity Shell 原生进程管理与硬件资源监控工具
+Exec=clarity-monitor
+Icon=io.clarity.Monitor
+Terminal=false
+Type=Application
+Categories=System;Monitor;Utility;
+Keywords=task;manager;process;monitor;cpu;memory;gpu;system;htop;任务管理器;进程;监控;
+StartupNotify=true
+StartupWMClass=io.clarity.Monitor

@@ -22,6 +22,10 @@ Item {
     MultiEffect {
         anchors.fill: sourceImage
         source: sourceImage
+        // Lift dark symbolic SVG strokes (#2e3436) to full white before
+        // colorization multiplies by luma, so every theme tint renders at full
+        // target brightness (crisp white on Dark, exact ink on Light/Warm).
+        brightness: 1.0
         colorization: 1.0
         colorizationColor: root.tint
     }

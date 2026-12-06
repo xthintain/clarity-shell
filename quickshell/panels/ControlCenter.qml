@@ -70,12 +70,11 @@ PanelWindow {
                     color: gearHover.hovered ? Theme.overlay24 : Theme.overlay0A
                     Behavior on color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
                     HoverHandler { id: gearHover }
-                    Image {
+                    TintedIcon {
                         anchors.centerIn: parent
                         width: 12; height: 12
-                        sourceSize.width: 24; sourceSize.height: 24
-                        fillMode: Image.PreserveAspectFit
-                        opacity: 0.78
+                        opacity: 0.85
+                        tint: Theme.textPrimary
                         source: Theme.themedIcon("preferences-system-symbolic",
                                 "/usr/share/icons/Adwaita/symbolic/categories/preferences-system-symbolic.svg")
                     }
@@ -91,12 +90,11 @@ PanelWindow {
                     color: xHover.hovered ? Theme.overlay24 : Theme.overlay0A
                     Behavior on color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
                     HoverHandler { id: xHover }
-                    Image {
+                    TintedIcon {
                         anchors.centerIn: parent
                         width: 10; height: 10
-                        sourceSize.width: 20; sourceSize.height: 20
-                        fillMode: Image.PreserveAspectFit
-                        opacity: 0.78
+                        opacity: 0.85
+                        tint: Theme.textPrimary
                         source: Theme.themedIcon("window-close-symbolic",
                                 "/usr/share/icons/Adwaita/symbolic/ui/window-close-symbolic.svg")
                     }
@@ -139,11 +137,10 @@ PanelWindow {
                         Rectangle {
                             Layout.preferredWidth: 30; Layout.preferredHeight: 30; radius: 15
                             color: wifiTile.active ? Theme.accent : Theme.overlay16
-                            Image {
+                            TintedIcon {
                                 anchors.centerIn: parent
                                 width: 15; height: 15
-                                sourceSize.width: 30; sourceSize.height: 30
-                                fillMode: Image.PreserveAspectFit
+                                tint: wifiTile.active ? Theme.white : Theme.textPrimary
                                 source: Theme.themedIcon("network-wireless-symbolic",
                                         "/usr/share/icons/Adwaita/symbolic/devices/network-wireless-symbolic.svg")
                             }
@@ -204,11 +201,10 @@ PanelWindow {
                         Rectangle {
                             Layout.preferredWidth: 30; Layout.preferredHeight: 30; radius: 15
                             color: btTile.active ? Theme.accent : Theme.overlay16
-                            Image {
+                            TintedIcon {
                                 anchors.centerIn: parent
                                 width: 15; height: 15
-                                sourceSize.width: 30; sourceSize.height: 30
-                                fillMode: Image.PreserveAspectFit
+                                tint: btTile.active ? Theme.white : Theme.textPrimary
                                 source: Theme.themedIcon("bluetooth-symbolic",
                                         "/usr/share/icons/Adwaita/symbolic/devices/bluetooth-symbolic.svg")
                             }
@@ -262,11 +258,10 @@ PanelWindow {
                         Rectangle {
                             Layout.preferredWidth: 30; Layout.preferredHeight: 30; radius: 15
                             color: PowerState.isCharging ? Theme.successSoft : Theme.overlay16
-                            Image {
+                            TintedIcon {
                                 anchors.centerIn: parent
                                 width: 15; height: 15
-                                sourceSize.width: 30; sourceSize.height: 30
-                                fillMode: Image.PreserveAspectFit
+                                tint: PowerState.isCharging ? Theme.success : Theme.textPrimary
                                 source: Theme.themedIcon(PowerState.batteryIcon(), PowerState.batteryIconFallback())
                             }
                         }
@@ -324,11 +319,10 @@ PanelWindow {
                         Rectangle {
                             Layout.preferredWidth: 30; Layout.preferredHeight: 30; radius: 15
                             color: ShellState.dndEnabled ? Theme.accent : Theme.overlay16
-                            Image {
+                            TintedIcon {
                                 anchors.centerIn: parent
                                 width: 14; height: 14
-                                sourceSize.width: 28; sourceSize.height: 28
-                                fillMode: Image.PreserveAspectFit
+                                tint: ShellState.dndEnabled ? Theme.white : Theme.textPrimary
                                 source: Theme.themedIcon("notifications-disabled-symbolic",
                                         "/usr/share/icons/Adwaita/symbolic/status/notifications-disabled-symbolic.svg")
                             }
@@ -483,7 +477,7 @@ PanelWindow {
                 }
             }
 
-            // ---- Quick Action Footer: Audio Details / Notifications / Lock ---
+            // ---- Quick Action Footer: Audio / Monitor / Alerts / Lock --------
             RowLayout {
                 Layout.fillWidth: true
                 spacing: Theme.spaceSm
@@ -513,13 +507,38 @@ PanelWindow {
                 Rectangle {
                     Layout.fillWidth: true
                     Layout.preferredHeight: 36; radius: Theme.radiusCard
+                    color: monHover.hovered ? Theme.cardHover : Theme.cardSurface
+                    border.width: 1; border.color: Theme.border
+                    Behavior on color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
+                    HoverHandler { id: monHover }
+                    Text {
+                        anchors.centerIn: parent
+                        text: "Monitor"
+                        color: Theme.textSecondary
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fontSm
+                        font.weight: Font.Medium
+                    }
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            ShellState.closeAll();
+                            Quickshell.execDetached(["sh", "-c", "\"$HOME/.local/bin/clarity-monitor\" 2>/dev/null || clarity-monitor"]);
+                        }
+                    }
+                }
+
+                Rectangle {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 36; radius: Theme.radiusCard
                     color: notifHover.hovered ? Theme.cardHover : Theme.cardSurface
                     border.width: 1; border.color: Theme.border
                     Behavior on color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
                     HoverHandler { id: notifHover }
                     Text {
                         anchors.centerIn: parent
-                        text: "Notifications"
+                        text: "Alerts"
                         color: Theme.textSecondary
                         font.family: Theme.fontFamily
                         font.pixelSize: Theme.fontSm
@@ -543,12 +562,11 @@ PanelWindow {
                     Row {
                         anchors.centerIn: parent
                         spacing: 5
-                        Image {
+                        TintedIcon {
                             anchors.verticalCenter: parent.verticalCenter
                             width: 13; height: 13
-                            sourceSize.width: 26; sourceSize.height: 26
-                            fillMode: Image.PreserveAspectFit
-                            opacity: 0.85
+                            opacity: 0.9
+                            tint: Theme.textPrimary
                             source: Theme.themedIcon("system-lock-screen-symbolic",
                                     "/usr/share/icons/Adwaita/symbolic/status/system-lock-screen-symbolic.svg")
                         }
@@ -587,12 +605,11 @@ PanelWindow {
                 Row {
                     anchors.centerIn: parent
                     spacing: 7
-                    Image {
+                    TintedIcon {
                         anchors.verticalCenter: parent.verticalCenter
                         width: 14; height: 14
-                        sourceSize.width: 28; sourceSize.height: 28
-                        fillMode: Image.PreserveAspectFit
                         opacity: 0.9
+                        tint: Theme.textPrimary
                         source: Theme.themedIcon("system-log-out-symbolic",
                                 "/usr/share/icons/Adwaita/symbolic/actions/system-log-out-symbolic.svg")
                     }

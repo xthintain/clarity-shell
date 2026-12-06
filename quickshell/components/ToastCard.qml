@@ -18,6 +18,7 @@ GlassPanel {
     readonly property int urgency: ntf ? ntf.urgency : NotificationUrgency.Normal
     readonly property bool critical: urgency === NotificationUrgency.Critical
 
+    visible: card.ntf !== null
     implicitWidth: 360
     implicitHeight: content.implicitHeight + Theme.spaceLg * 2
     panelRadius: Theme.radiusCard

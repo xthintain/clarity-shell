@@ -55,6 +55,16 @@ if [ "$MODE" = "--apply" ]; then
     [ "$(cat "$STATE" 2>/dev/null)" = "off" ] || exit 0
     enabled=false
     announce=false
+elif [ "$MODE" = "--on" ]; then
+    enabled=true
+    new_state=on
+    message="Touchpad enabled"
+    announce=true
+elif [ "$MODE" = "--off" ]; then
+    enabled=false
+    new_state=off
+    message="Touchpad disabled"
+    announce=true
 else
     if [ "$(cat "$STATE" 2>/dev/null)" = "off" ]; then
         enabled=true

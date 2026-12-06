@@ -1,0 +1,2484 @@
+#!/usr/bin/env python3
+"""clarity-files — Native Wayland CSD File Manager for Clarity Shell.
+
+Built on GTK4 + Libadwaita with live Clarity Shell theme sync (dark/light/warm):
+  - macOS traffic-light CSD titlebar (close / minimize / maximize)
+  - Places sidebar + live Gio.VolumeMonitor mounted drives & free-space display
+  - Clickable breadcrumb path bar + Ctrl+L direct path editor (~ expansion)
+  - Virtualized GTK4 GridView & ListView (smooth on 5,000+ file directories)
+  - Bounded background thread image thumbnailer with LRU cache
+  - Live Gio.FileMonitor directory watching (debounced)
+  - Full file operations: open, open in clarity-term, copy/cut/paste, rename (F2),
+    new folder (Ctrl+Shift+N), new file, move to Freedesktop Trash (Delete),
+    permanent delete (Shift+Delete), copy path, properties dialog
+"""
+
+from __future__ import annotations
+
+import collections
+import concurrent.futures
+import datetime
+import json
+import mimetypes
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+# Keep RSS lean (~90-120 MiB vs 250+ MiB Vulkan/LLVM pipeline) while staying crisp
+os.environ.setdefault("GSK_RENDERER", "cairo")
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+gi.require_version("Gdk", "4.0")
+gi.require_version("GdkPixbuf", "2.0")
+
+from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk, Pango  # noqa: E402
+
+APP_ID = "io.clarity.Files"
+CONFIG_BASE = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+STATE_BASE = Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local" / "state"))
+SETTINGS_DIR = CONFIG_BASE / "clarity-shell"
+SETTINGS_FILE = SETTINGS_DIR / "settings.json"
+FILES_STATE_FILE = STATE_BASE / "clarity-files" / "state.json"
+MAX_RECENT_DIRS = 5
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".ico"}
+MY_UID = os.geteuid()
+MY_GIDS = set(os.getgroups()) | {os.getegid()}
+
+CLARITY_THEMES: Dict[str, Dict[str, str]] = {
+    "dark": {
+        "bg": "#11151e",
+        "sidebar": "#151a25",
+        "surface": "#181d28",
+        "surface_alt": "#1f2634",
+        "bar_bg": "#181d28",
+        "bar_border": "rgba(255, 255, 255, 0.08)",
+        "card_bg": "rgba(255, 255, 255, 0.045)",
+        "card_border": "rgba(255, 255, 255, 0.09)",
+        "hover": "rgba(255, 255, 255, 0.07)",
+        "sel": "rgba(91, 155, 248, 0.24)",
+        "sel_border": "rgba(91, 155, 248, 0.55)",
+        "text": "#f1f5f9",
+        "text_sec": "#cbd5e1",
+        "text_muted": "#94a3b8",
+        "accent": "#5b9bf8",
+        "accent_soft": "rgba(91, 155, 248, 0.20)",
+        "danger": "#f87171",
+        "danger_soft": "rgba(248, 113, 113, 0.18)",
+        "dark_scheme": "1",
+    },
+    "light": {
+        "bg": "#f7f9fc",
+        "sidebar": "#eef2f7",
+        "surface": "#ffffff",
+        "surface_alt": "#f1f5f9",
+        "bar_bg": "#f4f6fa",
+        "bar_border": "rgba(16, 24, 40, 0.10)",
+        "card_bg": "rgba(16, 24, 40, 0.03)",
+        "card_border": "rgba(16, 24, 40, 0.09)",
+        "hover": "rgba(16, 24, 40, 0.055)",
+        "sel": "rgba(47, 111, 235, 0.14)",
+        "sel_border": "rgba(47, 111, 235, 0.45)",
+        "text": "#101828",
+        "text_sec": "#344054",
+        "text_muted": "#667085",
+        "accent": "#2f6feb",
+        "accent_soft": "rgba(47, 111, 235, 0.14)",
+        "danger": "#dc2626",
+        "danger_soft": "rgba(220, 38, 38, 0.12)",
+        "dark_scheme": "0",
+    },
+    "warm": {
+        "bg": "#f7f0e4",
+        "sidebar": "#f1e7d6",
+        "surface": "#fbf5ea",
+        "surface_alt": "#efe4d2",
+        "bar_bg": "#faf3e6",
+        "bar_border": "rgba(42, 26, 8, 0.12)",
+        "card_bg": "rgba(42, 26, 8, 0.035)",
+        "card_border": "rgba(42, 26, 8, 0.10)",
+        "hover": "rgba(42, 26, 8, 0.06)",
+        "sel": "rgba(192, 86, 33, 0.16)",
+        "sel_border": "rgba(192, 86, 33, 0.45)",
+        "text": "#2a2118",
+        "text_sec": "#514236",
+        "text_muted": "#7e6c59",
+        "accent": "#c05621",
+        "accent_soft": "rgba(192, 86, 33, 0.16)",
+        "danger": "#b91c1c",
+        "danger_soft": "rgba(185, 28, 28, 0.13)",
+        "dark_scheme": "0",
+    },
+}
+
+
+def read_clarity_theme() -> str:
+    try:
+        data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+        v = str(data.get("themeVariant", "dark")).strip().lower()
+        if v in CLARITY_THEMES:
+            return v
+    except Exception:
+        pass
+    return "dark"
+
+
+def fmt_size(n: int) -> str:
+    v = float(max(0, n))
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if v < 1024.0 or unit == "TiB":
+            return f"{v:.0f} {unit}" if unit == "B" else f"{v:.1f} {unit}"
+        v /= 1024.0
+    return f"{v:.1f} TiB"
+
+
+def fmt_mtime(ts: float) -> str:
+    try:
+        dt = datetime.datetime.fromtimestamp(ts)
+        now = datetime.datetime.now()
+        if dt.year == now.year:
+            return dt.strftime("%m-%d %H:%M")
+        return dt.strftime("%Y-%m-%d")
+    except Exception:
+        return "--"
+
+
+def icon_name_for_entry(path: Path, is_dir: bool) -> str:
+    if is_dir:
+        name = path.name.lower()
+        if path == Path.home():
+            return "user-home"
+        mapping = {
+            "desktop": "user-desktop",
+            "documents": "folder-documents",
+            "downloads": "folder-download",
+            "pictures": "folder-pictures",
+            "music": "folder-music",
+            "videos": "folder-videos",
+        }
+        return mapping.get(name, "folder")
+
+    ext = path.suffix.lower()
+    if ext in IMAGE_EXTS or ext == ".svg":
+        return "image-x-generic"
+    if ext in {".mp4", ".mkv", ".webm", ".avi", ".mov"}:
+        return "video-x-generic"
+    if ext in {".mp3", ".flac", ".ogg", ".wav", ".m4a"}:
+        return "audio-x-generic"
+    if ext in {".zip", ".tar", ".gz", ".tgz", ".xz", ".bz2", ".zst", ".7z", ".rar", ".deb", ".rpm", ".apk"}:
+        return "package-x-generic"
+    if ext == ".pdf":
+        return "application-pdf"
+    if ext in {".py", ".js", ".ts", ".rs", ".go", ".c", ".cpp", ".h", ".hpp", ".lua", ".qml", ".sh", ".json", ".yaml", ".yml", ".toml", ".xml", ".html", ".css", ".java", ".kt"}:
+        return "text-x-script"
+    if ext in {".md", ".txt", ".log", ".csv", ".ini", ".conf"}:
+        return "text-x-generic"
+    return "text-x-generic"
+
+
+def type_label_for_entry(path: Path, is_dir: bool, is_link: bool) -> str:
+    if is_dir:
+        return "符号链接目录" if is_link else "文件夹"
+    ext = path.suffix.lower().lstrip(".")
+    if is_link:
+        return f"链接 ({ext.upper()})" if ext else "符号链接"
+    if ext:
+        return f"{ext.upper()} 文件"
+    return "文件"
+
+
+_DIR_PERM_TEXT = {
+    "rwx": "完全控制",
+    "r-x": "只读浏览",
+    "rw-": "读写(禁入)",
+    "r--": "仅列目录",
+    "-wx": "可写可进",
+    "-w-": "仅可写",
+    "--x": "仅可进入",
+    "---": "无权限",
+}
+
+_FILE_PERM_TEXT = {
+    "rwx": "读写执行",
+    "rw-": "可读写",
+    "r-x": "只读执行",
+    "r--": "只读",
+    "-wx": "写与执行",
+    "-w-": "仅可写",
+    "--x": "仅执行",
+    "---": "无权限",
+}
+
+
+def effective_user_perms(st_mode: int, st_uid: int, st_gid: int, is_dir: bool) -> Tuple[str, str, int, str]:
+    """Compute current user's effective POSIX permissions: (sym, text, rank, full_mode)."""
+    if st_mode == 0:
+        return ("---", "无权限", 0, "---------- (0000)")
+    if MY_UID == 0:
+        can_r = True
+        can_w = True
+        can_x = is_dir or bool(st_mode & 0o111)
+    elif st_uid == MY_UID:
+        can_r = bool(st_mode & stat.S_IRUSR)
+        can_w = bool(st_mode & stat.S_IWUSR)
+        can_x = bool(st_mode & stat.S_IXUSR)
+    elif st_gid in MY_GIDS:
+        can_r = bool(st_mode & stat.S_IRGRP)
+        can_w = bool(st_mode & stat.S_IWGRP)
+        can_x = bool(st_mode & stat.S_IXGRP)
+    else:
+        can_r = bool(st_mode & stat.S_IROTH)
+        can_w = bool(st_mode & stat.S_IWOTH)
+        can_x = bool(st_mode & stat.S_IXOTH)
+
+    sym = ("r" if can_r else "-") + ("w" if can_w else "-") + ("x" if can_x else "-")
+    txt = (_DIR_PERM_TEXT if is_dir else _FILE_PERM_TEXT).get(sym, sym)
+    rank = (4 if can_r else 0) + (2 if can_w else 0) + (1 if can_x else 0)
+    full = f"{stat.filemode(st_mode)} ({st_mode & 0o7777:04o})"
+    return (sym, txt, rank, full)
+
+
+@dataclass(slots=True)
+class FileEntry:
+    name: str
+    path: Path
+    is_dir: bool
+    is_link: bool
+    size: int
+    mtime: float
+    icon_name: str
+    kind_label: str
+    is_image: bool
+    perm_sym: str
+    perm_text: str
+    perm_rank: int
+    full_mode: str
+
+
+class FileRow(GObject.Object):
+    """Lightweight GListModel item wrapping a FileEntry."""
+
+    def __init__(self, entry: FileEntry) -> None:
+        super().__init__()
+        self.entry = entry
+
+
+class ThumbnailCache:
+    """Bounded background thread thumbnail generator with LRU texture cache."""
+
+    def __init__(self, max_items: int = 240) -> None:
+        self._max_items = max_items
+        self._cache: "collections.OrderedDict[Tuple[str, float], Optional[Gdk.Texture]]" = collections.OrderedDict()
+        self._inflight: Dict[Tuple[str, float], List] = {}
+        self._lock = threading.Lock()
+        self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="clarity-thumb")
+
+    def get_cached(self, path: Path, mtime: float) -> Tuple[bool, Optional[Gdk.Texture]]:
+        key = (str(path), mtime)
+        with self._lock:
+            if key in self._cache:
+                self._cache.move_to_end(key)
+                return (True, self._cache[key])
+        return (False, None)
+
+    def request(self, path: Path, mtime: float, on_ready) -> None:
+        key = (str(path), mtime)
+        with self._lock:
+            if key in self._cache:
+                self._cache.move_to_end(key)
+                tex = self._cache[key]
+                GLib.idle_add(lambda: (on_ready(tex), False)[1])
+                return
+            if key in self._inflight:
+                self._inflight[key].append(on_ready)
+                return
+            self._inflight[key] = [on_ready]
+
+        self._pool.submit(self._load_worker, path, mtime, key)
+
+    def _load_worker(self, path: Path, mtime: float, key: Tuple[str, float]) -> None:
+        tex: Optional[Gdk.Texture] = None
+        try:
+            st = path.stat()
+            # Skip gigantic raw images > 24 MiB to stay ultra-lightweight
+            if st.st_size <= 24 * 1024 * 1024:
+                pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(path), 72, 72, True)
+                if pb is not None:
+                    tex = Gdk.Texture.new_for_pixbuf(pb)
+        except Exception:
+            tex = None
+
+        with self._lock:
+            self._cache[key] = tex
+            self._cache.move_to_end(key)
+            while len(self._cache) > self._max_items:
+                self._cache.popitem(last=False)
+            callbacks = self._inflight.pop(key, [])
+
+        def _deliver() -> bool:
+            for cb in callbacks:
+                try:
+                    cb(tex)
+                except Exception:
+                    pass
+            return False
+
+        GLib.idle_add(_deliver)
+
+    def shutdown(self) -> None:
+        self._pool.shutdown(wait=False, cancel_futures=True)
+
+
+class PlaceStore:
+    """Persisted Quick Access pins + LFU-bounded (max 5) Recent directories."""
+
+    def __init__(self, state_file: Path = FILES_STATE_FILE) -> None:
+        self._path = state_file
+        self.pinned: List[str] = []
+        self.recent: List[Dict[str, object]] = []
+        self.sidebar_width: int = 188
+        self.perm_style: str = "symbolic"  # symbolic (r-x / ---) | text (只读执行 / 无权限)
+        self._load()
+
+    def _load(self) -> None:
+        try:
+            data = json.loads(self._path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if not isinstance(data, dict):
+            return
+        sw = data.get("sidebar_width")
+        if isinstance(sw, (int, float)):
+            self.sidebar_width = max(110, min(420, int(sw)))
+        ps = str(data.get("perm_style", "")).strip().lower()
+        if ps in ("symbolic", "text"):
+            self.perm_style = ps
+        raw_pins = data.get("pinned", [])
+        if isinstance(raw_pins, list):
+            seen = set()
+            for p in raw_pins:
+                s = str(p).strip()
+                if s and s not in seen:
+                    seen.add(s)
+                    self.pinned.append(s)
+        raw_rec = data.get("recent", [])
+        if isinstance(raw_rec, list):
+            seen_r = set(self.pinned)
+            for item in raw_rec:
+                if not isinstance(item, dict):
+                    continue
+                s = str(item.get("path", "")).strip()
+                if not s or s in seen_r:
+                    continue
+                seen_r.add(s)
+                cnt = max(1, int(item.get("count", 1) or 1))
+                ts = float(item.get("last_visited", 0.0) or 0.0)
+                self.recent.append({"path": s, "count": cnt, "last_visited": ts})
+            self._enforce_limit()
+
+    def _save(self) -> None:
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            payload = json.dumps(
+                {
+                    "pinned": self.pinned,
+                    "recent": self.recent,
+                    "sidebar_width": self.sidebar_width,
+                    "perm_style": self.perm_style,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+            tmp = self._path.with_name(f"{self._path.name}.tmp.{os.getpid()}")
+            tmp.write_text(payload, encoding="utf-8")
+            os.replace(tmp, self._path)
+        except Exception:
+            pass
+
+    def set_sidebar_width(self, width: int) -> None:
+        clamped = max(110, min(420, int(width)))
+        if clamped != self.sidebar_width:
+            self.sidebar_width = clamped
+            self._save()
+
+    def set_perm_style(self, style: str) -> None:
+        if style in ("symbolic", "text") and style != self.perm_style:
+            self.perm_style = style
+            self._save()
+
+    def _enforce_limit(self) -> None:
+        while len(self.recent) > MAX_RECENT_DIRS:
+            # Evict least frequently visited (tie-break: oldest last_visited)
+            victim_idx = min(
+                range(len(self.recent)),
+                key=lambda i: (int(self.recent[i]["count"]), float(self.recent[i]["last_visited"])),
+            )
+            self.recent.pop(victim_idx)
+
+    def is_pinned(self, path: Path) -> bool:
+        return str(path) in self.pinned
+
+    def pin(self, path: Path) -> bool:
+        s = str(path)
+        if s in self.pinned:
+            return False
+        self.pinned.append(s)
+        self.recent = [r for r in self.recent if r["path"] != s]
+        self._save()
+        return True
+
+    def unpin(self, path: Path) -> bool:
+        s = str(path)
+        if s not in self.pinned:
+            return False
+        self.pinned.remove(s)
+        self._save()
+        return True
+
+    def remove_recent(self, path: Path) -> bool:
+        s = str(path)
+        before = len(self.recent)
+        self.recent = [r for r in self.recent if r["path"] != s]
+        if len(self.recent) != before:
+            self._save()
+            return True
+        return False
+
+    def record_visit(self, path: Path, excluded: set) -> None:
+        s = str(path)
+        if s in excluded or s in self.pinned:
+            return
+        now = time.time()
+        for r in self.recent:
+            if r["path"] == s:
+                r["count"] = int(r["count"]) + 1
+                r["last_visited"] = now
+                self._save()
+                return
+        # New directory: if already at capacity (5), evict least-frequently visited
+        if len(self.recent) >= MAX_RECENT_DIRS:
+            victim_idx = min(
+                range(len(self.recent)),
+                key=lambda i: (int(self.recent[i]["count"]), float(self.recent[i]["last_visited"])),
+            )
+            self.recent[victim_idx] = {"path": s, "count": 1, "last_visited": now}
+        else:
+            self.recent.append({"path": s, "count": 1, "last_visited": now})
+        self._save()
+
+    def recent_sorted(self) -> List[Dict[str, object]]:
+        return sorted(
+            self.recent,
+            key=lambda r: (-int(r["count"]), -float(r["last_visited"])),
+        )
+
+
+# =============================================================================
+# Main Window
+# =============================================================================
+
+class ClarityFilesWindow(Adw.ApplicationWindow):
+    def __init__(self, app: Adw.Application, initial_dir: Optional[Path] = None) -> None:
+        super().__init__(application=app)
+        self.set_title("文件管理器")
+        self.set_icon_name("io.clarity.Files")
+        self.set_default_size(1120, 720)
+        self.set_size_request(780, 520)
+
+        self._theme_name = read_clarity_theme()
+        self._theme = CLARITY_THEMES[self._theme_name]
+        self._css_provider = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(),
+            self._css_provider,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+        )
+
+        self._current_dir: Path = initial_dir if (initial_dir and initial_dir.is_dir()) else Path.home()
+        self._history: List[Path] = []
+        self._hist_idx: int = -1
+        self._show_hidden: bool = False
+        self._view_mode: str = "grid"  # grid | list
+        self._sort_key: str = "name"   # name | mtime | size | kind
+        self._sort_desc: bool = False
+        self._search_text: str = ""
+        self._all_entries: List[FileEntry] = []
+        self._clipboard_mode: str = ""  # copy | cut
+        self._clipboard_paths: List[Path] = []
+        self._dir_monitor = None
+        self._reload_debounce_id: int = 0
+        self._scan_gen: int = 0
+        self._status_flash_id: int = 0
+        self._pending_select_names: List[str] = []
+        self._pending_properties_path: Optional[Path] = None
+        self._thumbs = ThumbnailCache()
+        self._vol_monitor = Gio.VolumeMonitor.get()
+        self._places = PlaceStore()
+
+        self._build_ui()
+        self._apply_theme(self._theme_name)
+        self._watch_settings()
+        self._install_shortcuts()
+        self._setup_volume_signals()
+
+        self.connect("close-request", self._on_close_request)
+        self.navigate(self._current_dir)
+
+    def _on_close_request(self, _win) -> bool:
+        self._stop_dir_monitor()
+        self._thumbs.shutdown()
+        return False
+
+    # ---- Theme sync ---------------------------------------------------------
+    def _watch_settings(self) -> None:
+        self._settings_mon = None
+        try:
+            gfile = Gio.File.new_for_path(str(SETTINGS_FILE))
+            mon = gfile.monitor_file(Gio.FileMonitorFlags.NONE, None)
+            mon.connect("changed", self._on_settings_changed)
+            self._settings_mon = mon
+        except Exception:
+            pass
+
+    def _on_settings_changed(self, *_args) -> None:
+        nxt = read_clarity_theme()
+        if nxt != self._theme_name:
+            self._apply_theme(nxt)
+
+    def _apply_theme(self, name: str) -> None:
+        if name not in CLARITY_THEMES:
+            name = "dark"
+        self._theme_name = name
+        t = CLARITY_THEMES[name]
+        self._theme = t
+
+        sm = Adw.StyleManager.get_default()
+        sm.set_color_scheme(
+            Adw.ColorScheme.FORCE_DARK if t["dark_scheme"] == "1" else Adw.ColorScheme.FORCE_LIGHT
+        )
+
+        css = f"""
+        window.clarity-files {{
+            background-color: {t["bg"]};
+            color: {t["text"]};
+        }}
+        .cf-header {{
+            background-color: {t["bar_bg"]};
+            border-bottom: 1px solid {t["bar_border"]};
+            padding: 6px 12px;
+        }}
+        .cf-dot {{
+            min-width: 12px; min-height: 12px;
+            padding: 0; margin: 0;
+            border-radius: 999px;
+            border: 1px solid rgba(0,0,0,0.18);
+        }}
+        .cf-dot-close {{ background-color: #ff5f57; }}
+        .cf-dot-min   {{ background-color: #febc2e; }}
+        .cf-dot-max   {{ background-color: #28c840; }}
+        .cf-nav-btn {{
+            background-color: {t["card_bg"]};
+            border: 1px solid {t["card_border"]};
+            border-radius: 7px;
+            min-width: 28px; min-height: 28px;
+            padding: 0 6px;
+            color: {t["text_sec"]};
+        }}
+        .cf-nav-btn:hover {{
+            background-color: {t["hover"]};
+            color: {t["text"]};
+        }}
+        .cf-nav-btn:disabled {{
+            opacity: 0.35;
+        }}
+        .cf-nav-btn.active {{
+            background-color: {t["accent_soft"]};
+            border-color: {t["sel_border"]};
+            color: {t["accent"]};
+        }}
+        .cf-crumb-bar {{
+            background-color: {t["surface"]};
+            border: 1px solid {t["card_border"]};
+            border-radius: 8px;
+            padding: 2px 6px;
+            min-height: 28px;
+        }}
+        .cf-crumb-btn {{
+            background: transparent;
+            border: none;
+            border-radius: 6px;
+            padding: 2px 6px;
+            font-size: 12px;
+            color: {t["text_sec"]};
+            min-height: 22px;
+        }}
+        .cf-crumb-btn:hover {{
+            background-color: {t["hover"]};
+            color: {t["text"]};
+        }}
+        .cf-crumb-btn.current {{
+            color: {t["text"]};
+            font-weight: 600;
+        }}
+        .cf-crumb-sep {{
+            color: {t["text_muted"]};
+            font-size: 11px;
+        }}
+        .cf-path-entry {{
+            background-color: {t["surface"]};
+            border: 1px solid {t["accent"]};
+            border-radius: 8px;
+            padding: 2px 10px;
+            font-family: "JetBrains Mono", monospace;
+            font-size: 12px;
+            color: {t["text"]};
+            min-height: 28px;
+        }}
+        .cf-search {{
+            background-color: {t["surface"]};
+            border: 1px solid {t["card_border"]};
+            border-radius: 8px;
+            padding: 2px 8px;
+            color: {t["text"]};
+            min-height: 28px;
+        }}
+        .cf-search:focus-within {{
+            border-color: {t["accent"]};
+        }}
+        .cf-sidebar {{
+            background-color: {t["sidebar"]};
+            padding: 10px 8px;
+        }}
+        paned.cf-paned > separator {{
+            min-width: 1px;
+            background-color: {t["bar_border"]};
+            transition: background-color 120ms ease;
+        }}
+        paned.cf-paned > separator:hover {{
+            background-color: {t["accent"]};
+        }}
+        .cf-side-hdr {{
+            font-size: 10px;
+            font-weight: 700;
+            color: {t["text_muted"]};
+            padding: 6px 8px 3px 8px;
+        }}
+        .cf-side-btn {{
+            background: transparent;
+            border: none;
+            border-radius: 8px;
+            padding: 6px 8px;
+            color: {t["text_sec"]};
+            font-size: 12px;
+            min-height: 30px;
+        }}
+        .cf-side-btn:hover {{
+            background-color: {t["hover"]};
+            color: {t["text"]};
+        }}
+        .cf-side-btn.active {{
+            background-color: {t["accent_soft"]};
+            color: {t["accent"]};
+            font-weight: 600;
+        }}
+        .cf-side-badge {{
+            font-family: "JetBrains Mono", monospace;
+            font-size: 10px;
+            color: {t["text_muted"]};
+            padding: 0 2px;
+        }}
+        .cf-side-hint {{
+            font-size: 11px;
+            color: {t["text_muted"]};
+            padding: 3px 10px 6px 10px;
+        }}
+        .cf-main {{
+            background-color: {t["surface"]};
+        }}
+        gridview.cf-grid {{
+            background-color: {t["surface"]};
+            padding: 12px;
+        }}
+        gridview.cf-grid > child {{
+            border-radius: 10px;
+            padding: 6px 4px;
+            margin: 3px;
+            border: 1px solid transparent;
+        }}
+        gridview.cf-grid > child:hover {{
+            background-color: {t["hover"]};
+        }}
+        gridview.cf-grid > child:selected {{
+            background-color: {t["sel"]};
+            border-color: {t["sel_border"]};
+        }}
+        .cf-grid-name {{
+            font-size: 12px;
+            color: {t["text"]};
+        }}
+        .cf-list-hdr {{
+            background-color: {t["surface_alt"]};
+            border-bottom: 1px solid {t["card_border"]};
+            padding: 4px 12px;
+        }}
+        .cf-col-btn {{
+            background: transparent;
+            border: none;
+            font-size: 11px;
+            font-weight: 600;
+            color: {t["text_muted"]};
+            padding: 2px 4px;
+            min-height: 22px;
+        }}
+        .cf-col-btn:hover {{
+            color: {t["text"]};
+        }}
+        .cf-col-btn.sorted {{
+            color: {t["accent"]};
+        }}
+        listview.cf-list {{
+            background-color: {t["surface"]};
+        }}
+        listview.cf-list > row {{
+            padding: 5px 12px;
+            border-bottom: 1px solid {t["card_border"]};
+        }}
+        listview.cf-list > row:hover {{
+            background-color: {t["hover"]};
+        }}
+        listview.cf-list > row:selected {{
+            background-color: {t["sel"]};
+        }}
+        .cf-mono {{
+            font-family: "JetBrains Mono", monospace;
+            font-size: 11px;
+            color: {t["text_muted"]};
+        }}
+        .cf-muted {{
+            font-size: 11px;
+            color: {t["text_muted"]};
+        }}
+        .cf-footer {{
+            background-color: {t["bar_bg"]};
+            border-top: 1px solid {t["bar_border"]};
+            padding: 6px 14px;
+        }}
+        .cf-thumb-box {{
+            border-radius: 7px;
+            background-color: {t["card_bg"]};
+            border: 1px solid {t["card_border"]};
+        }}
+        .cf-link-badge {{
+            background-color: {t["surface"]};
+            border: 1px solid {t["card_border"]};
+            border-radius: 4px;
+            font-size: 9px;
+            font-weight: 700;
+            color: {t["accent"]};
+            padding: 0 3px;
+        }}
+        .cf-perm-badge-grid {{
+            background-color: {t["surface"]};
+            border: 1px solid {t["card_border"]};
+            border-radius: 4px;
+            font-family: "JetBrains Mono", monospace;
+            font-size: 9px;
+            font-weight: 700;
+            padding: 0 3px;
+        }}
+        .cf-perm-rw {{
+            color: {t["accent"]};
+            font-weight: 600;
+        }}
+        .cf-perm-ro {{
+            color: {t["text_muted"]};
+        }}
+        .cf-perm-none {{
+            color: {t["danger"]};
+            font-weight: 700;
+        }}
+        .cf-perm-toggle {{
+            background-color: {t["card_bg"]};
+            border: 1px solid {t["card_border"]};
+            border-radius: 7px;
+            padding: 0 8px;
+            min-height: 28px;
+            font-family: "JetBrains Mono", monospace;
+            font-size: 11px;
+            font-weight: 600;
+            color: {t["text_sec"]};
+        }}
+        .cf-perm-toggle:hover {{
+            background-color: {t["hover"]};
+            color: {t["text"]};
+        }}
+        """
+        self._css_provider.load_from_data(css.encode("utf-8"))
+        self.add_css_class("clarity-files")
+
+    # ---- UI Construction ----------------------------------------------------
+    def _build_ui(self) -> None:
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.set_content(root)
+
+        # CSD HeaderBar
+        handle = Gtk.WindowHandle()
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        header.add_css_class("cf-header")
+        handle.set_child(header)
+        root.append(handle)
+
+        # Traffic lights
+        dots = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=7)
+        dots.set_valign(Gtk.Align.CENTER)
+        for cls, tip, cb in (
+            ("cf-dot-close", "关闭 (Ctrl+W)", lambda _b: self.close()),
+            ("cf-dot-min", "最小化", lambda _b: self.minimize()),
+            ("cf-dot-max", "最大化/还原", lambda _b: self._toggle_max()),
+        ):
+            b = Gtk.Button()
+            b.add_css_class("cf-dot")
+            b.add_css_class(cls)
+            b.set_tooltip_text(tip)
+            b.set_valign(Gtk.Align.CENTER)
+            b.connect("clicked", cb)
+            dots.append(b)
+        header.append(dots)
+
+        # Back / Forward / Up
+        nav = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        nav.set_margin_start(6)
+        self._btn_back = self._make_icon_btn("go-previous-symbolic", "后退 (Alt+←)", lambda _b: self._go_back())
+        self._btn_fwd = self._make_icon_btn("go-next-symbolic", "前进 (Alt+→)", lambda _b: self._go_forward())
+        self._btn_up = self._make_icon_btn("go-up-symbolic", "上级目录 (Alt+↑)", lambda _b: self._go_up())
+        nav.append(self._btn_back)
+        nav.append(self._btn_fwd)
+        nav.append(self._btn_up)
+        header.append(nav)
+
+        # Path bar stack: clickable breadcrumbs OR editable path entry (Ctrl+L)
+        self._path_stack = Gtk.Stack()
+        self._path_stack.set_hexpand(True)
+        self._path_stack.set_valign(Gtk.Align.CENTER)
+
+        crumb_scroll = Gtk.ScrolledWindow()
+        crumb_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.NEVER)
+        crumb_scroll.set_hexpand(True)
+        crumb_scroll.add_css_class("cf-crumb-bar")
+        self._crumb_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+        self._crumb_box.set_valign(Gtk.Align.CENTER)
+        crumb_scroll.set_child(self._crumb_box)
+
+        # Double-click empty area of breadcrumb bar to edit path directly
+        crumb_click = Gtk.GestureClick()
+        crumb_click.connect("pressed", self._on_crumb_bar_pressed)
+        crumb_scroll.add_controller(crumb_click)
+        self._path_stack.add_named(crumb_scroll, "crumbs")
+
+        self._path_entry = Gtk.Entry()
+        self._path_entry.add_css_class("cf-path-entry")
+        self._path_entry.connect("activate", self._on_path_entry_activate)
+        pe_key = Gtk.EventControllerKey()
+        pe_key.connect("key-pressed", self._on_path_entry_key)
+        self._path_entry.add_controller(pe_key)
+        self._path_stack.add_named(self._path_entry, "edit")
+        header.append(self._path_stack)
+
+        # Inline Search
+        self._search_entry = Gtk.SearchEntry()
+        self._search_entry.set_placeholder_text("过滤文件...")
+        self._search_entry.set_size_request(165, -1)
+        self._search_entry.add_css_class("cf-search")
+        self._search_entry.connect("search-changed", self._on_search_changed)
+        header.append(self._search_entry)
+
+        # Toolbar actions: Perm style (rwx/文字), Pin, Grid/List, Hidden, New Folder, Terminal
+        self._btn_perm = Gtk.Button(label="rwx")
+        self._btn_perm.add_css_class("cf-perm-toggle")
+        self._btn_perm.set_tooltip_text("切换权限显示模式：符号 (rwx / r-x / ---) ↔ 文字表述")
+        self._btn_perm.connect("clicked", lambda _b: self._toggle_perm_style())
+        self._btn_pin = self._make_icon_btn("non-starred-symbolic", "固定/取消固定到快捷访问 (Ctrl+D)", lambda _b: self._toggle_pin_dir(self._current_dir))
+        self._btn_grid = self._make_icon_btn("view-grid-symbolic", "网格视图", lambda _b: self._set_view_mode("grid"))
+        self._btn_list = self._make_icon_btn("view-list-symbolic", "列表视图", lambda _b: self._set_view_mode("list"))
+        self._btn_hidden = self._make_icon_btn("view-reveal-symbolic", "显示/隐藏文件 (Ctrl+H)", lambda _b: self._toggle_hidden())
+        self._btn_mkdir = self._make_icon_btn("folder-new-symbolic", "新建文件夹 (Ctrl+Shift+N)", lambda _b: self._prompt_new_folder())
+        self._btn_term = self._make_icon_btn("utilities-terminal-symbolic", "在 Clarity 终端中打开 (Ctrl+T)", lambda _b: self._open_in_terminal(self._current_dir))
+        for b in (self._btn_perm, self._btn_pin, self._btn_grid, self._btn_list, self._btn_hidden, self._btn_mkdir, self._btn_term):
+            header.append(b)
+
+        # Main body: Resizable Left Sidebar + Right Content (Gtk.Paned)
+        self._paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
+        self._paned.add_css_class("cf-paned")
+        self._paned.set_vexpand(True)
+        self._paned.set_hexpand(True)
+        self._paned.set_wide_handle(True)
+        self._paned.set_resize_start_child(False)
+        self._paned.set_shrink_start_child(True)
+        self._paned.set_resize_end_child(True)
+        self._paned.set_shrink_end_child(False)
+        self._paned.set_position(self._places.sidebar_width)
+        self._paned_save_id: int = 0
+        self._paned.connect("notify::position", self._on_paned_position_changed)
+        root.append(self._paned)
+
+        # Left sidebar (draggable down to 110px, up to 420px)
+        side_scroll = Gtk.ScrolledWindow()
+        side_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        side_scroll.set_size_request(110, -1)
+        side_scroll.add_css_class("cf-sidebar")
+        self._sidebar_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        side_scroll.set_child(self._sidebar_box)
+        self._paned.set_start_child(side_scroll)
+
+        # Right content area
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        content.set_vexpand(True)
+        content.set_hexpand(True)
+        content.set_size_request(360, -1)
+        content.add_css_class("cf-main")
+        self._paned.set_end_child(content)
+
+        # Shared ListStore & MultiSelection across Grid and List views
+        self._store = Gio.ListStore(item_type=FileRow)
+        self._sel = Gtk.MultiSelection(model=self._store)
+        self._sel.connect("selection-changed", self._on_selection_changed)
+
+        self._view_stack = Gtk.Stack()
+        self._view_stack.set_vexpand(True)
+        self._view_stack.set_hexpand(True)
+        content.append(self._view_stack)
+
+        # ---- Grid View ----
+        grid_factory = Gtk.SignalListItemFactory()
+        grid_factory.connect("setup", self._on_grid_setup)
+        grid_factory.connect("bind", self._on_grid_bind)
+        self._grid_view = Gtk.GridView(model=self._sel, factory=grid_factory)
+        self._grid_view.add_css_class("cf-grid")
+        self._grid_view.set_min_columns(3)
+        self._grid_view.set_max_columns(12)
+        self._grid_view.set_enable_rubberband(True)
+        self._grid_view.connect("activate", self._on_item_activate)
+        self._attach_context_menu(self._grid_view)
+
+        grid_scroll = Gtk.ScrolledWindow()
+        grid_scroll.set_vexpand(True)
+        grid_scroll.set_hexpand(True)
+        grid_scroll.set_child(self._grid_view)
+        self._view_stack.add_named(grid_scroll, "grid")
+
+        # ---- List View ----
+        list_page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        list_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        list_hdr.add_css_class("cf-list-hdr")
+        self._list_cols = [
+            ("name", "名称", 260, True, 0.0),
+            ("perm", "我的权限", 96, False, 0.5),
+            ("mtime", "修改时间", 112, False, 1.0),
+            ("size", "大小", 84, False, 1.0),
+            ("kind", "类型", 96, False, 0.0),
+        ]
+        self._col_btns: Dict[str, Gtk.Button] = {}
+        for key, lbl_text, width, expand, xalign in self._list_cols:
+            cb = Gtk.Button()
+            cb.add_css_class("cf-col-btn")
+            cb.set_size_request(width, -1)
+            cb.set_hexpand(expand)
+            lbl = Gtk.Label(label=lbl_text, xalign=xalign)
+            lbl.set_hexpand(True)
+            cb.set_child(lbl)
+            cb.connect("clicked", lambda _b, k=key: self._toggle_sort(k))
+            self._col_btns[key] = cb
+            list_hdr.append(cb)
+        self._update_sort_headers()
+        list_page.append(list_hdr)
+
+        list_factory = Gtk.SignalListItemFactory()
+        list_factory.connect("setup", self._on_list_setup)
+        list_factory.connect("bind", self._on_list_bind)
+        self._list_view = Gtk.ListView(model=self._sel, factory=list_factory)
+        self._list_view.add_css_class("cf-list")
+        self._list_view.set_enable_rubberband(True)
+        self._list_view.connect("activate", self._on_item_activate)
+        self._attach_context_menu(self._list_view)
+
+        list_scroll = Gtk.ScrolledWindow()
+        list_scroll.set_vexpand(True)
+        list_scroll.set_hexpand(True)
+        list_scroll.set_child(self._list_view)
+        list_page.append(list_scroll)
+        self._view_stack.add_named(list_page, "list")
+
+        # Empty state overlay label
+        self._empty_label = Gtk.Label(label="此文件夹为空")
+        self._empty_label.add_css_class("cf-muted")
+        self._empty_label.set_vexpand(True)
+        self._empty_label.set_halign(Gtk.Align.CENTER)
+        self._empty_label.set_valign(Gtk.Align.CENTER)
+        self._view_stack.add_named(self._empty_label, "empty")
+
+        # Footer status bar
+        footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        footer.add_css_class("cf-footer")
+        self._status_left = Gtk.Label(label="", xalign=0.0)
+        self._status_left.add_css_class("cf-muted")
+        self._status_left.set_hexpand(True)
+        self._status_left.set_ellipsize(Pango.EllipsizeMode.END)
+        self._status_right = Gtk.Label(label="", xalign=1.0)
+        self._status_right.add_css_class("cf-mono")
+        footer.append(self._status_left)
+        footer.append(self._status_right)
+        root.append(footer)
+
+        self._update_toolbar_states()
+        self._rebuild_sidebar()
+
+    def _make_icon_btn(self, icon_name: str, tooltip: str, cb) -> Gtk.Button:
+        b = Gtk.Button()
+        b.set_icon_name(icon_name)
+        b.set_tooltip_text(tooltip)
+        b.add_css_class("cf-nav-btn")
+        b.connect("clicked", cb)
+        return b
+
+    def _toggle_max(self) -> None:
+        if self.is_maximized():
+            self.unmaximize()
+        else:
+            self.maximize()
+
+    def _on_paned_position_changed(self, paned: Gtk.Paned, _pspec) -> None:
+        pos = paned.get_position()
+        clamped = max(110, min(420, pos))
+        if clamped != pos:
+            paned.set_position(clamped)
+            return
+        if self._paned_save_id:
+            GLib.source_remove(self._paned_save_id)
+        self._paned_save_id = GLib.timeout_add(300, self._commit_sidebar_width)
+
+    def _commit_sidebar_width(self) -> bool:
+        self._paned_save_id = 0
+        self._places.set_sidebar_width(self._paned.get_position())
+        return False
+
+    def _perm_display(self, e: FileEntry) -> str:
+        return e.perm_text if self._places.perm_style == "text" else e.perm_sym
+
+    def _toggle_perm_style(self) -> None:
+        nxt = "text" if self._places.perm_style == "symbolic" else "symbolic"
+        self._places.set_perm_style(nxt)
+        self._update_toolbar_states()
+        self._refresh_view()
+        self._flash_status("权限显示已切换为: " + ("文字表述" if nxt == "text" else "符号 (rwx)"))
+
+    def _update_toolbar_states(self) -> None:
+        self._btn_back.set_sensitive(self._hist_idx > 0)
+        self._btn_fwd.set_sensitive(self._hist_idx + 1 < len(self._history))
+        self._btn_up.set_sensitive(self._current_dir != self._current_dir.parent)
+        self._btn_perm.set_label("文字" if self._places.perm_style == "text" else "rwx")
+        pinned = self._places.is_pinned(self._current_dir)
+        self._btn_pin.set_icon_name("starred-symbolic" if pinned else "non-starred-symbolic")
+        for btn, active in (
+            (self._btn_pin, pinned),
+            (self._btn_grid, self._view_mode == "grid"),
+            (self._btn_list, self._view_mode == "list"),
+            (self._btn_hidden, self._show_hidden),
+        ):
+            if active:
+                btn.add_css_class("active")
+            else:
+                btn.remove_css_class("active")
+
+    # ---- Sidebar (Quick Access + Recent LFU + Places + Mounted Volumes) -----
+    def _builtin_place_paths(self) -> set:
+        home = Path.home()
+        trash_dir = Path(os.environ.get("XDG_DATA_HOME") or (home / ".local" / "share")) / "Trash" / "files"
+        return {
+            str(home),
+            str(home / "Desktop"),
+            str(home / "Documents"),
+            str(home / "Downloads"),
+            str(home / "Pictures"),
+            str(trash_dir),
+            "/",
+        }
+
+    def _toggle_pin_dir(self, path: Path) -> None:
+        try:
+            resolved = path.expanduser().resolve()
+        except OSError:
+            resolved = path
+        if not resolved.is_dir():
+            return
+        if self._places.is_pinned(resolved):
+            self._places.unpin(resolved)
+            self._flash_status(f"已取消快捷访问: {resolved.name or str(resolved)}")
+        else:
+            self._places.pin(resolved)
+            self._flash_status(f"已固定到快捷访问: {resolved.name or str(resolved)}")
+        self._rebuild_sidebar()
+        self._update_toolbar_states()
+
+    def _setup_volume_signals(self) -> None:
+        for sig in ("mount-added", "mount-removed", "mount-changed"):
+            try:
+                self._vol_monitor.connect(sig, lambda *_a: self._rebuild_sidebar())
+            except Exception:
+                pass
+
+    def _rebuild_sidebar(self) -> None:
+        child = self._sidebar_box.get_first_child()
+        while child is not None:
+            nxt = child.get_next_sibling()
+            self._sidebar_box.remove(child)
+            child = nxt
+
+        home = Path.home()
+        trash_dir = Path(os.environ.get("XDG_DATA_HOME") or (home / ".local" / "share")) / "Trash" / "files"
+
+        # 1. Quick Access (user-pinned directories)
+        self._add_side_hdr("快捷访问")
+        valid_pins = [Path(p) for p in self._places.pinned if Path(p).is_dir()]
+        if valid_pins:
+            for p in valid_pins:
+                self._add_side_item(
+                    p.name or str(p),
+                    "starred-symbolic",
+                    p,
+                    section="pinned",
+                    tooltip=str(p),
+                )
+        else:
+            hint = Gtk.Label(label="点 ★ 或右键目录固定", xalign=0.0)
+            hint.add_css_class("cf-side-hint")
+            hint.set_ellipsize(Pango.EllipsizeMode.END)
+            self._sidebar_box.append(hint)
+
+        # 2. Recent Directories (max 5, LFU eviction)
+        rec_items = [r for r in self._places.recent_sorted() if Path(str(r["path"])).is_dir()]
+        if rec_items:
+            self._add_side_hdr("最近访问")
+            for r in rec_items[:MAX_RECENT_DIRS]:
+                p = Path(str(r["path"]))
+                cnt = int(r["count"])
+                self._add_side_item(
+                    p.name or str(p),
+                    "document-open-recent-symbolic",
+                    p,
+                    section="recent",
+                    badge=f"×{cnt}" if cnt > 1 else "",
+                    tooltip=f"{p}\n访问 {cnt} 次（右键可固定到快捷访问）",
+                )
+
+        # 3. Standard Built-in Places
+        self._add_side_hdr("位置")
+        places = [
+            ("主目录", "user-home-symbolic", home),
+            ("桌面", "user-desktop-symbolic", home / "Desktop"),
+            ("文档", "folder-documents-symbolic", home / "Documents"),
+            ("下载", "folder-download-symbolic", home / "Downloads"),
+            ("图片", "folder-pictures-symbolic", home / "Pictures"),
+            ("回收站", "user-trash-symbolic", trash_dir),
+        ]
+        for label, icon, path in places:
+            if path != home and path != trash_dir and not path.exists():
+                continue
+            self._add_side_item(label, icon, path, tooltip=str(path))
+
+        # 4. Mounted Devices
+        self._add_side_hdr("设备")
+        self._add_side_item("文件系统 (/)", "drive-harddisk-symbolic", Path("/"), tooltip="/")
+        seen = {Path("/")}
+        try:
+            for mnt in self._vol_monitor.get_mounts():
+                root_f = mnt.get_root()
+                if root_f is None:
+                    continue
+                p_str = root_f.get_path()
+                if not p_str:
+                    continue
+                mp = Path(p_str)
+                if mp in seen or not mp.is_dir():
+                    continue
+                seen.add(mp)
+                self._add_side_item(mnt.get_name() or mp.name, "drive-removable-media-symbolic", mp, tooltip=str(mp))
+        except Exception:
+            pass
+
+    def _add_side_hdr(self, text: str) -> None:
+        lbl = Gtk.Label(label=text, xalign=0.0)
+        lbl.add_css_class("cf-side-hdr")
+        self._sidebar_box.append(lbl)
+
+    def _add_side_item(
+        self,
+        label: str,
+        icon_name: str,
+        path: Path,
+        section: str = "place",
+        badge: str = "",
+        tooltip: str = "",
+    ) -> None:
+        btn = Gtk.Button()
+        btn.add_css_class("cf-side-btn")
+        if self._current_dir == path:
+            btn.add_css_class("active")
+        if tooltip:
+            btn.set_tooltip_text(tooltip)
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        img = Gtk.Image.new_from_icon_name(icon_name)
+        img.set_pixel_size(15)
+        lbl = Gtk.Label(label=label, xalign=0.0)
+        lbl.set_hexpand(True)
+        lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        box.append(img)
+        box.append(lbl)
+        if badge:
+            bl = Gtk.Label(label=badge, xalign=1.0)
+            bl.add_css_class("cf-side-badge")
+            box.append(bl)
+        btn.set_child(box)
+        btn.connect("clicked", lambda _b, p=path: self._open_place(p))
+
+        # Right-click context menu on sidebar items (Pin / Unpin / Remove Recent / Terminal)
+        rclick = Gtk.GestureClick()
+        rclick.set_button(3)
+        rclick.connect("pressed", lambda _g, _n, x, y, b=btn, p=path, sec=section: self._on_side_right_click(b, p, sec, x, y))
+        btn.add_controller(rclick)
+
+        self._sidebar_box.append(btn)
+
+    def _on_side_right_click(self, parent_btn: Gtk.Button, path: Path, section: str, x: float, y: float) -> None:
+        pop = Gtk.Popover()
+        pop.set_parent(parent_btn)
+        rect = Gdk.Rectangle()
+        rect.x, rect.y, rect.width, rect.height = int(x), int(y), 1, 1
+        pop.set_pointing_to(rect)
+        pop.set_has_arrow(False)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        box.set_margin_top(4)
+        box.set_margin_bottom(4)
+        box.set_margin_start(4)
+        box.set_margin_end(4)
+
+        def add_act(text: str, cb) -> None:
+            b = Gtk.Button(label=text)
+            b.add_css_class("flat")
+            b.set_halign(Gtk.Align.FILL)
+            b.get_child().set_xalign(0.0)
+            b.connect("clicked", lambda _b: (pop.popdown(), cb()))
+            box.append(b)
+
+        if section == "pinned":
+            add_act("取消快捷访问", lambda: self._toggle_pin_dir(path))
+        elif section == "recent":
+            add_act("固定到快捷访问", lambda: self._toggle_pin_dir(path))
+            add_act("从最近访问移除", lambda: (self._places.remove_recent(path), self._rebuild_sidebar()))
+        else:
+            lbl = "取消快捷访问" if self._places.is_pinned(path) else "固定到快捷访问"
+            add_act(lbl, lambda: self._toggle_pin_dir(path))
+
+        add_act("在此打开终端", lambda: self._open_in_terminal(path))
+        pop.set_child(box)
+        pop.connect("closed", lambda p: p.unparent())
+        pop.popup()
+
+    def _open_place(self, path: Path) -> None:
+        if not path.exists():
+            try:
+                path.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                self._flash_status(f"目录不存在: {path}")
+                return
+        self.navigate(path)
+
+    # ---- Navigation & Breadcrumbs -------------------------------------------
+    def navigate(self, target: Path, record_history: bool = True) -> None:
+        try:
+            resolved = target.expanduser().resolve()
+        except OSError:
+            resolved = target.expanduser()
+        if not resolved.is_dir():
+            self._flash_status(f"无法打开目录: {resolved}")
+            return
+
+        if record_history:
+            if self._hist_idx < 0 or self._history[self._hist_idx] != resolved:
+                self._history = self._history[: self._hist_idx + 1]
+                self._history.append(resolved)
+                self._hist_idx = len(self._history) - 1
+
+        self._current_dir = resolved
+        if record_history:
+            self._places.record_visit(resolved, self._builtin_place_paths())
+        self.set_title(f"{resolved.name or '/'} — 文件管理器")
+        self._search_entry.set_text("")
+        self._search_text = ""
+        self._path_stack.set_visible_child_name("crumbs")
+        self._rebuild_breadcrumbs()
+        self._rebuild_sidebar()
+        self._update_toolbar_states()
+        self._watch_current_dir()
+        self._load_directory_async()
+
+    def _go_back(self) -> None:
+        if self._hist_idx > 0:
+            self._hist_idx -= 1
+            self.navigate(self._history[self._hist_idx], record_history=False)
+
+    def _go_forward(self) -> None:
+        if self._hist_idx + 1 < len(self._history):
+            self._hist_idx += 1
+            self.navigate(self._history[self._hist_idx], record_history=False)
+
+    def _go_up(self) -> None:
+        parent = self._current_dir.parent
+        if parent != self._current_dir:
+            self.navigate(parent)
+
+    def _rebuild_breadcrumbs(self) -> None:
+        child = self._crumb_box.get_first_child()
+        while child is not None:
+            nxt = child.get_next_sibling()
+            self._crumb_box.remove(child)
+            child = nxt
+
+        home = Path.home()
+        cur = self._current_dir
+        segments: List[Tuple[str, Path]] = []
+        try:
+            rel = cur.relative_to(home)
+            segments.append(("~", home))
+            acc = home
+            for part in rel.parts:
+                acc = acc / part
+                segments.append((part, acc))
+        except ValueError:
+            segments.append(("/", Path("/")))
+            acc = Path("/")
+            for part in cur.parts[1:]:
+                acc = acc / part
+                segments.append((part, acc))
+
+        for idx, (lbl, path) in enumerate(segments):
+            if idx > 0:
+                sep = Gtk.Label(label="›")
+                sep.add_css_class("cf-crumb-sep")
+                self._crumb_box.append(sep)
+            b = Gtk.Button(label=lbl)
+            b.add_css_class("cf-crumb-btn")
+            if idx == len(segments) - 1:
+                b.add_css_class("current")
+            b.connect("clicked", lambda _b, p=path: self.navigate(p))
+            self._crumb_box.append(b)
+
+    def _begin_path_edit(self) -> None:
+        self._path_entry.set_text(str(self._current_dir))
+        self._path_stack.set_visible_child_name("edit")
+        self._path_entry.grab_focus()
+        self._path_entry.select_region(0, -1)
+
+    def _on_crumb_bar_pressed(self, _gesture, n_press: int, _x: float, _y: float) -> None:
+        if n_press == 2:
+            self._begin_path_edit()
+
+    def _on_path_entry_activate(self, entry: Gtk.Entry) -> None:
+        raw = entry.get_text().strip()
+        self._path_stack.set_visible_child_name("crumbs")
+        if raw:
+            self.navigate(Path(raw))
+
+    def _on_path_entry_key(self, _ctrl, keyval: int, _keycode: int, _state) -> bool:
+        if keyval == Gdk.KEY_Escape:
+            self._path_stack.set_visible_child_name("crumbs")
+            return True
+        return False
+
+    # ---- Directory Scanning & Live FileMonitor ------------------------------
+    def _stop_dir_monitor(self) -> None:
+        if self._dir_monitor is not None:
+            try:
+                self._dir_monitor.cancel()
+            except Exception:
+                pass
+            self._dir_monitor = None
+        if self._reload_debounce_id:
+            GLib.source_remove(self._reload_debounce_id)
+            self._reload_debounce_id = 0
+
+    def _watch_current_dir(self) -> None:
+        self._stop_dir_monitor()
+        try:
+            gfile = Gio.File.new_for_path(str(self._current_dir))
+            mon = gfile.monitor_directory(Gio.FileMonitorFlags.NONE, None)
+            mon.connect("changed", self._on_dir_changed)
+            self._dir_monitor = mon
+        except Exception:
+            pass
+
+    def _on_dir_changed(self, *_args) -> None:
+        if self._reload_debounce_id:
+            GLib.source_remove(self._reload_debounce_id)
+        self._reload_debounce_id = GLib.timeout_add(180, self._debounced_reload)
+
+    def _debounced_reload(self) -> bool:
+        self._reload_debounce_id = 0
+        self._load_directory_async()
+        return False
+
+    def _load_directory_async(self) -> None:
+        self._scan_gen += 1
+        gen = self._scan_gen
+        target = self._current_dir
+
+        def _worker() -> None:
+            entries: List[FileEntry] = []
+            free_bytes = -1
+            dir_perm: Tuple[str, str, int, str] = ("rwx", "完全控制", 7, "")
+            try:
+                vfs = os.statvfs(str(target))
+                free_bytes = vfs.f_bavail * vfs.f_frsize
+            except OSError:
+                pass
+            try:
+                dst = target.stat()
+                dir_perm = effective_user_perms(dst.st_mode, dst.st_uid, dst.st_gid, True)
+            except OSError:
+                pass
+
+            try:
+                with os.scandir(str(target)) as it:
+                    for de in it:
+                        name = de.name
+                        p = Path(de.path)
+                        is_link = False
+                        is_dir = False
+                        size = 0
+                        mtime = 0.0
+                        st_mode = 0
+                        st_uid = -1
+                        st_gid = -1
+                        try:
+                            is_link = de.is_symlink()
+                            st = de.stat(follow_symlinks=True)
+                            is_dir = stat.S_ISDIR(st.st_mode)
+                            size = 0 if is_dir else st.st_size
+                            mtime = st.st_mtime
+                            st_mode = st.st_mode
+                            st_uid = st.st_uid
+                            st_gid = st.st_gid
+                        except OSError:
+                            try:
+                                lst = de.stat(follow_symlinks=False)
+                                is_link = stat.S_ISLNK(lst.st_mode)
+                                mtime = lst.st_mtime
+                                st_mode = lst.st_mode
+                                st_uid = lst.st_uid
+                                st_gid = lst.st_gid
+                            except OSError:
+                                pass
+                        perm_sym, perm_text, perm_rank, full_mode = effective_user_perms(
+                            st_mode, st_uid, st_gid, is_dir
+                        )
+                        ext = p.suffix.lower()
+                        entries.append(
+                            FileEntry(
+                                name=name,
+                                path=p,
+                                is_dir=is_dir,
+                                is_link=is_link,
+                                size=size,
+                                mtime=mtime,
+                                icon_name=icon_name_for_entry(p, is_dir),
+                                kind_label=type_label_for_entry(p, is_dir, is_link),
+                                is_image=(not is_dir) and (ext in IMAGE_EXTS),
+                                perm_sym=perm_sym,
+                                perm_text=perm_text,
+                                perm_rank=perm_rank,
+                                full_mode=full_mode,
+                            )
+                        )
+            except PermissionError:
+                GLib.idle_add(lambda: (self._flash_status(f"无权限访问: {target}"), False)[1])
+                return
+            except OSError as e:
+                GLib.idle_add(lambda err=str(e): (self._flash_status(f"读取失败: {err}"), False)[1])
+                return
+
+            GLib.idle_add(self._apply_directory_entries, gen, entries, free_bytes, dir_perm)
+
+        threading.Thread(target=_worker, name="clarity-files-scan", daemon=True).start()
+
+    def _apply_directory_entries(
+        self,
+        gen: int,
+        entries: List[FileEntry],
+        free_bytes: int,
+        dir_perm: Tuple[str, str, int, str],
+    ) -> bool:
+        if gen != self._scan_gen:
+            return False
+        self._all_entries = entries
+        self._free_bytes = free_bytes
+        self._dir_perm = dir_perm
+        self._refresh_view()
+        return False
+
+    def _refresh_view(self) -> None:
+        q = self._search_text
+        filtered: List[FileEntry] = []
+        dir_count = 0
+        file_count = 0
+        total_file_bytes = 0
+
+        for e in self._all_entries:
+            if not self._show_hidden and e.name.startswith("."):
+                continue
+            if q and q not in e.name.lower():
+                continue
+            filtered.append(e)
+            if e.is_dir:
+                dir_count += 1
+            else:
+                file_count += 1
+                total_file_bytes += e.size
+
+        # Folders always grouped first, then sort by active key
+        key = self._sort_key
+        desc = self._sort_desc
+        if key == "name":
+            filtered.sort(key=lambda e: e.name.lower(), reverse=desc)
+        elif key == "perm":
+            filtered.sort(key=lambda e: (e.perm_rank, e.name.lower()), reverse=desc)
+        elif key == "mtime":
+            filtered.sort(key=lambda e: e.mtime, reverse=desc)
+        elif key == "size":
+            filtered.sort(key=lambda e: e.size, reverse=desc)
+        elif key == "kind":
+            filtered.sort(key=lambda e: (e.kind_label.lower(), e.name.lower()), reverse=desc)
+        filtered.sort(key=lambda e: (0 if e.is_dir else 1))
+
+        rows = [FileRow(e) for e in filtered]
+        self._store.splice(0, self._store.get_n_items(), rows)
+
+        if len(rows) == 0:
+            self._empty_label.set_text("没有匹配的文件" if q else "此文件夹为空")
+            self._view_stack.set_visible_child_name("empty")
+        else:
+            self._view_stack.set_visible_child_name(self._view_mode)
+
+        self._dir_count = dir_count
+        self._file_count = file_count
+        self._total_file_bytes = total_file_bytes
+
+        # Auto-select & reveal target items requested via org.freedesktop.FileManager1.ShowItems
+        if self._pending_select_names:
+            targets = set(self._pending_select_names)
+            self._pending_select_names = []
+            self._sel.unselect_all()
+            first_idx = -1
+            for i, e in enumerate(filtered):
+                if e.name in targets:
+                    self._sel.select_item(i, False)
+                    if first_idx < 0:
+                        first_idx = i
+            if first_idx >= 0:
+                view = self._list_view if self._view_mode == "list" else self._grid_view
+                try:
+                    view.scroll_to(first_idx, Gtk.ListScrollFlags.FOCUS, None)
+                except Exception:
+                    pass
+
+        if self._pending_properties_path is not None:
+            prop_p = self._pending_properties_path
+            self._pending_properties_path = None
+            GLib.idle_add(lambda p=prop_p: (self._show_properties_for(p), False)[1])
+
+        self._update_status_bar()
+
+    def reveal_items(self, paths: List[Path], show_properties: bool = False) -> None:
+        if not paths:
+            return
+        first = paths[0]
+        if first.is_dir() and not show_properties:
+            self.navigate(first)
+            return
+        parent = first.parent if first.parent.is_dir() else Path.home()
+        names = [p.name for p in paths if p.parent == parent]
+        if any(n.startswith(".") for n in names) and not self._show_hidden:
+            self._show_hidden = True
+            self._update_toolbar_states()
+        self._pending_select_names = names
+        self._pending_properties_path = first if show_properties else None
+        self.navigate(parent)
+
+    # ---- Grid & List Factories ----------------------------------------------
+    def _on_grid_setup(self, _factory, list_item: Gtk.ListItem) -> None:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+        box.set_size_request(112, 104)
+        box.set_halign(Gtk.Align.CENTER)
+        box.set_valign(Gtk.Align.START)
+
+        overlay = Gtk.Overlay()
+        overlay.set_size_request(62, 62)
+        overlay.set_halign(Gtk.Align.CENTER)
+
+        img = Gtk.Image()
+        img.set_pixel_size(52)
+        img.set_halign(Gtk.Align.CENTER)
+        img.set_valign(Gtk.Align.CENTER)
+        overlay.set_child(img)
+
+        pic = Gtk.Picture()
+        pic.set_size_request(58, 58)
+        pic.set_can_shrink(True)
+        pic.set_content_fit(Gtk.ContentFit.COVER)
+        pic.add_css_class("cf-thumb-box")
+        pic.set_halign(Gtk.Align.CENTER)
+        pic.set_valign(Gtk.Align.CENTER)
+        pic.set_visible(False)
+        overlay.add_overlay(pic)
+
+        badge = Gtk.Label(label="↗")
+        badge.add_css_class("cf-link-badge")
+        badge.set_halign(Gtk.Align.END)
+        badge.set_valign(Gtk.Align.END)
+        badge.set_margin_end(2)
+        badge.set_margin_bottom(2)
+        badge.set_visible(False)
+        overlay.add_overlay(badge)
+
+        pbadge = Gtk.Label(label="")
+        pbadge.add_css_class("cf-perm-badge-grid")
+        pbadge.set_halign(Gtk.Align.START)
+        pbadge.set_valign(Gtk.Align.END)
+        pbadge.set_margin_start(1)
+        pbadge.set_margin_bottom(2)
+        pbadge.set_visible(False)
+        overlay.add_overlay(pbadge)
+
+        lbl = Gtk.Label()
+        lbl.add_css_class("cf-grid-name")
+        lbl.set_justify(Gtk.Justification.CENTER)
+        lbl.set_wrap(True)
+        lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        lbl.set_lines(2)
+        lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        lbl.set_max_width_chars(14)
+
+        box.append(overlay)
+        box.append(lbl)
+        box._img = img        # type: ignore[attr-defined]
+        box._pic = pic        # type: ignore[attr-defined]
+        box._badge = badge    # type: ignore[attr-defined]
+        box._pbadge = pbadge  # type: ignore[attr-defined]
+        box._lbl = lbl        # type: ignore[attr-defined]
+        box._bound_key = None  # type: ignore[attr-defined]
+        list_item.set_child(box)
+
+    def _on_grid_bind(self, _factory, list_item: Gtk.ListItem) -> None:
+        row: FileRow = list_item.get_item()
+        e = row.entry
+        box = list_item.get_child()
+        img: Gtk.Image = box._img        # type: ignore[attr-defined]
+        pic: Gtk.Picture = box._pic      # type: ignore[attr-defined]
+        badge: Gtk.Label = box._badge    # type: ignore[attr-defined]
+        pbadge: Gtk.Label = box._pbadge  # type: ignore[attr-defined]
+        lbl: Gtk.Label = box._lbl        # type: ignore[attr-defined]
+
+        lbl.set_text(e.name)
+        size_part = f" · {fmt_size(e.size)}" if not e.is_dir else ""
+        box.set_tooltip_text(
+            f"{e.name}\n{e.kind_label}{size_part}\n我的权限: {e.perm_sym} ({e.perm_text}) · {e.full_mode}"
+        )
+        badge.set_visible(e.is_link)
+        # Show compact permission tag in grid for restricted / non-writable items
+        for cls in ("cf-perm-none", "cf-perm-ro", "cf-perm-rw"):
+            pbadge.remove_css_class(cls)
+        if e.perm_rank == 0:
+            pbadge.set_text("无权" if self._places.perm_style == "text" else "---")
+            pbadge.add_css_class("cf-perm-none")
+            pbadge.set_visible(True)
+        elif "w" not in e.perm_sym:
+            pbadge.set_text(self._perm_display(e))
+            pbadge.add_css_class("cf-perm-ro")
+            pbadge.set_visible(True)
+        else:
+            pbadge.set_visible(False)
+        img.set_from_icon_name(e.icon_name)
+        img.set_visible(True)
+        pic.set_visible(False)
+        pic.set_paintable(None)
+
+        key = (str(e.path), e.mtime)
+        box._bound_key = key  # type: ignore[attr-defined]
+
+        if e.is_image:
+            hit, tex = self._thumbs.get_cached(e.path, e.mtime)
+            if hit:
+                if tex is not None:
+                    pic.set_paintable(tex)
+                    pic.set_visible(True)
+                    img.set_visible(False)
+            else:
+                def _on_thumb(t: Optional[Gdk.Texture], b=box, k=key) -> None:
+                    if getattr(b, "_bound_key", None) != k or t is None:
+                        return
+                    b._pic.set_paintable(t)
+                    b._pic.set_visible(True)
+                    b._img.set_visible(False)
+
+                self._thumbs.request(e.path, e.mtime, _on_thumb)
+
+    def _on_list_setup(self, _factory, list_item: Gtk.ListItem) -> None:
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        name_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        name_box.set_size_request(260, -1)
+        name_box.set_hexpand(True)
+        icon = Gtk.Image()
+        icon.set_pixel_size(20)
+        name_lbl = Gtk.Label(xalign=0.0)
+        name_lbl.set_hexpand(True)
+        name_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        name_box.append(icon)
+        name_box.append(name_lbl)
+        row.append(name_box)
+
+        perm_lbl = Gtk.Label(xalign=0.5)
+        perm_lbl.set_size_request(96, -1)
+        perm_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        row.append(perm_lbl)
+
+        mtime_lbl = Gtk.Label(xalign=1.0)
+        mtime_lbl.set_size_request(112, -1)
+        mtime_lbl.add_css_class("cf-mono")
+        row.append(mtime_lbl)
+
+        size_lbl = Gtk.Label(xalign=1.0)
+        size_lbl.set_size_request(84, -1)
+        size_lbl.add_css_class("cf-mono")
+        row.append(size_lbl)
+
+        kind_lbl = Gtk.Label(xalign=0.0)
+        kind_lbl.set_size_request(96, -1)
+        kind_lbl.add_css_class("cf-muted")
+        kind_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        row.append(kind_lbl)
+
+        row._icon = icon        # type: ignore[attr-defined]
+        row._name = name_lbl    # type: ignore[attr-defined]
+        row._perm = perm_lbl    # type: ignore[attr-defined]
+        row._mtime = mtime_lbl  # type: ignore[attr-defined]
+        row._size = size_lbl    # type: ignore[attr-defined]
+        row._kind = kind_lbl    # type: ignore[attr-defined]
+        list_item.set_child(row)
+
+    def _on_list_bind(self, _factory, list_item: Gtk.ListItem) -> None:
+        item: FileRow = list_item.get_item()
+        e = item.entry
+        row = list_item.get_child()
+        row._icon.set_from_icon_name(e.icon_name)  # type: ignore[attr-defined]
+        row._name.set_text(e.name + ("  ↗" if e.is_link else ""))  # type: ignore[attr-defined]
+        perm_lbl: Gtk.Label = row._perm  # type: ignore[attr-defined]
+        perm_lbl.set_text(self._perm_display(e))
+        for cls in ("cf-mono", "cf-perm-none", "cf-perm-rw", "cf-perm-ro"):
+            perm_lbl.remove_css_class(cls)
+        if self._places.perm_style == "symbolic":
+            perm_lbl.add_css_class("cf-mono")
+        if e.perm_rank == 0:
+            perm_lbl.add_css_class("cf-perm-none")
+        elif "w" in e.perm_sym:
+            perm_lbl.add_css_class("cf-perm-rw")
+        else:
+            perm_lbl.add_css_class("cf-perm-ro")
+        perm_lbl.set_tooltip_text(f"我的权限: {e.perm_sym} ({e.perm_text})\n完整权限: {e.full_mode}")
+        row.set_tooltip_text(f"{e.name} · 我的权限: {e.perm_sym} ({e.perm_text}) · {e.full_mode}")
+        row._mtime.set_text(fmt_mtime(e.mtime))  # type: ignore[attr-defined]
+        row._size.set_text("--" if e.is_dir else fmt_size(e.size))  # type: ignore[attr-defined]
+        row._kind.set_text(e.kind_label)  # type: ignore[attr-defined]
+
+    # ---- Selection & View Controls ------------------------------------------
+    def _selected_entries(self) -> List[FileEntry]:
+        out: List[FileEntry] = []
+        bs = self._sel.get_selection()
+        ok, it, val = Gtk.BitsetIter.init_first(bs)
+        while ok:
+            row = self._store.get_item(val)
+            if row is not None:
+                out.append(row.entry)
+            ok, val = it.next()
+        return out
+
+    def _on_selection_changed(self, *_args) -> None:
+        self._update_status_bar()
+
+    def _update_status_bar(self) -> None:
+        sel = self._selected_entries()
+        if sel:
+            sel_bytes = sum(e.size for e in sel if not e.is_dir)
+            extra = f" ({fmt_size(sel_bytes)})" if sel_bytes > 0 else ""
+            perm_hint = ""
+            if len(sel) == 1:
+                e0 = sel[0]
+                perm_hint = f" · 我的权限: {e0.perm_sym} ({e0.perm_text})"
+            self._status_left.set_text(f"已选中 {len(sel)} 项{extra}{perm_hint}")
+        else:
+            d = getattr(self, "_dir_count", 0)
+            f = getattr(self, "_file_count", 0)
+            b = getattr(self, "_total_file_bytes", 0)
+            dp = getattr(self, "_dir_perm", None)
+            dp_hint = ""
+            if dp:
+                dp_disp = dp[1] if self._places.perm_style == "text" else dp[0]
+                dp_hint = f" · 当前目录权限: {dp_disp}"
+            self._status_left.set_text(f"{d} 个文件夹 · {f} 个文件 ({fmt_size(b)}){dp_hint}")
+
+        free_b = getattr(self, "_free_bytes", -1)
+        clip_tag = ""
+        if self._clipboard_paths:
+            op = "已复制" if self._clipboard_mode == "copy" else "已剪切"
+            clip_tag = f"{op} {len(self._clipboard_paths)} 项 · "
+        free_tag = f"可用 {fmt_size(free_b)}" if free_b >= 0 else ""
+        self._status_right.set_text(clip_tag + free_tag)
+
+    def _flash_status(self, msg: str, ms: int = 2600) -> None:
+        self._status_left.set_text(msg)
+        if self._status_flash_id:
+            GLib.source_remove(self._status_flash_id)
+        self._status_flash_id = GLib.timeout_add(ms, self._restore_status)
+
+    def _restore_status(self) -> bool:
+        self._status_flash_id = 0
+        self._update_status_bar()
+        return False
+
+    def _set_view_mode(self, mode: str) -> None:
+        self._view_mode = mode
+        self._update_toolbar_states()
+        if self._store.get_n_items() > 0:
+            self._view_stack.set_visible_child_name(mode)
+
+    def _toggle_hidden(self) -> None:
+        self._show_hidden = not self._show_hidden
+        self._update_toolbar_states()
+        self._refresh_view()
+
+    def _on_search_changed(self, entry: Gtk.SearchEntry) -> None:
+        self._search_text = entry.get_text().strip().lower()
+        self._refresh_view()
+
+    def _toggle_sort(self, key: str) -> None:
+        if self._sort_key == key:
+            self._sort_desc = not self._sort_desc
+        else:
+            self._sort_key = key
+            self._sort_desc = key in ("mtime", "size")
+        self._update_sort_headers()
+        self._refresh_view()
+
+    def _update_sort_headers(self) -> None:
+        arrow = " ↓" if self._sort_desc else " ↑"
+        for key, lbl_text, _w, _e, _a in self._list_cols:
+            btn = self._col_btns[key]
+            lbl: Gtk.Label = btn.get_child()
+            if key == self._sort_key:
+                btn.add_css_class("sorted")
+                lbl.set_text(lbl_text + arrow)
+            else:
+                btn.remove_css_class("sorted")
+                lbl.set_text(lbl_text)
+
+    # ---- File Activation & Operations ---------------------------------------
+    def _on_item_activate(self, _view, pos: int) -> None:
+        row: Optional[FileRow] = self._store.get_item(pos)
+        if row is None:
+            return
+        self._open_entry(row.entry)
+
+    def _open_entry(self, e: FileEntry) -> None:
+        if e.is_dir:
+            self.navigate(e.path)
+            return
+        try:
+            uri = e.path.as_uri()
+            Gio.AppInfo.launch_default_for_uri(uri, None)
+        except Exception:
+            try:
+                subprocess.Popen(["xdg-open", str(e.path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except Exception as err:
+                self._flash_status(f"无法打开 {e.name}: {err}")
+
+    def _open_in_terminal(self, path: Path) -> None:
+        target = path if path.is_dir() else path.parent
+        local_term = Path.home() / ".local" / "bin" / "clarity-term"
+        cmd = [str(local_term) if local_term.is_file() else "clarity-term", "-d", str(target)]
+        try:
+            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:
+            subprocess.Popen(["kitty", "--directory", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def _copy_selection(self, cut: bool = False) -> None:
+        sel = self._selected_entries()
+        if not sel:
+            return
+        self._clipboard_mode = "cut" if cut else "copy"
+        self._clipboard_paths = [e.path for e in sel]
+        # Mirror URIs to Wayland clipboard for cross-app paste
+        try:
+            uris = "\n".join(p.as_uri() for p in self._clipboard_paths)
+            p = subprocess.Popen(["wl-copy", "--type", "text/uri-list"], stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            p.communicate(uris.encode("utf-8"), timeout=1)
+        except Exception:
+            pass
+        self._update_status_bar()
+        self._flash_status(f"{'已剪切' if cut else '已复制'} {len(sel)} 项")
+
+    def _copy_paths_text(self) -> None:
+        sel = self._selected_entries()
+        paths = [str(e.path) for e in sel] if sel else [str(self._current_dir)]
+        try:
+            p = subprocess.Popen(["wl-copy"], stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            p.communicate("\n".join(paths).encode("utf-8"), timeout=1)
+            self._flash_status(f"已复制路径 ({len(paths)} 项)")
+        except Exception:
+            pass
+
+    def _unique_dest(self, dest_dir: Path, name: str) -> Path:
+        cand = dest_dir / name
+        if not cand.exists():
+            return cand
+        stem = Path(name).stem
+        suf = Path(name).suffix
+        idx = 1
+        while True:
+            cand = dest_dir / f"{stem} ({idx}){suf}"
+            if not cand.exists():
+                return cand
+            idx += 1
+
+    def _paste_clipboard(self) -> None:
+        if not self._clipboard_paths:
+            return
+        mode = self._clipboard_mode
+        sources = list(self._clipboard_paths)
+        dest_dir = self._current_dir
+        self._flash_status(f"正在{'移动' if mode == 'cut' else '复制'} {len(sources)} 项...")
+
+        def _worker() -> None:
+            ok_cnt = 0
+            err_msg = ""
+            for src in sources:
+                if not src.exists():
+                    continue
+                try:
+                    dst = self._unique_dest(dest_dir, src.name)
+                    if mode == "cut":
+                        if src.parent == dest_dir:
+                            continue
+                        shutil.move(str(src), str(dst))
+                    else:
+                        if src.is_dir():
+                            shutil.copytree(str(src), str(dst), symlinks=True)
+                        else:
+                            shutil.copy2(str(src), str(dst))
+                    ok_cnt += 1
+                except Exception as e:
+                    err_msg = str(e)
+
+            def _done() -> bool:
+                if mode == "cut":
+                    self._clipboard_paths = []
+                    self._clipboard_mode = ""
+                self._load_directory_async()
+                if err_msg:
+                    self._flash_status(f"完成 {ok_cnt} 项，部分失败: {err_msg}", 4000)
+                else:
+                    self._flash_status(f"已{'移动' if mode == 'cut' else '粘贴'} {ok_cnt} 项")
+                return False
+
+            GLib.idle_add(_done)
+
+        threading.Thread(target=_worker, name="clarity-files-paste", daemon=True).start()
+
+    def _trash_selection(self) -> None:
+        sel = self._selected_entries()
+        if not sel:
+            return
+        ok = 0
+        for e in sel:
+            try:
+                Gio.File.new_for_path(str(e.path)).trash(None)
+                ok += 1
+            except Exception as err:
+                self._flash_status(f"移至回收站失败: {err}")
+        if ok > 0:
+            self._load_directory_async()
+            self._flash_status(f"已移至回收站 ({ok} 项)")
+
+    def _delete_permanently_prompt(self) -> None:
+        sel = self._selected_entries()
+        if not sel:
+            return
+        names = ", ".join(e.name for e in sel[:3]) + (f" 等 {len(sel)} 项" if len(sel) > 3 else "")
+        dlg = Adw.MessageDialog(
+            transient_for=self,
+            heading="永久删除？",
+            body=f"将不可恢复地删除：{names}",
+        )
+        dlg.add_response("cancel", "取消")
+        dlg.add_response("delete", "永久删除")
+        dlg.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
+        dlg.set_default_response("cancel")
+
+        def _resp(_d, resp: str) -> None:
+            if resp != "delete":
+                return
+            ok = 0
+            for e in sel:
+                try:
+                    if e.is_dir and not e.is_link:
+                        shutil.rmtree(str(e.path))
+                    else:
+                        e.path.unlink()
+                    ok += 1
+                except Exception as err:
+                    self._flash_status(f"删除失败: {err}")
+            self._load_directory_async()
+            self._flash_status(f"已永久删除 {ok} 项")
+
+        dlg.connect("response", _resp)
+        dlg.present()
+
+    def _prompt_text_dialog(self, heading: str, initial: str, ok_label: str, on_accept) -> None:
+        dlg = Adw.MessageDialog(transient_for=self, heading=heading)
+        entry = Gtk.Entry()
+        entry.set_text(initial)
+        entry.set_activates_default(True)
+        dlg.set_extra_child(entry)
+        dlg.add_response("cancel", "取消")
+        dlg.add_response("ok", ok_label)
+        dlg.set_response_appearance("ok", Adw.ResponseAppearance.SUGGESTED)
+        dlg.set_default_response("ok")
+
+        def _resp(_d, resp: str) -> None:
+            if resp == "ok":
+                val = entry.get_text().strip()
+                if val:
+                    on_accept(val)
+
+        dlg.connect("response", _resp)
+        dlg.present()
+        entry.grab_focus()
+        if "." in initial and not initial.startswith("."):
+            entry.select_region(0, initial.rfind("."))
+        else:
+            entry.select_region(0, -1)
+
+    def _prompt_new_folder(self) -> None:
+        def _create(name: str) -> None:
+            try:
+                (self._current_dir / name).mkdir(parents=False, exist_ok=False)
+                self._load_directory_async()
+                self._flash_status(f"已创建文件夹: {name}")
+            except Exception as e:
+                self._flash_status(f"创建失败: {e}")
+
+        self._prompt_text_dialog("新建文件夹", "新建文件夹", "创建", _create)
+
+    def _prompt_new_file(self) -> None:
+        def _create(name: str) -> None:
+            try:
+                (self._current_dir / name).touch(exist_ok=False)
+                self._load_directory_async()
+                self._flash_status(f"已创建文件: {name}")
+            except Exception as e:
+                self._flash_status(f"创建失败: {e}")
+
+        self._prompt_text_dialog("新建空文件", "untitled.txt", "创建", _create)
+
+    def _prompt_rename(self) -> None:
+        sel = self._selected_entries()
+        if len(sel) != 1:
+            return
+        target = sel[0]
+
+        def _rename(new_name: str) -> None:
+            if new_name == target.name or "/" in new_name:
+                return
+            try:
+                target.path.rename(target.path.parent / new_name)
+                self._load_directory_async()
+                self._flash_status(f"已重命名为 {new_name}")
+            except Exception as e:
+                self._flash_status(f"重命名失败: {e}")
+
+        self._prompt_text_dialog("重命名", target.name, "确定", _rename)
+
+    def _show_properties(self) -> None:
+        sel = self._selected_entries()
+        target = sel[0].path if sel else self._current_dir
+        self._show_properties_for(target)
+
+    def _show_properties_for(self, target: Path) -> None:
+        try:
+            st = target.stat()
+            is_dir = stat.S_ISDIR(st.st_mode)
+            mode_str = stat.filemode(st.st_mode)
+            mtime_str = datetime.datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+            mime, _ = mimetypes.guess_type(str(target))
+            size_str = f"{len(list(target.iterdir()))} 项" if is_dir else f"{fmt_size(st.st_size)} ({st.st_size:,} 字节)"
+            body = (
+                f"路径：{target}\n"
+                f"类型：{'目录 (inode/directory)' if is_dir else (mime or '普通文件')}\n"
+                f"大小：{size_str}\n"
+                f"权限：{mode_str}\n"
+                f"修改时间：{mtime_str}"
+            )
+        except Exception as e:
+            body = f"无法读取属性: {e}"
+
+        dlg = Adw.MessageDialog(transient_for=self, heading=target.name or str(target), body=body)
+        dlg.add_response("close", "关闭")
+        dlg.set_default_response("close")
+        dlg.present()
+
+    # ---- Right-Click Context Menu -------------------------------------------
+    def _attach_context_menu(self, widget: Gtk.Widget) -> None:
+        click = Gtk.GestureClick()
+        click.set_button(3)
+        click.connect("pressed", lambda g, n, x, y, w=widget: self._on_right_click(w, x, y))
+        widget.add_controller(click)
+
+    def _on_right_click(self, parent_widget: Gtk.Widget, x: float, y: float) -> None:
+        sel = self._selected_entries()
+        pop = Gtk.Popover()
+        pop.set_parent(parent_widget)
+        rect = Gdk.Rectangle()
+        rect.x, rect.y, rect.width, rect.height = int(x), int(y), 1, 1
+        pop.set_pointing_to(rect)
+        pop.set_has_arrow(False)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        box.set_margin_top(4)
+        box.set_margin_bottom(4)
+        box.set_margin_start(4)
+        box.set_margin_end(4)
+
+        def add_item(label: str, cb, enabled: bool = True) -> None:
+            b = Gtk.Button(label=label)
+            b.set_halign(Gtk.Align.FILL)
+            b.add_css_class("flat")
+            b.set_sensitive(enabled)
+            b.get_child().set_xalign(0.0)
+            b.connect("clicked", lambda _b: (pop.popdown(), cb()))
+            box.append(b)
+
+        if sel:
+            add_item("打开", lambda: self._open_entry(sel[0]), len(sel) == 1)
+            if len(sel) == 1 and sel[0].is_dir:
+                pin_lbl = "取消快捷访问" if self._places.is_pinned(sel[0].path) else "固定到快捷访问"
+                add_item(pin_lbl, lambda: self._toggle_pin_dir(sel[0].path))
+                add_item("在此打开终端", lambda: self._open_in_terminal(sel[0].path))
+            box.append(Gtk.Separator())
+            add_item("复制 (Ctrl+C)", lambda: self._copy_selection(False))
+            add_item("剪切 (Ctrl+X)", lambda: self._copy_selection(True))
+            add_item("复制路径", self._copy_paths_text)
+            if len(sel) == 1:
+                add_item("重命名 (F2)", self._prompt_rename)
+            box.append(Gtk.Separator())
+            add_item("移至回收站 (Delete)", self._trash_selection)
+            add_item("永久删除 (Shift+Del)", self._delete_permanently_prompt)
+            box.append(Gtk.Separator())
+            add_item("属性", self._show_properties)
+        else:
+            pin_cur_lbl = "取消当前目录快捷访问" if self._places.is_pinned(self._current_dir) else "将当前目录固定到快捷访问 (Ctrl+D)"
+            add_item(pin_cur_lbl, lambda: self._toggle_pin_dir(self._current_dir))
+            box.append(Gtk.Separator())
+            add_item("新建文件夹 (Ctrl+Shift+N)", self._prompt_new_folder)
+            add_item("新建空文件", self._prompt_new_file)
+            add_item("粘贴 (Ctrl+V)", self._paste_clipboard, bool(self._clipboard_paths))
+            box.append(Gtk.Separator())
+            add_item("在此打开终端 (Ctrl+T)", lambda: self._open_in_terminal(self._current_dir))
+            add_item("复制当前路径", self._copy_paths_text)
+            add_item("显示隐藏文件 (Ctrl+H)", self._toggle_hidden)
+            add_item("切换权限显示 (rwx / 文字)", self._toggle_perm_style)
+            add_item("刷新 (F5)", self._load_directory_async)
+            box.append(Gtk.Separator())
+            add_item("属性", self._show_properties)
+
+        pop.set_child(box)
+        pop.connect("closed", lambda p: p.unparent())
+        pop.popup()
+
+    # ---- Keyboard Shortcuts -------------------------------------------------
+    def _install_shortcuts(self) -> None:
+        ctrl = Gtk.EventControllerKey()
+        ctrl.connect("key-pressed", self._on_key_pressed)
+        self.add_controller(ctrl)
+
+    def _on_key_pressed(self, _ctrl, keyval: int, _keycode: int, state: Gdk.ModifierType) -> bool:
+        editing = self._search_entry.has_focus() or self._path_entry.has_focus()
+        mod = state & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK | Gdk.ModifierType.ALT_MASK)
+
+        if mod == Gdk.ModifierType.CONTROL_MASK:
+            if keyval in (Gdk.KEY_w, Gdk.KEY_W, Gdk.KEY_q, Gdk.KEY_Q):
+                self.close()
+                return True
+            if keyval in (Gdk.KEY_l, Gdk.KEY_L):
+                self._begin_path_edit()
+                return True
+            if keyval in (Gdk.KEY_f, Gdk.KEY_F):
+                self._search_entry.grab_focus()
+                return True
+            if keyval in (Gdk.KEY_h, Gdk.KEY_H):
+                self._toggle_hidden()
+                return True
+            if keyval in (Gdk.KEY_t, Gdk.KEY_T):
+                self._open_in_terminal(self._current_dir)
+                return True
+            if keyval in (Gdk.KEY_d, Gdk.KEY_D):
+                self._toggle_pin_dir(self._current_dir)
+                return True
+            if keyval in (Gdk.KEY_r, Gdk.KEY_R):
+                self._load_directory_async()
+                return True
+            if not editing:
+                if keyval in (Gdk.KEY_c, Gdk.KEY_C):
+                    self._copy_selection(False)
+                    return True
+                if keyval in (Gdk.KEY_x, Gdk.KEY_X):
+                    self._copy_selection(True)
+                    return True
+                if keyval in (Gdk.KEY_v, Gdk.KEY_V):
+                    self._paste_clipboard()
+                    return True
+                if keyval in (Gdk.KEY_a, Gdk.KEY_A):
+                    self._sel.select_all()
+                    return True
+
+        if mod == (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK):
+            if keyval in (Gdk.KEY_n, Gdk.KEY_N):
+                self._prompt_new_folder()
+                return True
+            if keyval in (Gdk.KEY_c, Gdk.KEY_C):
+                self._copy_paths_text()
+                return True
+
+        if mod == Gdk.ModifierType.ALT_MASK:
+            if keyval == Gdk.KEY_Left:
+                self._go_back()
+                return True
+            if keyval == Gdk.KEY_Right:
+                self._go_forward()
+                return True
+            if keyval == Gdk.KEY_Up:
+                self._go_up()
+                return True
+
+        if not editing:
+            if keyval == Gdk.KEY_F2:
+                self._prompt_rename()
+                return True
+            if keyval == Gdk.KEY_F5:
+                self._load_directory_async()
+                return True
+            if keyval == Gdk.KEY_BackSpace:
+                self._go_up()
+                return True
+            if keyval == Gdk.KEY_Delete:
+                if mod == Gdk.ModifierType.SHIFT_MASK:
+                    self._delete_permanently_prompt()
+                else:
+                    self._trash_selection()
+                return True
+        elif keyval == Gdk.KEY_Escape and self._search_entry.has_focus():
+            self._search_entry.set_text("")
+            return True
+
+        return False
+
+
+FILE_MANAGER_1_XML = """
+<node>
+  <interface name='org.freedesktop.FileManager1'>
+    <method name='ShowFolders'>
+      <arg type='as' name='URIs' direction='in'/>
+      <arg type='s' name='StartupId' direction='in'/>
+    </method>
+    <method name='ShowItems'>
+      <arg type='as' name='URIs' direction='in'/>
+      <arg type='s' name='StartupId' direction='in'/>
+    </method>
+    <method name='ShowItemProperties'>
+      <arg type='as' name='URIs' direction='in'/>
+      <arg type='s' name='StartupId' direction='in'/>
+    </method>
+  </interface>
+</node>
+"""
+
+
+def _uri_to_path(raw: str) -> Optional[Path]:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    if s.startswith("file://"):
+        s = urllib.parse.unquote(urllib.parse.urlparse(s).path)
+    p = Path(s).expanduser()
+    return p if p.exists() or p.parent.exists() else None
+
+
+class ClarityFilesApp(Adw.Application):
+    def __init__(self) -> None:
+        super().__init__(
+            application_id=APP_ID,
+            flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE,
+        )
+        self._win: Optional[ClarityFilesWindow] = None
+        self._fm_reg_id: int = 0
+        self._fm_name_id: int = 0
+        self._service_hold: bool = False
+
+    def _ensure_window(self, initial_dir: Optional[Path] = None) -> ClarityFilesWindow:
+        if self._win is None:
+            self._win = ClarityFilesWindow(self, initial_dir=initial_dir)
+            self._win.connect("close-request", self._on_window_closed)
+        return self._win
+
+    def _on_window_closed(self, _win) -> bool:
+        self._win = None
+        self._release_service_hold()
+        return False
+
+    def _release_service_hold(self) -> None:
+        if self._service_hold:
+            self._service_hold = False
+            self.release()
+
+    def _register_filemanager1(self) -> None:
+        if self._fm_name_id:
+            return
+        conn = self.get_dbus_connection()
+        if conn is None:
+            return
+        try:
+            node = Gio.DBusNodeInfo.new_for_xml(FILE_MANAGER_1_XML)
+            self._fm_reg_id = conn.register_object(
+                "/org/freedesktop/FileManager1",
+                node.interfaces[0],
+                self._on_fm1_method_call,
+                None,
+                None,
+            )
+            self._fm_name_id = Gio.bus_own_name_on_connection(
+                conn,
+                "org.freedesktop.FileManager1",
+                Gio.BusNameOwnerFlags.ALLOW_REPLACEMENT | Gio.BusNameOwnerFlags.REPLACE,
+                None,
+                None,
+            )
+        except Exception:
+            pass
+
+    def _on_fm1_method_call(self, _conn, _sender, _path, _iface, method_name, parameters, invocation) -> None:
+        try:
+            uris = list(parameters.unpack()[0]) if parameters else []
+            paths = [p for p in (_uri_to_path(u) for u in uris) if p is not None]
+            if method_name == "ShowFolders":
+                target = paths[0] if paths else Path.home()
+                if target.is_file():
+                    target = target.parent
+                win = self._ensure_window(initial_dir=target)
+                win.navigate(target)
+                win.present()
+            elif method_name == "ShowItems":
+                win = self._ensure_window()
+                if paths:
+                    win.reveal_items(paths, show_properties=False)
+                win.present()
+            elif method_name == "ShowItemProperties":
+                win = self._ensure_window()
+                if paths:
+                    win.reveal_items(paths, show_properties=True)
+                win.present()
+            self._release_service_hold()
+            invocation.return_value(None)
+        except Exception as e:
+            invocation.return_dbus_error("io.clarity.Files.Error", str(e))
+
+    def do_startup(self) -> None:
+        Adw.Application.do_startup(self)
+        self._register_filemanager1()
+
+    def do_shutdown(self) -> None:
+        conn = self.get_dbus_connection()
+        if self._fm_name_id:
+            Gio.bus_unown_name(self._fm_name_id)
+            self._fm_name_id = 0
+        if conn is not None and self._fm_reg_id:
+            try:
+                conn.unregister_object(self._fm_reg_id)
+            except Exception:
+                pass
+            self._fm_reg_id = 0
+        Adw.Application.do_shutdown(self)
+
+    def _parse_paths(self, argv: List[str]) -> List[Path]:
+        out: List[Path] = []
+        for arg in argv[1:]:
+            if not arg or arg.startswith("-"):
+                continue
+            p = _uri_to_path(arg)
+            if p is not None:
+                out.append(p)
+        return out
+
+    def do_command_line(self, command_line: Gio.ApplicationCommandLine) -> int:
+        argv = command_line.get_arguments()
+        if "--dbus-service" in argv or "--gapplication-service" in argv:
+            # Stay alive briefly to receive the incoming org.freedesktop.FileManager1
+            # D-Bus activation call; exits automatically if nothing arrives or after window closes.
+            if not self._service_hold and self._win is None:
+                self._service_hold = True
+                self.hold()
+                GLib.timeout_add_seconds(8, lambda: (self._release_service_hold(), False)[1])
+            return 0
+
+        paths = self._parse_paths(argv)
+        if paths and paths[0].is_file():
+            win = self._ensure_window(initial_dir=paths[0].parent)
+            win.reveal_items(paths, show_properties=False)
+        else:
+            target = paths[0] if (paths and paths[0].is_dir()) else None
+            if self._win is None:
+                win = self._ensure_window(initial_dir=target)
+            else:
+                win = self._win
+                if target is not None:
+                    win.navigate(target)
+        win.present()
+        return 0
+
+    def do_activate(self) -> None:
+        win = self._ensure_window()
+        win.present()
+
+
+def main() -> int:
+    app = ClarityFilesApp()
+    return app.run(sys.argv)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

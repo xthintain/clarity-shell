@@ -547,6 +547,9 @@ namespace Clarity::WM {
                 auto       mon     = w->m_monitor.lock();
                 const auto monName = mon ? mon->m_name : std::string{};
                 const int  fsMode  = Compat::windowFullscreenModeInt(w);
+                CBox       box     = w->getWindowMainSurfaceBox();
+                if (box.width <= 1.0 || box.height <= 1.0)
+                    box = Compat::windowGoalBox(w);
 
                 if (!first)
                     out += ",";
@@ -555,6 +558,7 @@ namespace Clarity::WM {
                 out += std::format(
                     "{{\"address\":\"{}\",\"class\":\"{}\",\"title\":\"{}\","
                     "\"workspaceId\":{},\"workspaceName\":\"{}\",\"monitor\":\"{}\","
+                    "\"x\":{},\"y\":{},\"width\":{},\"height\":{},"
                     "\"minimized\":{},\"maximized\":{},\"active\":{},\"floating\":{},"
                     "\"fullscreen\":{},\"minimizedSeq\":{}}}",
                     Compat::windowAddrHex(w),
@@ -563,6 +567,10 @@ namespace Clarity::WM {
                     wsId,
                     jsonEscape(wsName),
                     jsonEscape(monName),
+                    static_cast<int>(std::lround(box.x)),
+                    static_cast<int>(std::lround(box.y)),
+                    static_cast<int>(std::lround(box.width)),
+                    static_cast<int>(std::lround(box.height)),
                     isMin ? "true" : "false",
                     isMax ? "true" : "false",
                     (act && act == w && !isMin) ? "true" : "false",

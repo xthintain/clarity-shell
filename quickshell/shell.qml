@@ -456,22 +456,57 @@ ShellRoot {
     }
 
     // Every panel is a separate layer surface; shell.qml just mounts them.
-    // Heavy infrequent panels use LazyLoader so cold start stays fast.
-    Dock {}
-    ControlCenter {}
-    Notifications {}
-    NotificationCenter {}
-    Osd {}
-    AudioPanel {}
-    NetworkPanel {}
-    PowerPanel {}
-    TrayPopup {}
-    TrayMenuPopup {}
-    TraySubmenuPopup {}
-    Switcher {}
+    // LockScreen is mounted FIRST so boot-time login locks on frame 1 before
+    // any other surface maps. Infrequent popups use LazyLoader so cold start
+    // only builds LockScreen + Dock + core overlays.
     LockScreen {}
+    Dock {}
+    Notifications {}
+    Osd {}
     DockPreview {}
     DockMenu {}
+    TrayMenuPopup {}
+    TraySubmenuPopup {}
+
+    LazyLoader {
+        active: ShellState.controlCenterOpen
+        ControlCenter {}
+    }
+
+    LazyLoader {
+        active: ShellState.notificationCenterOpen
+        NotificationCenter {}
+    }
+
+    LazyLoader {
+        active: ShellState.audioOpen
+        AudioPanel {}
+    }
+
+    LazyLoader {
+        active: ShellState.networkOpen
+        NetworkPanel {}
+    }
+
+    LazyLoader {
+        active: ShellState.powerOpen
+        PowerPanel {}
+    }
+
+    LazyLoader {
+        active: ShellState.trayOpen && TrayState.hasOverflow
+        TrayPopup {}
+    }
+
+    LazyLoader {
+        active: SwitcherState.open && SwitcherState.count > 0
+        Switcher {}
+    }
+
+    LazyLoader {
+        active: DockState.peekToplevel !== null
+        DockPeek {}
+    }
 
     Variants {
         model: Quickshell.screens

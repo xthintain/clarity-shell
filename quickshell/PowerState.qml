@@ -110,29 +110,91 @@ Item {
     }
 
     // Probe whether a PowerProfiles D-Bus provider (power-profiles-daemon or
-    // Fedora's tuned-ppd) is active on the system bus.
+    // Fedora's tuned-ppd) ALREADY owns its bus name, without triggering D-Bus
+    // auto-activation. Touching Quickshell's PowerProfiles singleton before
+    // power-profiles-daemon starts blocks QML startup for 25s on cold boot
+    // whenever multi-user.target is still finishing.
     property bool _ppdDetected: false
-    readonly property bool hasPpd: _ppdDetected || PowerProfiles.hasPerformanceProfile === true
+    property int _ppdProbeRetries: 0
+    readonly property int _ppdMaxRetries: 24
+    readonly property bool hasPpd: _ppdDetected && ppdBridge.item !== null
+
+    Loader {
+        id: ppdBridge
+        active: root._ppdDetected
+        source: Qt.resolvedUrl("PowerProfileBridge.qml")
+        onLoaded: {
+            root._profileOsdArmed = false;
+            profileOsdArmTimer.restart();
+        }
+    }
 
     Process {
         id: ppdProbe
         command: ["sh", "-c",
-            "busctl --system get-property org.freedesktop.UPower.PowerProfiles /org/freedesktop/UPower/PowerProfiles org.freedesktop.UPower.PowerProfiles ActiveProfile >/dev/null 2>&1 "
-            + "|| busctl --system get-property net.hadess.PowerProfiles /net/hadess/PowerProfiles net.hadess.PowerProfiles ActiveProfile >/dev/null 2>&1"]
+            "busctl --system call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus NameHasOwner s org.freedesktop.UPower.PowerProfiles 2>/dev/null | grep -q 'true' "
+            + "|| busctl --system call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus NameHasOwner s net.hadess.PowerProfiles 2>/dev/null | grep -q 'true'"]
         stdout: StdioCollector {}
         stderr: StdioCollector {}
         onExited: function (code) {
-            root._ppdDetected = (code === 0);
+            if (code === 0) {
+                root._ppdDetected = true;
+                ppdRetryTimer.stop();
+            } else if (root._ppdProbeRetries < root._ppdMaxRetries) {
+                root._ppdProbeRetries += 1;
+                ppdRetryTimer.restart();
+            }
         }
+    }
+
+    Timer {
+        id: ppdRetryTimer
+        interval: 5000
+        repeat: false
+        onTriggered: {
+            if (!root._ppdDetected && !ppdProbe.running)
+                ppdProbe.running = true;
+        }
+    }
+
+    property bool _profileOsdArmed: false
+    Timer {
+        id: profileOsdArmTimer
+        interval: 1200
+        repeat: false
+        onTriggered: root._profileOsdArmed = true
     }
 
     Component.onCompleted: {
         backlightProbe.running = true;
         ppdProbe.running = true;
+        profileOsdArmTimer.restart();
     }
 
-    readonly property int profile: PowerProfiles.profile
-    readonly property bool hasPerformance: PowerProfiles.hasPerformanceProfile === true
+    readonly property int profile: ppdBridge.item ? ppdBridge.item.profile : PowerProfile.Balanced
+    readonly property bool hasPerformance: ppdBridge.item ? ppdBridge.item.hasPerformance : false
+
+    function setProfile(name) {
+        if (ppdBridge.item)
+            ppdBridge.item.setProfile(name);
+    }
+
+    onProfileChanged: {
+        if (!root._profileOsdArmed)
+            return;
+        if (ShellState.powerOpen || ShellState.controlCenterOpen)
+            return;
+        var level = 0.66;
+        var tag = "BAL";
+        if (root.profile === PowerProfile.PowerSaver) {
+            level = 0.33;
+            tag = "SAVER";
+        } else if (root.profile === PowerProfile.Performance) {
+            level = 1.0;
+            tag = "PERF";
+        }
+        OsdState.show("power", level, "Power: " + root.profileLabel(), false, tag);
+    }
 
     function profileName() {
         if (root.profile === PowerProfile.PowerSaver)

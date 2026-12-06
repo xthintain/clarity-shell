@@ -1,0 +1,16 @@
+[Desktop Entry]
+Name=Clarity Files
+Name[zh_CN]=文件管理器
+GenericName=File Manager
+GenericName[zh_CN]=文件管理器
+Comment=Native Wayland file manager for Clarity Shell
+Comment[zh_CN]=Clarity Shell 原生文件管理器
+Exec=clarity-files %U
+Icon=io.clarity.Files
+Terminal=false
+Type=Application
+Categories=System;FileTools;FileManager;Utility;
+MimeType=inode/directory;
+Keywords=files;finder;folder;directory;explorer;thunar;文件;访达;目录;
+StartupNotify=true
+StartupWMClass=io.clarity.Files

@@ -67,7 +67,18 @@ Item {
 
         Behavior on color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
 
-        HoverHandler { id: hover }
+        HoverHandler {
+            id: hover
+            onHoveredChanged: {
+                if (!root.compact)
+                    return;
+                var lbl = root.item ? String(root.item.title || root.item.id || "") : "";
+                if (hover.hovered)
+                    TrayState.hoveredLabel = lbl;
+                else if (TrayState.hoveredLabel === lbl)
+                    TrayState.hoveredLabel = "";
+            }
+        }
 
         Image {
             id: trayImg
@@ -78,6 +89,7 @@ Item {
             sourceSize.height: root.iconSize * 2
             fillMode: Image.PreserveAspectFit
             smooth: true
+            mipmap: true
             opacity: status === Image.Ready ? 1 : 0
             source: root.iconSource
         }

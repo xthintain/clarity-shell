@@ -12,12 +12,16 @@ Item {
     height: 0
 
     function logout(): bool {
-        // Hyprland 0.57 parses `hyprctl dispatch` as Lua when the compositor
-        // uses a Lua config: the legacy word "exit" is an undefined variable.
-        // The Lua dispatcher is hl.dsp.exit(); hyprctl wraps the argument in
-        // hl.dispatch(...), so this is the exact form Hyprland's own default
-        // config uses.
-        Quickshell.execDetached(["hyprctl", "dispatch", "hl.dsp.exit()"]);
+        // Clear the per-boot unlock marker before exiting Hyprland so that
+        // tty1 autologin immediately engages the boot login lock screen again.
+        var rt = String(Quickshell.env("XDG_RUNTIME_DIR") || "");
+        if (rt !== "") {
+            Quickshell.execDetached(["sh", "-c",
+                "rm -f \"$1\" && exec hyprctl dispatch 'hl.dsp.exit()'",
+                "_", rt + "/clarity-boot-unlocked"]);
+        } else {
+            Quickshell.execDetached(["hyprctl", "dispatch", "hl.dsp.exit()"]);
+        }
         return true;
     }
 

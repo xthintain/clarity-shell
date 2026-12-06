@@ -5,7 +5,6 @@ pragma Singleton
 import QtQuick
 import Quickshell
 import Quickshell.Io
-import Quickshell.Services.UPower
 
 Item {
     id: root
@@ -54,17 +53,14 @@ Item {
         proc.exec(argv);
     }
 
-    // PowerProfiles talks directly to D-Bus (works with both
-    // power-profiles-daemon and Fedora's tuned-ppd; no CLI dependency).
+    // PowerProfiles talks directly to D-Bus through PowerState's deferred
+    // PowerProfileBridge (works with power-profiles-daemon and tuned-ppd).
     function setProfile(name) {
         if (!PowerState.hasPpd)
             return;
-        if (name === "power-saver")
-            PowerProfiles.profile = PowerProfile.PowerSaver;
-        else if (name === "balanced")
-            PowerProfiles.profile = PowerProfile.Balanced;
-        else if (name === "performance" && PowerState.hasPerformance)
-            PowerProfiles.profile = PowerProfile.Performance;
+        if (name === "power-saver" || name === "balanced"
+                || (name === "performance" && PowerState.hasPerformance))
+            PowerState.setProfile(name);
     }
 
     function cycleProfile() {

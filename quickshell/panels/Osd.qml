@@ -24,6 +24,23 @@ PanelWindow {
     function fallbackIcon() {
         if (OsdState.kind === "brightness")
             return "/usr/share/icons/Adwaita/symbolic/status/display-brightness-symbolic.svg";
+        if (OsdState.kind === "kbd")
+            return "/usr/share/icons/Adwaita/symbolic/status/keyboard-brightness-symbolic.svg";
+        if (OsdState.kind === "power") {
+            if (OsdState.value <= 0.4)
+                return "/usr/share/icons/Adwaita/symbolic/status/power-profile-power-saver-symbolic.svg";
+            if (OsdState.value >= 0.85)
+                return "/usr/share/icons/Adwaita/symbolic/status/power-profile-performance-symbolic.svg";
+            return "/usr/share/icons/Adwaita/symbolic/status/power-profile-balanced-symbolic.svg";
+        }
+        if (OsdState.kind === "rfkill")
+            return OsdState.muted
+                   ? "/usr/share/icons/Adwaita/symbolic/status/airplane-mode-symbolic.svg"
+                   : "/usr/share/icons/Adwaita/symbolic/status/airplane-mode-disabled-symbolic.svg";
+        if (OsdState.kind === "camera")
+            return OsdState.muted
+                   ? "/usr/share/icons/Adwaita/symbolic/status/camera-disabled-symbolic.svg"
+                   : "/usr/share/icons/Adwaita/symbolic/devices/camera-web-symbolic.svg";
         if (OsdState.kind === "mic")
             return OsdState.muted
                    ? "/usr/share/icons/Adwaita/symbolic/status/microphone-sensitivity-muted-symbolic.svg"
@@ -78,7 +95,9 @@ PanelWindow {
                         elide: Text.ElideRight
                     }
                     Text {
-                        text: OsdState.muted ? "MUTE" : Math.round(OsdState.value * 100) + "%"
+                        text: OsdState.valueText !== ""
+                              ? OsdState.valueText
+                              : (OsdState.muted ? "MUTE" : Math.round(OsdState.value * 100) + "%")
                         color: OsdState.muted ? Theme.textMuted : Theme.textSecondary
                         font.family: Theme.monoFamily
                         font.pixelSize: Theme.fontXs

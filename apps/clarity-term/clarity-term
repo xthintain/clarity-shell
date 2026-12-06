@@ -338,8 +338,8 @@ class TerminalTab:
         pal = CLARITY_THEMES.get(theme_name, CLARITY_THEMES["dark"])
         is_dark = pal["dark_scheme"] == "1"
 
-        # Font (inherit kitty.conf or default Noto Sans Mono 11)
-        family = str(kitty_cfg.get("font_family") or "Noto Sans Mono")
+        # Font (inherit kitty.conf or default JetBrains Mono -> Noto Sans Mono -> monospace)
+        family = str(kitty_cfg.get("font_family") or "JetBrains Mono, Noto Sans Mono, monospace")
         size = float(kitty_cfg.get("font_size") or 11.0)
         desc = Pango.FontDescription()
         desc.set_family(family)

@@ -7,8 +7,9 @@
 local cmd      = "SUPER"
 local home     = os.getenv("HOME") or ""
 local terminal = (home ~= "") and (home .. "/.local/bin/clarity-term") or "clarity-term"
+local monitor  = (home ~= "") and (home .. "/.local/bin/clarity-monitor") or "clarity-monitor"
 local launcher = "vicinae toggle"
-local files    = "thunar"
+local files    = (home ~= "") and (home .. "/.local/bin/clarity-files") or "clarity-files"
 
 local function shell_quote(s)
     return "'" .. tostring(s):gsub("'", "'\\''") .. "'"
@@ -28,33 +29,40 @@ hl.monitor({
 })
 
 -- --- Autostart (true exec-once semantics via hyprland.start; won't re-run on reload) ---
--- Run a single ordered init sequence so:
---   1. D-Bus and systemd --user receive the full Wayland + IM environment first,
---   2. hyprpm reload finishes before clarity-wm-ensure.sh checks Hyprland's ABI
---      stamp, auto-rebuilds clarity-wm.so if Hyprland upgraded, and loads it,
---   3. hyprpaper, fcitx5, clipboard watchers, and touchpad state are started
---      before quickshell launches (and touchpad --apply runs exactly once).
+-- Fast parallel cold-boot sequence:
+--   1. Export Wayland + IM env to D-Bus/systemd --user immediately (~20ms),
+--   2. Start hyprpaper and non-blocking background daemons/plugins in parallel
+--      so hyprpm / clarity-wm-ensure / touchpad-toggle never delay the shell,
+--   3. Launch quickshell IMMEDIATELY with CLARITY_LOCK_ON_START=1 whenever the
+--      per-boot tmpfs marker ($XDG_RUNTIME_DIR/clarity-boot-unlocked) is absent,
+--      engaging the Clarity LockScreen as a boot login gate on frame 1.
 hl.on("hyprland.start", function()
-    local steps = {
-        "dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE HYPRLAND_INSTANCE_SIGNATURE DISPLAY INPUT_METHOD XMODIFIERS QT_IM_MODULE GTK_IM_MODULE ELECTRON_OZONE_PLATFORM_HINT >/dev/null 2>&1 || true",
+    local bg = {
         "gsettings set org.gnome.desktop.wm.preferences button-layout 'appmenu:minimize,maximize,close' >/dev/null 2>&1 || true",
         "hyprpm reload -n >/dev/null 2>&1 || true",
     }
     if home ~= "" then
-        steps[#steps + 1] = "if [ -x " .. shell_quote(home .. "/.local/bin/clarity-wm-ensure.sh") .. " ]; then "
+        bg[#bg + 1] = "if [ -x " .. shell_quote(home .. "/.local/bin/clarity-wm-ensure.sh") .. " ]; then "
             .. shell_quote(home .. "/.local/bin/clarity-wm-ensure.sh")
             .. " >/dev/null 2>&1 || true; else hyprctl plugin load "
             .. shell_quote(home .. "/.local/lib/clarity-wm.so")
             .. " >/dev/null 2>&1 || true; fi"
     end
-    steps[#steps + 1] = "hyprpaper >/dev/null 2>&1 &"
-    steps[#steps + 1] = "fcitx5 -d --replace >/dev/null 2>&1 &"
-    steps[#steps + 1] = "wl-paste --type text --watch cliphist store >/dev/null 2>&1 &"
-    steps[#steps + 1] = "systemctl --user start --no-block snipaste-clipboard.service >/dev/null 2>&1 || true"
+    bg[#bg + 1] = "fcitx5 -d --replace >/dev/null 2>&1 &"
+    bg[#bg + 1] = "wl-paste --type text --watch cliphist store >/dev/null 2>&1 &"
+    bg[#bg + 1] = "systemctl --user start --no-block snipaste-clipboard.service >/dev/null 2>&1 || true"
     if tpScript then
-        steps[#steps + 1] = "sh " .. shell_quote(tpScript) .. " --apply >/dev/null 2>&1 || true"
+        bg[#bg + 1] = "sh " .. shell_quote(tpScript) .. " --apply >/dev/null 2>&1 || true"
     end
+
+    local steps = {
+        "dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE HYPRLAND_INSTANCE_SIGNATURE DISPLAY INPUT_METHOD XMODIFIERS QT_IM_MODULE GTK_IM_MODULE ELECTRON_OZONE_PLATFORM_HINT >/dev/null 2>&1 || true",
+        "hyprpaper >/dev/null 2>&1 &",
+        "(\n" .. table.concat(bg, "\n") .. "\n) >/dev/null 2>&1 &",
+    }
     if home ~= "" then
+        steps[#steps + 1] = "CLARITY_BOOT_MARKER=\"${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/clarity-boot-unlocked\""
+        steps[#steps + 1] = "if [ ! -f \"$CLARITY_BOOT_MARKER\" ]; then export CLARITY_LOCK_ON_START=1; fi"
         steps[#steps + 1] = "exec quickshell -p " .. shell_quote(home .. "/.config/quickshell/clarity-shell/shell.qml")
     end
     -- Join with newlines, NOT "; ": backgrounded lines end with "&", and "&;"
@@ -167,6 +175,7 @@ hl.config({
         mouse_move_focuses_monitor = false,
         mouse_move_enables_dpms = true,
         key_press_enables_dpms = true,
+        allow_session_lock_restore = true,
     },
 })
 
@@ -263,6 +272,28 @@ hl.window_rule({
     persistent_size = false,
 })
 
+-- 2a. Clarity Task Manager & Resource Monitor (native GTK4+Adw Wayland CSD)
+hl.window_rule({
+    name = "clarity-monitor-default",
+    match = { class = "^io\\.clarity\\.Monitor$" },
+    float = true,
+    size = { "monitor_w * 0.64", "monitor_h * 0.70" },
+    center = true,
+    fullscreen_state = "0 0",
+    persistent_size = false,
+})
+
+-- 2b. Clarity Files (native GTK4+Adw Wayland CSD file manager)
+hl.window_rule({
+    name = "clarity-files-default",
+    match = { class = "^io\\.clarity\\.Files$" },
+    float = true,
+    size = { "monitor_w * 0.68", "monitor_h * 0.74" },
+    center = true,
+    fullscreen_state = "0 0",
+    persistent_size = false,
+})
+
 -- 2b. Legacy/external terminals (kitty / ghostty / foot / Alacritty):
 --    Fixes kitty always opening maximized by forcing fullscreen_state = "0 0",
 --    disabling persistent_size, and assigning a crisp centered 54% x 58% default size.
@@ -316,6 +347,16 @@ hl.layer_rule({
     name = "clarity-menus-no-anim",
     match = { namespace = "^clarity-(tray-menu|tray-submenu|tray-popup|dock-menu|dock-preview)$" },
     no_anim = true,
+    blur = false,
+})
+
+-- Full source-size Aero Peek preview when hovering a DockPreview card:
+-- instant appear/disappear with zero blur overhead.
+hl.layer_rule({
+    name = "clarity-dock-peek",
+    match = { namespace = "^clarity-dock-peek$" },
+    blur = false,
+    no_anim = true,
 })
 
 -- Finder and Settings are windows, not menus: they must be on screen the
@@ -351,7 +392,9 @@ hl.layer_rule({
 hl.bind(cmd .. " + Space", hl.dsp.exec_cmd("qs -c clarity-shell ipc call launcher toggle"), { description = "Clarity Spotlight launcher" })
 hl.bind(cmd .. " + SHIFT + Space", hl.dsp.exec_cmd(launcher), { description = "Vicinae launcher (fallback)" })
 hl.bind(cmd .. " + Return", hl.dsp.exec_cmd(terminal), { description = "Open Terminal" })
-hl.bind(cmd .. " + E",      hl.dsp.exec_cmd("qs -c clarity-shell ipc call finder toggle"), { description = "Clarity Finder" })
+hl.bind("CTRL + SHIFT + Escape", hl.dsp.exec_cmd(monitor), { description = "Clarity Task Manager" })
+hl.bind(cmd .. " + Escape",      hl.dsp.exec_cmd(monitor), { description = "Clarity Task Manager" })
+hl.bind(cmd .. " + E",      hl.dsp.exec_cmd(files), { description = "Clarity Files" })
 
 -- ⌘ , : Clarity settings window (macOS System Settings placement).
 hl.bind(cmd .. " + comma", hl.dsp.exec_cmd("qs -c clarity-shell ipc call settings toggle"), { description = "Clarity settings" })
@@ -482,31 +525,85 @@ hl.bind(cmd .. " + F", hl.dsp.send_shortcut({ mods = "CTRL",  key = "F" }),     
 hl.bind(cmd .. " + T", hl.dsp.send_shortcut({ mods = "CTRL",  key = "T" }),      { repeating = true })
 hl.bind(cmd .. " + W", hl.dsp.send_shortcut({ mods = "CTRL",  key = "W" }),      { repeating = true })
 
--- Media & Brightness Keys
-hl.bind("XF86AudioRaiseVolume",  hl.dsp.exec_cmd("qs -c clarity-shell ipc call osd volumeUp"), { repeating = true, locked = true })
-hl.bind("XF86AudioLowerVolume",  hl.dsp.exec_cmd("qs -c clarity-shell ipc call osd volumeDown"),        { repeating = true, locked = true })
-hl.bind("XF86AudioMute",         hl.dsp.exec_cmd("qs -c clarity-shell ipc call osd mute"),         { locked = true })
-hl.bind("XF86MonBrightnessUp",   hl.dsp.exec_cmd("qs -c clarity-shell ipc call osd brightnessUp"),                            { repeating = true, locked = true })
-hl.bind("XF86MonBrightnessDown", hl.dsp.exec_cmd("qs -c clarity-shell ipc call osd brightnessDown"),                            { repeating = true, locked = true })
+-- ============================================================================
+-- Fn / Hardware / Media Function Keys
+-- Covers standard laptop Fn rows (Lenovo Legion/IdeaPad, ThinkPad, etc.) and
+-- external keyboards (Consumer Control / System Control).
+-- ============================================================================
+
+-- Audio Volume & Microphone Mute (Fn+F1~F4)
+hl.bind("XF86AudioRaiseVolume",  hl.dsp.exec_cmd("qs -c clarity-shell ipc call osd volumeUp"),   { repeating = true, locked = true, description = "Volume up" })
+hl.bind("XF86AudioLowerVolume",  hl.dsp.exec_cmd("qs -c clarity-shell ipc call osd volumeDown"), { repeating = true, locked = true, description = "Volume down" })
+hl.bind("XF86AudioMute",         hl.dsp.exec_cmd("qs -c clarity-shell ipc call osd mute"),       { locked = true, description = "Toggle mute" })
+hl.bind("XF86AudioMicMute",      hl.dsp.exec_cmd("qs -c clarity-shell ipc call osd micMute"),    { locked = true, description = "Toggle microphone mute" })
+
+-- Media Transport (playerctl with Clarity MPRIS IPC fallback)
+hl.bind("XF86AudioPlay",  hl.dsp.exec_cmd("sh -c 'playerctl play-pause 2>/dev/null || qs -c clarity-shell ipc call media toggle'"),   { locked = true, description = "Media play/pause" })
+hl.bind("XF86AudioPause", hl.dsp.exec_cmd("sh -c 'playerctl pause 2>/dev/null || qs -c clarity-shell ipc call media toggle'"),        { locked = true, description = "Media pause" })
+hl.bind("XF86AudioNext",  hl.dsp.exec_cmd("sh -c 'playerctl next 2>/dev/null || qs -c clarity-shell ipc call media next'"),           { locked = true, description = "Media next track" })
+hl.bind("XF86AudioPrev",  hl.dsp.exec_cmd("sh -c 'playerctl previous 2>/dev/null || qs -c clarity-shell ipc call media previous'"),   { locked = true, description = "Media previous track" })
+hl.bind("XF86AudioStop",  hl.dsp.exec_cmd("playerctl stop"),                                                                           { locked = true, description = "Media stop" })
+
+-- Display Brightness (Fn+F5 / Fn+F6)
+hl.bind("XF86MonBrightnessUp",   hl.dsp.exec_cmd("qs -c clarity-shell ipc call osd brightnessUp"),   { repeating = true, locked = true, description = "Brightness up" })
+hl.bind("XF86MonBrightnessDown", hl.dsp.exec_cmd("qs -c clarity-shell ipc call osd brightnessDown"), { repeating = true, locked = true, description = "Brightness down" })
+
+-- Keyboard Backlight (Fn+Space / external kbd backlight keys)
+hl.bind("XF86KbdBrightnessUp",   hl.dsp.exec_cmd("qs -c clarity-shell ipc call osd kbdBrightnessUp"),     { repeating = true, locked = true, description = "Keyboard backlight up" })
+hl.bind("XF86KbdBrightnessDown", hl.dsp.exec_cmd("qs -c clarity-shell ipc call osd kbdBrightnessDown"),   { repeating = true, locked = true, description = "Keyboard backlight down" })
+hl.bind("XF86KbdLightOnOff",     hl.dsp.exec_cmd("qs -c clarity-shell ipc call osd kbdBrightnessToggle"), { locked = true, description = "Cycle keyboard backlight" })
+
+-- Screenshot (Print / Fn+Print / Selective Screenshot)
+hl.bind("Print",                   hl.dsp.exec_cmd("qs -c clarity-shell ipc call screenshot start"), { description = "Region screenshot (Clarity overlay)" })
+hl.bind("SHIFT + Print",           hl.dsp.exec_cmd("grim - | wl-copy"),                              { description = "Full screenshot to clipboard" })
+hl.bind("XF86SelectiveScreenshot", hl.dsp.exec_cmd("qs -c clarity-shell ipc call screenshot start"), { description = "Selective screenshot (Clarity overlay)" })
+
+-- Display Output & Refresh Rate (Fn+F7 / Fn+R)
+hl.bind("XF86Display", hl.dsp.exec_cmd("qs -c clarity-shell ipc call settings toggle"), { description = "Display / System settings" })
+hl.bind("XF86RefreshRateToggle", hl.dsp.exec_cmd(
+    "sh -c 'mon=$(hyprctl monitors -j | jq -r \"first(.[] | select(.focused == true)) | .name // empty\"); "
+    .. "[ -n \"$mon\" ] || exit 0; "
+    .. "cur_w=$(hyprctl monitors -j | jq -r --arg m \"$mon\" \".[] | select(.name==\\$m) | .width\"); "
+    .. "cur_h=$(hyprctl monitors -j | jq -r --arg m \"$mon\" \".[] | select(.name==\\$m) | .height\"); "
+    .. "cur_r=$(hyprctl monitors -j | jq -r --arg m \"$mon\" \".[] | select(.name==\\$m) | (.refreshRate | round)\"); "
+    .. "rates=$(hyprctl monitors -j | jq -r --arg m \"$mon\" --arg res \"${cur_w}x${cur_h}@\" \".[] | select(.name==\\$m) | .availableModes[] | select(startswith(\\$res)) | sub(\\\"^.*@\\\"; \\\"\\\") | sub(\\\"Hz$\\\" ; \\\"\\\")\" | sort -un); "
+    .. "cnt=$(printf \"%s\\n\" \"$rates\" | grep -c .); "
+    .. "if [ \"$cnt\" -le 1 ]; then notify-send -u low -i video-display \"Display\" \"${cur_w}x${cur_h} @ ${cur_r} Hz\"; exit 0; fi; "
+    .. "next=$(printf \"%s\\n\" \"$rates\" | awk -v c=\"$cur_r\" \"BEGIN{f=0} {if(NR==1) first=\\$1; if(f){print \\$1; exit} if(int(\\$1+0.5)==c) f=1} END{if(f) print first}\"); "
+    .. "[ -n \"$next\" ] && hyprctl keyword monitor \"${mon},${cur_w}x${cur_h}@${next},auto,1\" >/dev/null && notify-send -u low -i video-display \"Display\" \"Refresh rate: ${next} Hz\"'"
+), { locked = true, description = "Cycle monitor refresh rate" })
+
+-- Wireless Airplane Mode & Camera Hardware Switches (kernel toggles hardware;
+-- Clarity reads the resulting state and displays OSD without double-toggling).
+hl.bind("XF86RFKill", hl.dsp.exec_cmd("qs -c clarity-shell ipc call osd rfkillStatus"), { locked = true, description = "Airplane mode status OSD" })
+hl.bind("XF86WLAN",   hl.dsp.exec_cmd("qs -c clarity-shell ipc call osd rfkillStatus"), { locked = true, description = "Wireless status OSD" })
+hl.bind("XF86WebCam", hl.dsp.exec_cmd("qs -c clarity-shell ipc call osd cameraStatus"), { locked = true, description = "Camera hardware switch OSD" })
+
+-- Lock, Settings, Control Center, Power, Search, Files, Calculator
+hl.bind("XF86ScreenSaver", hl.dsp.exec_cmd("qs -c clarity-shell ipc call lock lock"),     { locked = true, description = "Lock screen" })
+hl.bind("XF86Tools",       hl.dsp.exec_cmd("qs -c clarity-shell ipc call settings toggle"), { description = "Clarity settings" })
+hl.bind("XF86Launch1",     hl.dsp.exec_cmd("qs -c clarity-shell ipc call cc toggle"),       { description = "Control Center" })
+hl.bind("XF86Launch2",     hl.dsp.exec_cmd("qs -c clarity-shell ipc call power toggle"),    { description = "Power panel" })
+hl.bind("XF86Launch3",     hl.dsp.exec_cmd("qs -c clarity-shell ipc call power toggle"),    { description = "Power panel" })
+hl.bind("XF86Favorites",   hl.dsp.exec_cmd("qs -c clarity-shell ipc call power toggle"),    { description = "Power panel" })
+hl.bind("XF86Search",      hl.dsp.exec_cmd("qs -c clarity-shell ipc call launcher toggle"), { description = "Clarity Spotlight launcher" })
+hl.bind("XF86Explorer",    hl.dsp.exec_cmd("qs -c clarity-shell ipc call finder toggle"),   { description = "Clarity Finder" })
+hl.bind("XF86MyComputer",  hl.dsp.exec_cmd("qs -c clarity-shell ipc call finder toggle"),   { description = "Clarity Finder" })
+hl.bind("XF86Calculator",  hl.dsp.exec_cmd(
+    "sh -c 'for c in gnome-calculator kcalc qalculate-gtk galculator speedcrunch; do "
+    .. "if command -v \"$c\" >/dev/null 2>&1; then exec \"$c\"; fi; done; "
+    .. "qs -c clarity-shell ipc call launcher toggle'"
+), { description = "Calculator (or launcher fallback)" })
 
 -- ============================================================================
--- Touchpad toggle (Fn+F8)
--- ideapad_laptop emits KEY_TOUCHPAD_TOGGLE, which xkb maps to
--- XF86TouchpadToggle; system/99-ideapad-keyboard.rules promotes the
--- "Ideapad extra buttons" device to ID_INPUT_KEYBOARD so the event reaches
--- the compositor at all.
---
--- A touchpad usually exposes two evdev nodes ("Touchpad" absolute + "Mouse"
--- relative pointer); disabling only the Touchpad node leaves the pointer
--- moving, so the script toggles both. It discovers the actual device names
--- from `hyprctl devices -j`, so it is not tied to one laptop model.
--- Hyprland has no readable per-device enabled flag, so the last state lives
--- in ${XDG_CACHE_HOME:-~/.cache}/hypr_touchpad_state and is re-applied once
--- during the ordered hyprland.start init sequence (a cold boot creates the
--- pad enabled while the file may still say "off").
+-- Touchpad toggle (Fn+F8 / Fn+F10)
+-- ideapad_laptop emits KEY_TOUCHPAD_TOGGLE (or ON/OFF), which xkb maps to
+-- XF86TouchpadToggle / XF86TouchpadOn / XF86TouchpadOff;
+-- system/99-ideapad-keyboard.rules promotes "Ideapad extra buttons" to
+-- ID_INPUT_KEYBOARD so the event reaches the compositor at all.
 -- ============================================================================
--- The toggle itself lives in a script so the Clarity Settings panel can run
--- exactly the same logic (Fn+F8 and the settings switch stay in sync).
 if tpScript then
-    hl.bind("XF86TouchpadToggle", hl.dsp.exec_cmd("sh " .. shell_quote(tpScript)), { locked = true })
+    hl.bind("XF86TouchpadToggle", hl.dsp.exec_cmd("sh " .. shell_quote(tpScript)),           { locked = true, description = "Toggle touchpad" })
+    hl.bind("XF86TouchpadOn",     hl.dsp.exec_cmd("sh " .. shell_quote(tpScript) .. " --on"),  { locked = true, description = "Enable touchpad" })
+    hl.bind("XF86TouchpadOff",    hl.dsp.exec_cmd("sh " .. shell_quote(tpScript) .. " --off"), { locked = true, description = "Disable touchpad" })
 end

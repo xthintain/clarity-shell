@@ -12,7 +12,7 @@ PanelWindow {
 
     // Hidden while the history panel is open, otherwise the toast stack
     // (same top-right corner) would cover it.
-    visible: NotificationStore.toasts.length > 0
+    visible: NotificationStore.visibleToasts.length > 0
              && !ShellState.notificationCenterOpen
     WlrLayershell.namespace: "clarity-notifications"
     WlrLayershell.layer: WlrLayer.Overlay
@@ -45,7 +45,8 @@ PanelWindow {
                     easing.type: Motion.easeType
                 }
 
-                onCloseRequested: NotificationStore.remove(entry.ntf.id)
+                onCloseRequested: NotificationStore.remove(
+                    entry ? (entry.id !== undefined ? entry.id : (entry.ntf ? entry.ntf.id : -1)) : -1)
             }
         }
 

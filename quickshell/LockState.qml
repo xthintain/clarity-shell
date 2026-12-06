@@ -13,7 +13,15 @@ Item {
     height: 0
 
     // ---- state --------------------------------------------------------------
-    property bool locked: false
+    // Boot login gate: hyprland.lua sets CLARITY_LOCK_ON_START=1 when the
+    // per-boot tmpfs marker ($XDG_RUNTIME_DIR/clarity-boot-unlocked) does not
+    // exist yet, so WlSessionLock engages on frame 1 before the desktop maps.
+    property bool bootLogin: String(Quickshell.env("CLARITY_LOCK_ON_START") || "") === "1"
+    property bool locked: bootLogin
+    readonly property string _bootMarkerPath: {
+        var rt = String(Quickshell.env("XDG_RUNTIME_DIR") || "");
+        return rt !== "" ? (rt + "/clarity-boot-unlocked") : "";
+    }
     property string password: ""
     property string statusText: ""
     property bool authenticating: false
@@ -113,11 +121,21 @@ Item {
         if (pam.active)
             pam.abort();
         root.locked = false;
+        root.bootLogin = false;
         ShellState.locked = false;
         root.password = "";
         root.statusText = "";
         root.authenticating = false;
         root.lastResult = "unlocked";
+        if (root._bootMarkerPath !== "")
+            Quickshell.execDetached(["sh", "-c", "umask 077 && : > \"$1\"", "_", root._bootMarkerPath]);
+    }
+
+    Component.onCompleted: {
+        if (root.locked) {
+            root.lastResult = "locked";
+            ShellState.locked = true;
+        }
     }
 
     function submit() {
@@ -403,6 +421,7 @@ Item {
     function snapshot() {
         return JSON.stringify({
             locked: root.locked,
+            bootLogin: root.bootLogin,
             secure: root.secure,
             authenticating: root.authenticating,
             failed: root.failedAttempts,

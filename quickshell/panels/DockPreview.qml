@@ -116,14 +116,20 @@ PanelWindow {
             onClicked: DockState.clearPreview()
         }
 
-        // Keep preview alive while cursor rests on the preview card
+        // Keep preview alive while cursor rests on the preview card.
+        // For single-window previews, hovering anywhere on the preview card
+        // immediately expands the full source-size Aero Peek overlay.
         HoverHandler {
             id: previewHover
             onHoveredChanged: {
-                if (previewHover.hovered)
+                if (previewHover.hovered) {
                     DockState.cancelClearPreview();
-                else
+                    if (preview.displayedWindows.length === 1)
+                        DockState.startPeek(preview.displayedWindows[0]);
+                } else {
                     DockState.scheduleClearPreview();
+                    DockState.scheduleClearPeek(null);
+                }
             }
         }
 
@@ -199,7 +205,15 @@ PanelWindow {
                         Behavior on color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
                         Behavior on border.color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
 
-                        HoverHandler { id: cardHover }
+                        HoverHandler {
+                            id: cardHover
+                            onHoveredChanged: {
+                                if (cardHover.hovered)
+                                    DockState.startPeek(modelData);
+                                else if (preview.displayedWindows.length > 1 || !previewHover.hovered)
+                                    DockState.scheduleClearPeek(modelData);
+                            }
+                        }
 
                         ScreencopyView {
                             id: thumb
@@ -244,6 +258,7 @@ PanelWindow {
                             cursorShape: Qt.PointingHandCursor
                             onClicked: {
                                 ShellState.closeAll();
+                                DockState.clearPeek();
                                 DockState.activateWindow(modelData);
                                 DockState.clearPreview();
                             }
@@ -265,7 +280,15 @@ PanelWindow {
                 Behavior on color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
                 Behavior on border.color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
 
-                HoverHandler { id: otherHover }
+                HoverHandler {
+                    id: otherHover
+                    onHoveredChanged: {
+                        if (otherHover.hovered)
+                            DockState.startPeekOtherWorkspace(DockState.previewApp);
+                        else
+                            DockState.scheduleClearPeek(null);
+                    }
+                }
 
                 Column {
                     anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 14; rightMargin: 14 }

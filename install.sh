@@ -375,9 +375,9 @@ arch_packages() {
     local pkgs=(
         hyprland hyprpm hyprpaper hyprlock hyprsunset hyprland-guiutils
         quickshell
-        kitty thunar gtk4 libadwaita vte4 python-gobject
+        kitty thunar gtk4 libadwaita vte4 python-gobject python-cairo
         grim wl-clipboard cliphist imagemagick libnotify
-        jq brightnessctl curl
+        jq brightnessctl playerctl curl
         pipewire pipewire-pulse wireplumber
         networkmanager wpa_supplicant bluez bluez-utils linux-firmware
         upower power-profiles-daemon
@@ -396,9 +396,9 @@ fedora_packages() {
     local pkgs=(
         hyprland hyprland-devel hyprpaper hyprlock hyprsunset hyprland-guiutils
         quickshell
-        kitty Thunar gtk4 libadwaita vte291-gtk4 python3-gobject
+        kitty Thunar gtk4 libadwaita vte291-gtk4 python3-gobject python3-cairo
         grim wl-clipboard cliphist ImageMagick libnotify
-        jq brightnessctl curl dbus-tools
+        jq brightnessctl playerctl curl dbus-tools
         pipewire pipewire-pulseaudio wireplumber
         NetworkManager NetworkManager-wifi NetworkManager-ppp wpa_supplicant linux-firmware bluez
         upower power-profiles-daemon
@@ -450,7 +450,7 @@ arch_make_pacman_config() {
 
 install_deps_arch() {
     mapfile -t pkgs < <(arch_packages)
-    log "Installing packages with pacman (run 'pacman -Syu' first on a stale system)."
+    log "Syncing package databases and installing packages with pacman (-Syu)."
 
     local conf=""
     if [[ "$MIRROR_MODE" != "official" && ${#CN_MIRRORS_REACHED[@]} -gt 0 ]]; then
@@ -461,20 +461,20 @@ install_deps_arch() {
         if [[ -n "$conf" ]]; then
             log "[dry-run] Would download packages from Chinese mirrors:"
             printf '  %s\n' "${CN_MIRRORS_REACHED[@]}"
-            run sudo pacman --config "$conf" -S --needed --noconfirm "${pkgs[@]}"
+            run sudo pacman --config "$conf" -Syu --needed --noconfirm "${pkgs[@]}"
         else
-            run sudo pacman -S --needed --noconfirm "${pkgs[@]}"
+            run sudo pacman -Syu --needed --noconfirm "${pkgs[@]}"
         fi
         return 0
     fi
     if [[ -n "$conf" ]]; then
         log "Downloading packages through the Chinese mirrors."
-        if run sudo pacman --config "$conf" -S --needed --noconfirm "${pkgs[@]}"; then
+        if run sudo pacman --config "$conf" -Syu --needed --noconfirm "${pkgs[@]}"; then
             return 0
         fi
         warn "Chinese-mirror install failed; retrying with the system repository configuration."
     fi
-    run sudo pacman -S --needed --noconfirm "${pkgs[@]}"
+    run sudo pacman -Syu --needed --noconfirm "${pkgs[@]}"
 }
 
 fedora_rewrite_repo() {
@@ -852,12 +852,84 @@ QS_DIR="$HOME/.config/quickshell/clarity-shell"
 deploy_clarity_term() {
     local bin_src="$SCRIPT_DIR/apps/clarity-term/clarity-term"
     local desk_src="$SCRIPT_DIR/apps/clarity-term/io.clarity.Terminal.desktop"
+    local icon_src="$SCRIPT_DIR/apps/clarity-term/io.clarity.Terminal.svg"
     [[ -f "$bin_src" ]] || return
     log "Installing Clarity Terminal to $HOME/.local/bin/clarity-term"
-    run mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications"
+    run mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications" "$HOME/.local/share/icons/hicolor/scalable/apps"
     run install -Dm755 "$bin_src" "$HOME/.local/bin/clarity-term"
     if [[ -f "$desk_src" ]]; then
         run install -Dm644 "$desk_src" "$HOME/.local/share/applications/io.clarity.Terminal.desktop"
+    fi
+    if [[ -f "$icon_src" ]]; then
+        run install -Dm644 "$icon_src" "$HOME/.local/share/icons/hicolor/scalable/apps/io.clarity.Terminal.svg"
+        if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+            run gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" >/dev/null 2>&1 || true
+        fi
+    fi
+}
+
+deploy_clarity_monitor() {
+    local bin_src="$SCRIPT_DIR/apps/clarity-monitor/clarity-monitor"
+    local desk_src="$SCRIPT_DIR/apps/clarity-monitor/io.clarity.Monitor.desktop"
+    local icon_src="$SCRIPT_DIR/apps/clarity-monitor/io.clarity.Monitor.svg"
+    [[ -f "$bin_src" ]] || return
+    log "Installing Clarity Monitor to $HOME/.local/bin/clarity-monitor"
+    run mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications" "$HOME/.local/share/icons/hicolor/scalable/apps"
+    run install -Dm755 "$bin_src" "$HOME/.local/bin/clarity-monitor"
+    if [[ -f "$desk_src" ]]; then
+        run install -Dm644 "$desk_src" "$HOME/.local/share/applications/io.clarity.Monitor.desktop"
+    fi
+    if [[ -f "$icon_src" ]]; then
+        run install -Dm644 "$icon_src" "$HOME/.local/share/icons/hicolor/scalable/apps/io.clarity.Monitor.svg"
+        if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+            run gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" >/dev/null 2>&1 || true
+        fi
+    fi
+}
+
+deploy_clarity_files() {
+    local bin_src="$SCRIPT_DIR/apps/clarity-files/clarity-files"
+    local desk_src="$SCRIPT_DIR/apps/clarity-files/io.clarity.Files.desktop"
+    local icon_src="$SCRIPT_DIR/apps/clarity-files/io.clarity.Files.svg"
+    local dbus_dir="$HOME/.local/share/dbus-1/services"
+    local dbus_svc="$dbus_dir/org.freedesktop.FileManager1.service"
+    [[ -f "$bin_src" ]] || return
+    log "Installing Clarity Files to $HOME/.local/bin/clarity-files"
+    run mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications" \
+        "$HOME/.local/share/icons/hicolor/scalable/apps" "$dbus_dir"
+    run install -Dm755 "$bin_src" "$HOME/.local/bin/clarity-files"
+    if [[ -f "$desk_src" ]]; then
+        run install -Dm644 "$desk_src" "$HOME/.local/share/applications/io.clarity.Files.desktop"
+        if command -v update-desktop-database >/dev/null 2>&1; then
+            run update-desktop-database "$HOME/.local/share/applications" >/dev/null 2>&1 || true
+        fi
+        if command -v xdg-mime >/dev/null 2>&1; then
+            run xdg-mime default io.clarity.Files.desktop inode/directory >/dev/null 2>&1 || true
+        fi
+    fi
+    if [[ -f "$icon_src" ]]; then
+        run install -Dm644 "$icon_src" "$HOME/.local/share/icons/hicolor/scalable/apps/io.clarity.Files.svg"
+        if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+            run gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" >/dev/null 2>&1 || true
+        fi
+    fi
+    # Register user-level org.freedesktop.FileManager1 D-Bus activation service
+    # so "Show in Folder" from browsers/Electron/IDEs/portals opens Clarity Files
+    # instead of Thunar.
+    if [[ "$DRY_RUN" == "true" ]]; then
+        printf '  [dry-run] write %s\n' "$dbus_svc"
+    else
+        cat > "$dbus_svc" <<EOF
+[D-BUS Service]
+Name=org.freedesktop.FileManager1
+Exec=$HOME/.local/bin/clarity-files --dbus-service
+EOF
+        if command -v systemctl >/dev/null 2>&1; then
+            systemctl --user stop thunar.service >/dev/null 2>&1 || true
+        fi
+        if command -v busctl >/dev/null 2>&1; then
+            busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig >/dev/null 2>&1 || true
+        fi
     fi
 }
 
@@ -1431,6 +1503,8 @@ main() {
     deploy_hypr
     deploy_quickshell
     deploy_clarity_term
+    deploy_clarity_monitor
+    deploy_clarity_files
     if [[ "$USER_ONLY" != "true" ]]; then
         deploy_keyd
         deploy_udev_rule

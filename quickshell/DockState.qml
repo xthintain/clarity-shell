@@ -23,14 +23,12 @@ Item {
     // prefix), so `thunar` catches `Thunar` without merging `code` and
     // `code-insiders`.
     readonly property var defaultPinnedApps: [
-        { name: "Files",    cmd: "thunar",  icon: "org.xfce.thunar",
-          match: ["thunar", "org.xfce.thunar"] },
-        { name: "Browser",  cmd: "firefox", icon: "firefox",
-          match: ["firefox", "org.mozilla.firefox"] },
-        { name: "Cursor",   cmd: "cursor",  icon: "co.anysphere.cursor",
-          match: ["cursor", "co.anysphere.cursor"] },
-        { name: "Terminal", cmd: "clarity-term", icon: "utilities-terminal",
-          match: ["io.clarity.terminal", "clarity-term", "kitty", "foot", "alacritty", "com.mitchellh.ghostty"] }
+        { name: "Files",    cmd: "clarity-files", icon: "io.clarity.Files",
+          match: ["io.clarity.files", "clarity-files", "thunar", "org.xfce.thunar"] },
+        { name: "Terminal", cmd: "clarity-term", icon: "io.clarity.Terminal",
+          match: ["io.clarity.terminal", "clarity-term", "kitty", "foot", "alacritty", "com.mitchellh.ghostty"] },
+        { name: "Monitor",  cmd: "clarity-monitor", icon: "io.clarity.Monitor",
+          match: ["io.clarity.monitor", "clarity-monitor"] }
     ]
 
     // Screen object from the Dock instance that triggered the active hover
@@ -577,6 +575,10 @@ Item {
                 title: String(c.title || ""),
                 workspaceId: wsId,
                 workspaceName: String(c.workspaceName || ""),
+                x: Number(c.x || 0),
+                y: Number(c.y || 0),
+                width: Number(c.width || 0),
+                height: Number(c.height || 0),
                 minimized: isMin,
                 maximized: Boolean(c.maximized),
                 active: Boolean(c.active),
@@ -635,12 +637,18 @@ Item {
             var wsId = (c.workspace && c.workspace.id) ? Number(c.workspace.id) : 0;
             if (wsName.indexOf("special:") === 0)
                 continue;
+            var atArr = (c.at && c.at.length >= 2) ? c.at : [0, 0];
+            var szArr = (c.size && c.size.length >= 2) ? c.size : [0, 0];
             allList.push({
                 address: c.address,
                 class: String(c.class || ""),
                 title: String(c.title || ""),
                 workspaceId: wsId,
                 workspaceName: wsName,
+                x: Number(atArr[0] || 0),
+                y: Number(atArr[1] || 0),
+                width: Number(szArr[0] || 0),
+                height: Number(szArr[1] || 0),
                 minimized: false,
                 maximized: false,
                 active: false,
@@ -702,6 +710,7 @@ Item {
             }
         }
         function onFocusedWorkspaceChanged() {
+            root.clearPeek();
             root.syncPreview();
             settledRefreshTimer.restart();
         }
@@ -1231,8 +1240,84 @@ Item {
         previewHideTimer.stop();
     }
 
+    // ---- Aero Peek (full source-size preview on DockPreview hover) ----------
+    property var peekToplevel: null
+    property real peekX: 0
+    property real peekY: 0
+    property real peekW: 0
+    property real peekH: 0
+    property string peekTitle: ""
+
+    Timer {
+        id: peekHideTimer
+        interval: 45
+        repeat: false
+        onTriggered: root.clearPeek()
+    }
+
+    function startPeek(toplevel) {
+        if (!toplevel)
+            return;
+        peekHideTimer.stop();
+        var curWs = root.activeWorkspaceId();
+        var wsClients = [];
+        var anyClients = [];
+        for (var i = 0; i < root.allClients.length; i++) {
+            var c = root.allClients[i];
+            if (!c || c.minimized)
+                continue;
+            anyClients.push(c);
+            if (curWs <= 0 || c.workspaceId === curWs)
+                wsClients.push(c);
+        }
+        var pairs = root.toplevelsForClients(wsClients, [toplevel]);
+        if (pairs.length === 0)
+            pairs = root.toplevelsForClients(anyClients, [toplevel]);
+        var matched = (pairs.length > 0 && pairs[0].client) ? pairs[0].client : null;
+        if (matched && matched.width > 40 && matched.height > 40) {
+            root.peekX = Number(matched.x || 0);
+            root.peekY = Number(matched.y || 0);
+            root.peekW = Number(matched.width || 0);
+            root.peekH = Number(matched.height || 0);
+        } else {
+            root.peekX = 0;
+            root.peekY = 0;
+            root.peekW = 0;
+            root.peekH = 0;
+        }
+        root.peekTitle = root.label(toplevel);
+        root.peekToplevel = toplevel;
+    }
+
+    function startPeekOtherWorkspace(app) {
+        if (!app || root.previewOtherWs <= 0)
+            return false;
+        var wins = root.windowsForWorkspace(app, root.previewOtherWs);
+        if (wins.length === 0)
+            return false;
+        root.startPeek(wins[0]);
+        return true;
+    }
+
+    function scheduleClearPeek(toplevel) {
+        if (toplevel && root.peekToplevel && root.peekToplevel !== toplevel)
+            return;
+        peekHideTimer.restart();
+    }
+
+    function clearPeek() {
+        peekHideTimer.stop();
+        root.peekToplevel = null;
+        root.peekX = 0;
+        root.peekY = 0;
+        root.peekW = 0;
+        root.peekH = 0;
+        root.peekTitle = "";
+    }
+
     function clearPreview() {
         previewHideTimer.stop();
+        root.clearPeek();
         root.previewCursorKeep = false;
         root.previewKey = "";
         root.previewName = "";
@@ -1295,6 +1380,10 @@ Item {
                     title: c.title,
                     workspaceId: orig,
                     workspaceName: c.workspaceName || String(orig),
+                    x: Number(c.x || 0),
+                    y: Number(c.y || 0),
+                    width: Number(c.width || 0),
+                    height: Number(c.height || 0),
                     minimized: true,
                     maximized: Boolean(c.maximized),
                     active: false,
@@ -1355,6 +1444,10 @@ Item {
                     title: c.title,
                     workspaceId: orig,
                     workspaceName: c.workspaceName || String(orig),
+                    x: Number(c.x || 0),
+                    y: Number(c.y || 0),
+                    width: Number(c.width || 0),
+                    height: Number(c.height || 0),
                     minimized: false,
                     maximized: Boolean(c.maximized),
                     active: c.address === lastAddr,
@@ -1368,6 +1461,10 @@ Item {
                     title: c.title,
                     workspaceId: c.workspaceId,
                     workspaceName: c.workspaceName,
+                    x: Number(c.x || 0),
+                    y: Number(c.y || 0),
+                    width: Number(c.width || 0),
+                    height: Number(c.height || 0),
                     minimized: c.minimized,
                     maximized: Boolean(c.maximized),
                     active: false,
@@ -1843,6 +1940,9 @@ Item {
             preview: root.previewName,
             previewCount: root.previewWindows.length,
             previewOtherWs: root.previewOtherWs,
+            peekActive: root.peekToplevel !== null,
+            peekTitle: root.peekTitle,
+            peekRect: [root.peekX, root.peekY, root.peekW, root.peekH],
             anchorCenter: root.anchorCenter,
             menu: root.menuName,
             menuX: root.menuX,
