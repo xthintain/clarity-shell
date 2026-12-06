@@ -41,8 +41,16 @@ Item {
     // Where saved shots go when not copying.
     readonly property string saveDir: String(Quickshell.env("HOME") || "") + "/Pictures/Screenshots"
 
+    function _tmpBase() {
+        var rt = String(Quickshell.env("XDG_RUNTIME_DIR") || "").trim();
+        if (rt !== "")
+            return rt;
+        var td = String(Quickshell.env("TMPDIR") || "").trim();
+        return td !== "" ? td : "/tmp";
+    }
+
     function _tmpDir() {
-        return "/tmp/clarity-shot-" + Date.now();
+        return root._tmpBase() + "/clarity-shot-" + Date.now();
     }
 
     function _notifyError(msg) {
@@ -65,6 +73,7 @@ Item {
         property string targetDir: ""
         property var expectedScreens: []
         command: ["sh", "-c", "true"]
+        stderr: StdioCollector { id: grabberErr }
         onExited: function (code) {
             root.busy = false;
             var dir = grabber.targetDir;
@@ -73,7 +82,10 @@ Item {
             grabber.expectedScreens = [];
 
             if (code !== 0 || dir === "") {
-                root.errorText = "grim failed (exit " + code + ")";
+                var detail = String(grabberErr.text || "").trim().split("\n")[0];
+                root.errorText = detail !== ""
+                    ? ("grim failed (exit " + code + "): " + detail)
+                    : ("grim failed (exit " + code + ")");
                 if (dir !== "")
                     Quickshell.execDetached(["rm", "-rf", dir]);
                 root.active = false;
@@ -186,10 +198,14 @@ Item {
         property string mode: "copy"
         property string outPath: ""
         command: ["sh", "-c", "true"]
+        stderr: StdioCollector { id: cropperErr }
         onExited: function (code) {
             root.busy = false;
             if (code !== 0) {
-                root.errorText = "crop failed (exit " + code + ")";
+                var detail = String(cropperErr.text || "").trim().split("\n")[0];
+                root.errorText = detail !== ""
+                    ? ("crop failed (exit " + code + "): " + detail)
+                    : ("crop failed (exit " + code + ")");
                 root.lastAction = "failed";
                 root._notifyError(root.errorText);
             } else {
@@ -264,23 +280,26 @@ Item {
             + "elif command -v grim >/dev/null 2>&1; then grim -g \"$4\" \"$3\"; "
             + "else return 127; fi; }; ";
 
+        var tmpBase = root._tmpBase();
         if (mode === "save") {
             var out = root.saveDir + "/shot-" + Date.now() + ".png";
             cropper.mode = "save";
             cropper.outPath = out;
             cropper.command = ["sh", "-c",
-                cropHelper
+                "export TMPDIR=\"$6\" MAGICK_TEMPORARY_PATH=\"$6\"; "
+                + cropHelper
                 + "mkdir -p \"$5\" && crop_img \"$1\" \"$2\" \"$3\" \"$4\" && [ -s \"$3\" ]",
-                "_", srcPath, geometry, out, grimGeo, root.saveDir];
+                "_", srcPath, geometry, out, grimGeo, root.saveDir, tmpBase];
         } else {
             cropper.mode = "copy";
             cropper.outPath = "";
             cropper.command = ["sh", "-c",
-                cropHelper
-                + "tmp=$(mktemp /tmp/clarity-crop.XXXXXX.png) || exit 1; "
+                "export TMPDIR=\"$4\" MAGICK_TEMPORARY_PATH=\"$4\"; "
+                + cropHelper
+                + "tmp=$(mktemp \"$4/clarity-crop.XXXXXX.png\") || exit 1; "
                 + "trap 'rm -f \"$tmp\"' EXIT; "
                 + "crop_img \"$1\" \"$2\" \"$tmp\" \"$3\" && [ -s \"$tmp\" ] && wl-copy -t image/png < \"$tmp\"",
-                "_", srcPath, geometry, grimGeo];
+                "_", srcPath, geometry, grimGeo, tmpBase];
         }
         cropper.running = false;
         cropper.running = true;
