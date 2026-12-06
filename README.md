@@ -1,252 +1,246 @@
-# Clarity Shell v4.3
+# Clarity Shell
 
-A Windows-style single taskbar combined with macOS-like visuals and shortcuts,
-running as a [Quickshell](https://quickshell.org/) desktop shell on
-[Hyprland](https://hyprland.org/).
+[![CI](https://github.com/xthintain/clarity-shell/actions/workflows/clarity-wm-ci.yml/badge.svg)](https://github.com/xthintain/clarity-shell/actions/workflows/clarity-wm-ci.yml)
+![Version](https://img.shields.io/badge/version-0.4.0--alpha-3b82f6)
+![Hyprland](https://img.shields.io/badge/Hyprland-%E2%89%A5%200.57.0-00d9ff)
+![Quickshell](https://img.shields.io/badge/Quickshell-%E2%89%A5%200.3.2-6366f1)
+![Platforms](https://img.shields.io/badge/platform-Arch%20Linux%20%7C%20Fedora%2044%2F45-1793d1)
+[![License: MIT](https://img.shields.io/badge/license-MIT-22c55e)](LICENSE)
 
-Clarity replaces waybar, swaync, hypridle, nm-applet, blueman and the old
-tiling workflow with one QML process and a click-to-focus floating window
-manager (overlapping floating windows raise in Z-order on click): a
-workspace-isolated Windows-style dock (click an app to launch, focus,
-minimize or restore windows on the active workspace, with hover previews and
-minimize slots), a Spotlight launcher, a Control Center with session logout, a
-full Settings window, notification center, tray overflow, clipboard history,
-screenshot overlay, lock screen and a NetworkManager/iwd/PPPoE editor.
+A Windows-style single bottom taskbar paired with macOS-inspired visuals and shortcuts, built as a unified [Quickshell](https://quickshell.org/) desktop shell, native C++ [Hyprland](https://hyprland.org/) window-manager plugin (`clarity-wm`), and native GTK4/Libadwaita Wayland CSD application suite.
 
-## Supported systems
+Clarity replaces `waybar`, `swaync`, `hypridle`, `hyprlock`, `nm-applet`, `blueman`, and tiling-first defaults with a single QML shell process and a click-to-focus floating-first desktop experience.
 
-| | Status |
-|---|---|
-| Arch Linux | **Runtime-tested** with Hyprland **0.57.2**, Quickshell **0.3.2**, Qt **6.12.1** |
-| Fedora 44/45 | **Runtime-tested in a Fedora 45 QEMU VM** (installer and shell; virtual Wi-Fi/Bluetooth, no physical radios): Hyprland **0.57.2** and Quickshell **0.3.2** from the [`pm4rcin/Hyprland`](https://copr.fedorainfracloud.org/coprs/pm4rcin/Hyprland/) COPR, Qt **6.11.2** |
+---
 
-Only Arch Linux (and Arch-based distributions with `pacman`) and Fedora are
-supported by the installer. Other distributions are rejected.
+## Table of Contents
 
-**Version floor:** Hyprland **≥ 0.57** (the config is native Lua) and
-Quickshell **≥ 0.3.2**. Fedora's official `quickshell` is a 0.2.1 git snapshot
-and is too old; the installer enables the COPR above on purpose. Enabling a
-third-party COPR is a trust decision — review it before running the installer
-unattended.
+- [Features](#features)
+- [Compatibility & Version Matrix](#compatibility--version-matrix)
+- [Quick Start](#quick-start)
+- [Native Applications](#native-applications)
+- [Keyboard Shortcuts](#keyboard-shortcuts)
+- [Dependencies](#dependencies)
+- [Post-Install & Verification](#post-install--verification)
+- [Repository Layout](#repository-layout)
+- [Notes & Known Limitations](#notes--known-limitations)
+- [License](#license)
 
-## One-click install
+---
+
+## Features
+
+- **Unified Bottom Dock & Aero Peek**: Workspace-isolated single taskbar with click-to-launch/focus/minimize/restore, hover thumbnail previews, full source-size live Aero Peek overlay, dedicated vector battery gauge, crisp anchored tray overflow popup, and one-click task manager launcher.
+- **Complete Shell Overlay Suite**: Built-in Spotlight launcher, Control Center (with Dark / Light / Warm Liquid Obsidian theme switcher, audio, power profiles, Bluetooth/Wi-Fi, DND, lock & logout), Notification Center, Clipboard History, frozen-frame Region Screenshot overlay, full Settings window (including NetworkManager / iwd / PPPoE editors), hardware OSD (volume, mic, screen/keyboard brightness, power profile, rfkill, camera), and adaptive stage-scheduled Idle Policy engine.
+- **Boot Login Gate & Fast Cold-Boot**: `WlSessionLock` (`ext-session-lock-v1`) + PAM lock screen engages on frame 1 at cold boot (via `CLARITY_LOCK_ON_START=1` and a per-boot `tmpfs` marker cleared on logout) with suspend/reboot/poweroff controls; parallelized `hyprland.start`, non-activating `PowerProfiles` D-Bus detection, and `LazyLoader` popups keep cold startup under 1 second.
+- **Native Floating WM Plugin (`clarity-wm`)**: Click-to-focus Z-order raising, hide-in-place minimize (`CWindow::setHidden`), resizable geometry maximize keeping the Dock visible, Windows-style Aero Snap (keyboard step & drag-edge preview), XWayland move/resize support, built-in macOS-style titlebars for non-CSD terminals, async per-class geometry memory, and self-healing auto-rebuild across Hyprland upgrades.
+- **Native Wayland CSD Apps**: `clarity-files`, `clarity-term`, and `clarity-monitor` — all built on GTK4 + Libadwaita (`GSK_RENDERER=cairo`) with real-time 3-theme sync (`settings.json`), macOS traffic lights, and zero portal deadlock overhead.
+
+---
+
+## Compatibility & Version Matrix
+
+### Component Versions & Minimum Requirements
+
+| Component | Version / Floor | Notes |
+| :--- | :--- | :--- |
+| **Clarity Shell / `clarity-wm`** | `0.4.0-alpha` | Pre-release (SemVer); native C++ plugin built against installed Hyprland headers |
+| **Hyprland** | `>= 0.57.0` | Required for native Lua configuration (`hyprland.lua`) and plugin ABI |
+| **Quickshell** | `>= 0.3.2` | Required for full Wayland/PAM/PipeWire/UPower/MPRIS/Networking/Bluetooth QML modules |
+| **Qt 6** | `>= 6.11.0` | Verified on `6.11.2` (Fedora 44) and `6.12.1` (Arch Linux) |
+| **GTK 4 / Libadwaita / VTE** | GTK `>= 4.22`, Adw `>= 1.9`, VTE `3.91` | Required for `clarity-files`, `clarity-term`, and `clarity-monitor` |
+
+### Supported & Verified Distributions
+
+| Distribution | Support Status | Verified Stack | Verification Scope |
+| :--- | :--- | :--- | :--- |
+| **Arch Linux** *(and `pacman`-based derivatives)* | Verified | Hyprland `0.57.2` · Quickshell `0.3.2` · Qt `6.12.1` | End-to-end `./install.sh --yes` (`pacman -Syu`), live 3D VirGL QEMU desktop cold boot, PAM boot lockscreen, `clarity-wm` + pacman hook, native apps |
+| **Fedora 44 / 45** | Verified | Hyprland `0.57.2` · Quickshell `0.3.2` · Qt `6.11.2` *(via [`pm4rcin/Hyprland`](https://copr.fedorainfracloud.org/coprs/pm4rcin/Hyprland/) COPR)* | Bare-metal laptop hardware (Fedora 44) & fresh 3D VirGL QEMU desktop VM: installer, live desktop cold boot, PAM boot lockscreen, hardware Fn keys, native apps |
+
+> [!NOTE]
+> Only Arch Linux (and `pacman`-based derivatives) and Fedora are supported by `install.sh`; other distributions exit with an explicit error.
+> Fedora's official repositories do not ship Hyprland `>= 0.57.0` or Quickshell `>= 0.3.2`, so `install.sh` enables the third-party [`pm4rcin/Hyprland`](https://copr.fedorainfracloud.org/coprs/pm4rcin/Hyprland/) COPR. Review it before running unattended.
+
+---
+
+## Quick Start
 
 ```bash
 git clone https://github.com/xthintain/clarity-shell.git
 cd clarity-shell
 
-# optional: see exactly what would happen
+# Preview planned changes without modifying the system
 ./install.sh --dry-run
 
-# install (asks for confirmation, then uses sudo for packages/services)
+# Full installation (prompts for confirmation; uses sudo for packages and services)
 ./install.sh
 ```
 
-The installer:
+### What `install.sh` Does
 
-1. Checks the distribution, architecture, disk space, required tools and sudo,
-   then probes Chinese package mirrors (TUNA, USTC, Aliyun, Huawei Cloud, BFSU)
-   and uses the first reachable one.
-2. Installs dependencies with `pacman` or `dnf` (enabling the Fedora COPR). On
-   Fedora it first installs the matching plugin package (`dnf5-plugins` on
-   DNF5, `dnf-plugins-core` on DNF4). If a Chinese mirror fails mid-install,
-   it retries with the system repository configuration.
-3. Verifies Hyprland ≥ 0.57 and Quickshell ≥ 0.3.2, and checks that all
-   required Quickshell QML modules exist.
-4. Backs up existing configs, moves an old `hyprland.conf` aside (Hyprland
-   prefers it over `hyprland.lua`), and deploys `~/.config/hypr` and
-   `~/.config/quickshell/clarity-shell`.
-5. Builds `clarity-wm.so` (native in-place `CWindow::setHidden` minimize,
-   resizable geometry maximize, and `hyprctl clarity` IPC) against the installed
-   Hyprland headers and installs it to `~/.local/lib/clarity-wm.so`.
-6. Enables NetworkManager, Bluetooth, UPower, power-profiles-daemon, PipeWire
-   and WirePlumber; retires conflicting notification bars/daemons.
-7. Optionally sets up hyprbars via `hyprpm` (kitty title bar). This requires
-   running the installer from inside a live Hyprland session; otherwise it is
-   skipped with a warning.
-8. Generates `hyprpaper.conf` for the current monitors when a wallpaper is
-   available, then reloads/starts the shell.
+1. Validates distro, architecture, disk space, core utilities, and `sudo`; probes Chinese package mirrors (`TUNA`, `USTC`, `Aliyun`, `Huawei Cloud`, `BFSU`) with automatic official fallback.
+2. Installs dependencies via `pacman -Syu --needed --noconfirm` (Arch) or `dnf` + `pm4rcin/Hyprland` COPR (Fedora).
+3. Enforces version floors (`Hyprland >= 0.57.0`, `Quickshell >= 0.3.2`) and verifies all required Quickshell QML modules.
+4. Backs up existing configs, moves legacy `hyprland.conf` aside, and deploys `~/.config/hypr`, `~/.config/quickshell/clarity-shell`, and GTK CSD button layout (`appmenu:minimize,maximize,close`).
+5. Installs `clarity-term`, `clarity-monitor`, and `clarity-files` (with `.desktop` entries, SVG icons, `inode/directory` default MIME binding, and user-level `org.freedesktop.FileManager1` D-Bus service).
+6. Compiles `clarity-wm.so` against installed Hyprland headers (`~/.local/lib/clarity-wm.so`) and installs automatic rebuild hooks (`systemd --user` path unit + Arch pacman hook).
+7. Enables NetworkManager, Bluetooth, UPower, `power-profiles-daemon`, PipeWire, and WirePlumber; retires conflicting legacy bars/notification daemons (`waybar`, `swaync`, `hypridle`, `dunst`, `mako`, `nm-applet`, `blueman`).
+8. Generates `hyprpaper.conf` when a wallpaper is available and reloads/restarts Clarity Shell if run inside an active Hyprland session.
 
-### Options
+### Installer Options
 
-```text
---dry-run            Print planned actions; change nothing
---yes, -y            Do not ask for confirmation
---skip-deps          Packages already installed
---user-only          Deploy configs + build the user plugin only (skips
-                     packages, services, udev, keyd, hyprbars, sudoers and
-                     restarting a running shell)
---skip-version-check Bypass the Hyprland/Quickshell version gate
---mirror auto|cn|official
-                     Package mirror: auto (default; Chinese mirrors first,
-                     official fallback), cn (same probe and official fallback,
-                     with a warning when no Chinese mirror answers), or
-                     official (system repositories only)
---cmd-key SUPER|ALT  Primary modifier (default SUPER; ALT for PC keyboards)
---wallpaper PATH     Absolute wallpaper path (else existing config or first
-                     image in ~/.config/hypr/wallpapers)
---with-keyd          Optional keyd text-navigation configs (Arch only;
-                     [alt] word-jump conflicts with --cmd-key ALT)
---with-nmcli-sudo    Narrowed ALL=(root) NOPASSWD sudoers fallback for
-                     nmcli/rfkill if Polkit/uaccess denies network or
-                     Bluetooth changes
---no-hyprbars        Skip the optional hyprpm/hyprbars plugin
-```
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `--dry-run` | `false` | Print planned actions without modifying files, packages, or services |
+| `--yes`, `-y` | `false` | Skip interactive confirmation prompt |
+| `--skip-deps` | `false` | Skip package installation (assumes dependencies are already present) |
+| `--user-only` | `false` | Deploy user configs/apps and build `clarity-wm.so` only (skips packages, services, udev, `keyd`, sudoers, and shell restart) |
+| `--skip-version-check` | `false` | Bypass the `Hyprland >= 0.57.0` / `Quickshell >= 0.3.2` version check |
+| `--mirror <mode>` | `auto` | Mirror policy: `auto` (China mirrors first, official fallback), `cn` (same with warning if unreachable), or `official` (system repos only) |
+| `--cmd-key <key>` | `SUPER` | Primary modifier key: `SUPER` (default) or `ALT` (for standard PC keyboards) |
+| `--wallpaper <path>` | *(auto)* | Absolute path to a wallpaper image (falls back to existing config or first image in `~/.config/hypr/wallpapers`) |
+| `--with-keyd` | `false` | Install optional `keyd` macOS text-navigation configs (Arch only; `[alt]` word-jump conflicts with `--cmd-key ALT`) |
+| `--with-nmcli-sudo` | `false` | Add a narrowed `NOPASSWD` sudoers rule limited to `nmcli` and `rfkill` as fallback if Polkit/`uaccess` denies edits |
+| `--no-hyprbars` | *(unused)* | Reserved compatibility flag to skip optional `hyprbars` |
 
-### Package mirrors
+### Package Mirrors
 
-`--mirror auto` (the default) probes Tsinghua TUNA, USTC, Aliyun, Huawei Cloud
-and BFSU for the current distribution and uses the first reachable mirror for
-`pacman`/`dnf`. If that mirror fails during the install, the installer retries
-with the system repository configuration, so the official mirrors are always
-the fallback. On Arch derivatives whose mirrorlist does not point to upstream
-Arch repositories (such as Manjaro or Garuda), the installer keeps the system
-repositories instead of substituting upstream Arch mirrors.
+- Temporary mirror configs are created under `/tmp` (`pacman.conf` / `dnf.conf`) without modifying `/etc/pacman.conf`, `/etc/pacman.d/mirrorlist`, or `/etc/yum.repos.d`.
+- On Arch derivatives whose mirrorlist does not point to upstream Arch (e.g. Manjaro, Garuda), upstream Arch mirrors are never substituted.
+- On Fedora 44/45, both `/etc/yum.repos.d` and `/usr/share/dnf5/repos.d` are read; the `pm4rcin/Hyprland` COPR always stays official.
 
-Mirror configuration is temporary: Arch uses a generated `pacman.conf` and
-mirrorlist under `/tmp`, and Fedora uses a generated `dnf.conf`/`reposdir`
-under `/tmp` (rewriting only the primary repository section and leaving
-debuginfo/source sections untouched). The system files (`/etc/pacman.conf`,
-`/etc/pacman.d/mirrorlist`, `/etc/yum.repos.d`) are not modified. Fedora
-44/45 ships its vendor repository files under `/usr/share/dnf5/repos.d`;
-the installer reads both that directory and `/etc/yum.repos.d`.
+---
 
-Two sources have no Chinese mirror and stay official: the
-`pm4rcin/Hyprland` COPR (Hyprland, Quickshell and
-`xdg-desktop-portal-hyprland`) and the GitHub repository that `hyprpm` clones
-for hyprbars. `--mirror official` disables the Chinese probe entirely;
-`--mirror cn` probes Chinese mirrors the same way as `auto` and falls back to
-the system repositories with a warning if no Chinese mirror answers.
+## Native Applications
+
+All three bundled apps render with GTK4 + Libadwaita on Cairo (`GSK_RENDERER=cairo`, `ADW_DISABLE_PORTAL=1`, `GDK_DEBUG=no-portals`) for lean memory (~75–145 MiB PSS), fast cold startup (~0.25s), and instant live theme synchronization with Clarity Shell's `dark` / `light` / `warm` palettes:
+
+| App | Binary / Desktop ID | Highlights |
+| :--- | :--- | :--- |
+| **Clarity Files** | `clarity-files` (`io.clarity.Files`) | Default system file manager (`inode/directory` + `org.freedesktop.FileManager1`), virtualized Grid/List views, async image thumbnails, resizable sidebar, Quick Access pins, LFU Recent Directories (top 5), effective user POSIX permissions (`rwx` / readable text toggle) |
+| **Clarity Terminal** | `clarity-term` (`io.clarity.Terminal`) | Multi-tab VTE 3.91 native Wayland CSD terminal, inherits `~/.config/kitty/kitty.conf`, SSH badge, macOS traffic lights, JetBrains Mono fallback chain |
+| **Clarity Monitor** | `clarity-monitor` (`io.clarity.Monitor`) | Low-overhead `/proc` + `hwmon` + NVML (ctypes) process, performance, and `systemd` services manager with tab-aware lazy sampling and minimize auto-pause |
+
+---
+
+## Keyboard Shortcuts
+
+`cmd` defaults to <kbd>Super</kbd> (override with `--cmd-key ALT`).
+
+### Apps & Shell Overlays
+
+| Shortcut | Action |
+| :--- | :--- |
+| <kbd>cmd</kbd> + <kbd>Space</kbd> | Clarity Spotlight launcher |
+| <kbd>cmd</kbd> + <kbd>Shift</kbd> + <kbd>Space</kbd> | Vicinae launcher (optional fallback) |
+| <kbd>cmd</kbd> + <kbd>Return</kbd> | Clarity Terminal (`clarity-term`) |
+| <kbd>cmd</kbd> + <kbd>E</kbd> | Clarity Files (`clarity-files`) |
+| <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>Esc</kbd> / <kbd>cmd</kbd> + <kbd>Esc</kbd> | Clarity Task Manager (`clarity-monitor`) |
+| <kbd>cmd</kbd> + <kbd>,</kbd> | Clarity Settings |
+| <kbd>cmd</kbd> + <kbd>N</kbd> | Notification Center |
+| <kbd>cmd</kbd> + <kbd>Shift</kbd> + <kbd>V</kbd> | Clipboard History |
+
+### Window Management & Workspaces
+
+| Shortcut | Action |
+| :--- | :--- |
+| <kbd>cmd</kbd> + <kbd>Q</kbd> | Close active Clarity overlay/panel first, otherwise close active window |
+| <kbd>cmd</kbd> + <kbd>M</kbd> / <kbd>cmd</kbd> + <kbd>Shift</kbd> + <kbd>M</kbd> | Minimize active window in place / restore last minimized window on active workspace |
+| <kbd>Ctrl</kbd> + <kbd>cmd</kbd> + <kbd>F</kbd> | Resizable maximize keeping bottom Dock visible |
+| <kbd>Ctrl</kbd> + <kbd>cmd</kbd> + <kbd>Shift</kbd> + <kbd>F</kbd> | True fullscreen |
+| <kbd>cmd</kbd> + <kbd>←</kbd> / <kbd>→</kbd> / <kbd>↑</kbd> / <kbd>↓</kbd> | Windows-style Aero Snap step (halves, quarters, maximize, restore/minimize) |
+| <kbd>cmd</kbd> + <kbd>Alt</kbd> + <kbd>←</kbd> / <kbd>→</kbd> / <kbd>↑</kbd> / <kbd>↓</kbd> | Direct Aero Snap (left / right / maximize / restore) |
+| <kbd>cmd</kbd> + <kbd>Tab</kbd> / <kbd>cmd</kbd> + <kbd>Shift</kbd> + <kbd>Tab</kbd> | Workspace-isolated window switcher (next / prev) |
+| <kbd>cmd</kbd> + <kbd>1</kbd>…<kbd>4</kbd>, <kbd>Ctrl</kbd> + <kbd>←</kbd> / <kbd>→</kbd> | Switch workspaces (Spaces) |
+| <kbd>cmd</kbd> + Left/Right Drag | Move / resize floating window |
+
+### Screenshots, Lock & Session
+
+| Shortcut | Action |
+| :--- | :--- |
+| <kbd>cmd</kbd> + <kbd>Shift</kbd> + <kbd>3</kbd> / <kbd>Shift</kbd> + <kbd>Print</kbd> | Full screenshot to clipboard |
+| <kbd>cmd</kbd> + <kbd>Shift</kbd> + <kbd>4</kbd> / <kbd>Print</kbd> | Region screenshot overlay (<kbd>Super</kbd> + <kbd>S</kbd> saves to file) |
+| <kbd>Ctrl</kbd> + <kbd>cmd</kbd> + <kbd>Q</kbd> | Clarity Lock Screen |
+| <kbd>Ctrl</kbd> + <kbd>cmd</kbd> + <kbd>Shift</kbd> + <kbd>Q</kbd> | `hyprlock` fallback lock screen |
+| <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>Delete</kbd> | Log out (clears boot-unlock marker and exits Hyprland) |
+
+### Editing & Hardware Keys
+
+- **Terminal-safe macOS editing**: <kbd>cmd</kbd> + <kbd>C</kbd>/<kbd>V</kbd>/<kbd>X</kbd>/<kbd>Z</kbd>/<kbd>A</kbd>/<kbd>S</kbd>/<kbd>F</kbd>/<kbd>T</kbd>/<kbd>W</kbd> translate cleanly without hijacking <kbd>Ctrl</kbd> + <kbd>C</kbd>.
+- **Full laptop `XF86*` Fn row**: Volume, mute, mic mute, MPRIS/`playerctl` media transport, display brightness, keyboard backlight, touchpad toggle (`Fn+F8`/`Fn+F10`), refresh-rate cycle, wireless/airplane & camera switch status OSD, and quick-launch keys work out of the box (including while locked where appropriate).
+
+---
 
 ## Dependencies
 
-The installer installs everything below. The table is also the compatibility
-reference if you prefer to install packages yourself.
+Installed automatically by `install.sh`:
 
-| Purpose | Arch Linux | Fedora |
-|---|---|---|
-| Compositor + plugin headers | `hyprland`, `hyprpm` | `hyprland`, `hyprland-devel` (COPR) |
-| Hyprland GUI dialogs | `hyprland-guiutils` | `hyprland-guiutils` (COPR) |
-| Shell | `quickshell` | `quickshell` (COPR) |
-| Wallpaper / lock / night light | `hyprpaper`, `hyprlock`, `hyprsunset` | same (COPR) |
-| Terminal / file manager | `kitty`, `thunar` | `kitty`, `Thunar` |
-| Screenshots | `grim`, `wl-clipboard`, `imagemagick`, `libnotify` | `grim`, `wl-clipboard`, `ImageMagick`, `libnotify` |
-| Clipboard history | `cliphist`, `wl-clipboard` | `cliphist`, `wl-clipboard` |
-| Audio | `pipewire`, `pipewire-pulse`, `wireplumber` | `pipewire`, `pipewire-pulseaudio`, `wireplumber` |
-| Network / Bluetooth / PPPoE | `networkmanager`, `wpa_supplicant`, `bluez`, `bluez-utils`, `linux-firmware` | `NetworkManager`, `NetworkManager-wifi`, `NetworkManager-ppp`, `wpa_supplicant`, `linux-firmware`, `bluez` |
-| JSON / D-Bus / installer helpers | `jq`, `curl` (`dbus` in base) | `jq`, `curl`, `dbus-tools` |
-| Enable the Fedora COPR | — | `dnf5-plugins` (DNF5) or `dnf-plugins-core` (DNF4) |
-| Power / brightness | `upower`, `power-profiles-daemon`, `brightnessctl` | same (`tuned-ppd` also supported via D-Bus) |
-| Input method | `fcitx5`, `fcitx5-configtool` | same |
-| Fonts | `inter-font`, `ttf-jetbrains-mono-nerd`, `noto-fonts-cjk` | `rsms-inter-fonts`, `jetbrains-mono-fonts`, `google-noto-sans-cjk-fonts` |
-| PAM (lock screen) | `pam` | `pam` |
-| Portal | `xdg-desktop-portal-hyprland` | `xdg-desktop-portal-hyprland` (COPR) |
-| Plugin build | `cmake`, `ninja`, `meson`, `cpio`, `pkgconf`, `git`, `gcc`, `make`, `pixman`, `libdrm`, `pango`, `libinput`, `systemd-libs`, `wayland`, `libxkbcommon` | `cmake`, `ninja-build`, `meson`, `cpio`, `pkgconf-pkg-config`, `git`, `gcc-c++`, `make`, `pixman-devel`, `libdrm-devel`, `pango-devel`, `libinput-devel`, `systemd-devel`, `wayland-devel`, `libxkbcommon-devel` |
-| Optional | `keyd`, `vicinae-bin` (AUR), `snipaste` | not packaged |
+| Category | Arch Linux | Fedora 44 / 45 |
+| :--- | :--- | :--- |
+| **Compositor & Headers** | `hyprland`, `hyprpm`, `hyprland-guiutils` | `hyprland`, `hyprland-devel`, `hyprland-guiutils` *(COPR)* |
+| **Desktop Shell** | `quickshell` | `quickshell` *(COPR)* |
+| **Wallpaper / Lock / Night Light** | `hyprpaper`, `hyprlock`, `hyprsunset` | `hyprpaper`, `hyprlock`, `hyprsunset` *(COPR)* |
+| **Native App Toolkit** | `gtk4`, `libadwaita`, `vte4`, `python-gobject`, `python-cairo` | `gtk4`, `libadwaita`, `vte291-gtk4`, `python3-gobject`, `python3-cairo` |
+| **Fallback Terminal & Files** | `kitty`, `thunar` | `kitty`, `Thunar` |
+| **Screenshots & Clipboard** | `grim`, `wl-clipboard`, `cliphist`, `imagemagick`, `libnotify` | `grim`, `wl-clipboard`, `cliphist`, `ImageMagick`, `libnotify` |
+| **Audio & Media** | `pipewire`, `pipewire-pulse`, `wireplumber`, `playerctl` | `pipewire`, `pipewire-pulseaudio`, `wireplumber`, `playerctl` |
+| **Network & Bluetooth** | `networkmanager`, `wpa_supplicant`, `bluez`, `bluez-utils`, `linux-firmware` | `NetworkManager`, `NetworkManager-wifi`, `NetworkManager-ppp`, `wpa_supplicant`, `bluez`, `linux-firmware` |
+| **Power & Brightness** | `upower`, `power-profiles-daemon`, `brightnessctl` | `upower`, `power-profiles-daemon` *(or `tuned-ppd`)*, `brightnessctl` |
+| **Input Method & Fonts** | `fcitx5`, `fcitx5-configtool`, `inter-font`, `ttf-jetbrains-mono-nerd`, `noto-fonts-cjk` | `fcitx5`, `fcitx5-configtool`, `rsms-inter-fonts`, `jetbrains-mono-fonts`, `google-noto-sans-cjk-fonts` |
+| **Utilities, PAM & Portal** | `jq`, `curl`, `pam`, `xdg-desktop-portal-hyprland` | `jq`, `curl`, `dbus-tools`, `dnf5-plugins`/`dnf-plugins-core`, `pam`, `xdg-desktop-portal-hyprland` *(COPR)* |
+| **Plugin Build Toolchain** | `cmake`, `ninja`, `meson`, `cpio`, `pkgconf`, `git`, `gcc`, `make`, `pixman`, `libdrm`, `pango`, `libinput`, `systemd-libs`, `wayland`, `libxkbcommon` | `cmake`, `ninja-build`, `meson`, `cpio`, `pkgconf-pkg-config`, `git`, `gcc-c++`, `make`, `pixman-devel`, `libdrm-devel`, `pango-devel`, `libinput-devel`, `systemd-devel`, `wayland-devel`, `libxkbcommon-devel` |
+| **Optional** | `keyd`, `vicinae-bin` (AUR), `snipaste` | *(not packaged)* |
 
-`vicinae` is only the fallback for <kbd>⌘⇧Space</kbd>; the main launcher
-(<kbd>⌘Space</kbd>) is built in. `snipaste-clipboard.service` is optional and
-started only if present.
+---
 
-## After installation
+## Post-Install & Verification
 
-- **Log out and back in.** The Lua config, `hyprpm` plugins and the
-  `clarity-wm` plugin load at compositor start. A `hyprctl reload` picks
-  up most config changes but does not re-run the autostart block. If you ran
-  with `--user-only`, restart any running `quickshell` instance so it picks up
-  the new QML directory.
-- **Wallpaper:** put an image in `~/.config/hypr/wallpapers/` and pick it in
-  **Settings → Wallpaper**, or rerun with `--wallpaper /path/image.png`. No
-  image is bundled.
-- **Input method:** `fcitx5` is started, but its keyboard layout/hotkey
-  configuration is personal and is **not** in this repository. Configure it
-  with `fcitx5-configtool`.
-- **Network editing & Bluetooth:** the Settings adapter/PPPoE pages and
-  Bluetooth toggle call `nmcli`/`rfkill` directly first (working out of the
-  box on local desktop sessions via Polkit and systemd `uaccess` ACLs) and
-  only fall back to `sudo -n` if permission is denied. If editing IP/DNS or
-  unblocking Bluetooth fails in your session, rerun the installer with
-  `--with-nmcli-sudo` (adds a narrowed `ALL=(root) NOPASSWD` rule limited to
-  those two binaries).
-- **Hyprland upgrades:** `clarity-wm` automatically follows Hyprland updates
-  via `~/.local/bin/clarity-wm-ensure.sh` (runs at session start and via
-  `systemd --user` `clarity-wm-rebuild.path` / Arch pacman hook) as well as
-  root `hyprpm.toml` (`hyprpm add https://github.com/xthintain/clarity-shell`).
-  You can also rebuild manually with `~/.local/bin/clarity-wm-ensure.sh --force`.
-
-Verify the shell:
+1. **Log out and back in** so Hyprland loads `hyprland.lua`, `clarity-wm.so`, and the full Wayland + input-method environment cleanly.
+2. **Set a wallpaper**: place images in `~/.config/hypr/wallpapers/` and pick one in **Settings → Wallpaper**, or run `./install.sh --skip-deps --wallpaper /path/to/image.png`.
+3. **Configure input methods**: `fcitx5` starts automatically; configure personal IME tables/hotkeys with `fcitx5-configtool`.
+4. **Verify health**:
 
 ```bash
-qs -c clarity-shell ipc call core ping     # -> pong
+qs -c clarity-shell ipc call core ping   # -> pong
+hyprctl clarity ping                     # -> clarity-wm 0.4.0-alpha
+./tests/check.sh                         # -> All checks passed.
 ```
 
-## Shortcuts
+---
 
-`cmd` is <kbd>Super</kbd> by default; pass `--cmd-key ALT` for a PC keyboard.
-
-| Shortcut | Action |
-|---|---|
-| `cmd + Space` | Clarity launcher |
-| `cmd + Shift + Space` | Vicinae (optional fallback launcher) |
-| `cmd + Return` | kitty |
-| `cmd + E` | Clarity Finder |
-| `cmd + ,` | Settings |
-| `cmd + N` | notification history center |
-| `cmd + Q` | close window |
-| `cmd + M` / `cmd + Shift + M` | minimize / restore last minimized window on active workspace |
-| `ctrl + cmd + F` | maximize keeping the dock |
-| `ctrl + cmd + Shift + F` | true fullscreen |
-| `cmd + Option + ←/→/↑/↓` | Aero Snap (left / right / maximize / restore) |
-| `cmd + Tab` / `cmd + Shift + Tab` | workspace-isolated window switcher (next / prev) |
-| `cmd + 1…4`, `ctrl + ←/→` | workspaces |
-| `cmd + Shift + 3` | screenshot to clipboard |
-| `cmd + Shift + 4` | region screenshot overlay |
-| `cmd + Shift + V` | clipboard history |
-| `ctrl + cmd + Q` | Clarity lock screen |
-| `ctrl + cmd + Shift + Q` | hyprlock fallback |
-| `Ctrl + Alt + Delete` | log out to SDDM |
-
-The Control Center’s bottom **Log Out** button uses the same IPC action as
-`Ctrl + Alt + Delete`.
-
-`cmd+C/V/X/Z/A/S/F/T/W` are translated to Ctrl/Shift for terminal-safe editing.
-A single Shift tap toggles the fcitx5 input method (configured in fcitx5, not
-in this repo).
-
-## Repository layout
+## Repository Layout
 
 ```text
-install.sh                         Arch/Fedora installer
-hyprpm.toml                        hyprpm manifest for clarity-wm
-plugins/clarity-wm/                unified native WM plugin (floating, titlebars, Aero Snap, XWayland drag, IPC)
-scripts/clarity-wm-ensure.sh       self-healing builder & loader for Hyprland upgrades
-hypr/hyprland.lua                  Hyprland 0.57+ Lua configuration
-hypr/hyprlock.conf                 hyprlock fallback lockscreen
-hypr/scripts/touchpad-toggle.sh    model-independent touchpad toggle (Fn+F8)
-quickshell/                        the entire Clarity Shell QML tree
-keyd/                              optional keyd configs (Arch only)
-system/                            udev rule + systemd/pacman auto-rebuild hooks
-tests/check.sh                     static/runtime dependency checks
+.
+├── install.sh                         # Arch & Fedora one-click installer
+├── hyprpm.toml                        # hyprpm manifest for clarity-wm
+├── apps/
+│   ├── clarity-files/                 # Native Wayland CSD file manager (FileManager1)
+│   ├── clarity-monitor/               # Native Wayland CSD task & resource manager
+│   └── clarity-term/                  # Native Wayland CSD VTE terminal
+├── plugins/clarity-wm/                # Unified C++ Hyprland WM plugin (0.4.0-alpha)
+├── scripts/clarity-wm-ensure.sh       # Self-healing ABI check, rebuild & loader
+├── hypr/
+│   ├── hyprland.lua                   # Hyprland 0.57+ native Lua configuration
+│   ├── hyprlock.conf                  # Fallback hyprlock configuration
+│   └── scripts/touchpad-toggle.sh     # Model-independent touchpad toggle
+├── quickshell/                        # Complete Clarity Shell QML desktop tree
+├── keyd/                              # Optional keyd macOS editing rules (Arch only)
+├── system/                            # Lenovo udev rule + systemd/pacman rebuild hooks
+├── tests/check.sh                     # Version, syntax, shellcheck & installer unit tests
+└── .github/workflows/clarity-wm-ci.yml# CI build & validation workflow
 ```
 
-## Notes and known limits
+---
 
-- Fedora support depends on the third-party `pm4rcin/Hyprland` COPR because
-  Fedora's official repositories do not ship Hyprland, and their Quickshell is
-  older than 0.3.2. Package names, versions (Hyprland 0.57.2, Quickshell 0.3.2,
-  hyprpm in the main package, headers in `hyprland-devel`) and build
-  dependencies were checked against the COPR metadata; the Fedora path was
-  exercised in a Fedora 45 QEMU VM (installer, Hyprland and Clarity Shell).
-  Wi-Fi and Bluetooth were tested with `virt_wifi` and `btvirt` virtual
-  adapters, not physical radios.
-- `keyd` is not packaged in Fedora; the `--with-keyd` option is Arch-only.
-- `clarity-wm` includes a built-in native titlebar decoration (`CClarityTitlebar`)
-  for non-CSD windows (`kitty`, `foot`, `Alacritty`, `ghostty`), replacing the
-  external `hyprbars` dependency.
-- The lock screen uses Quickshell's PAM module; PAM is standard on both
-  distributions, but only Arch has been exercised on this hardware.
-- The theme is opinionated about fonts (`Inter`, `JetBrains Mono`, Noto CJK)
-  and colours (dark/light/warm Liquid Obsidian palettes in `Theme.qml`).
+## Notes & Known Limitations
+
+- **Fedora third-party COPR**: Fedora support relies on `pm4rcin/Hyprland` until official Fedora repositories ship Hyprland `>= 0.57.0` and Quickshell `>= 0.3.2`.
+- **Hyprland upgrades**: `clarity-wm` automatically rebuilds against new Hyprland headers at session start (`clarity-wm-ensure.sh`), via `systemd --user` `clarity-wm-rebuild.path`, and via `/etc/pacman.d/hooks/clarity-wm-rebuild.hook` on Arch. Manual force-rebuild: `~/.local/bin/clarity-wm-ensure.sh --force`.
+- **Network / Bluetooth permissions**: Adapter edits and Bluetooth toggles try `nmcli`/`rfkill` directly via Polkit/`uaccess` first; rerun with `--with-nmcli-sudo` only if your session denies unprivileged changes.
+- **`keyd` support**: `--with-keyd` is Arch-only because `keyd` is not in Fedora's official repositories.
+
+---
 
 ## License
 
