@@ -1,0 +1,15 @@
+[Desktop Entry]
+Name=Clarity Network
+Name[zh_CN]=网络连接
+GenericName=Network Connections
+GenericName[zh_CN]=网络连接管理
+Comment=Native Wayland network connection manager for Clarity Shell
+Comment[zh_CN]=Clarity Shell 原生网络连接管理器
+Exec=clarity-network
+Icon=io.clarity.Network
+Terminal=false
+Type=Application
+Categories=Settings;System;Network;
+Keywords=network;wifi;ethernet;pppoe;vpn;bridge;ip;dns;nmcli;网络;连接;宽带;
+StartupNotify=true
+StartupWMClass=io.clarity.Network

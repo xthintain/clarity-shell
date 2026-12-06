@@ -120,6 +120,7 @@ All three bundled apps render with GTK4 + Libadwaita on Cairo (`GSK_RENDERER=cai
 | **Clarity Files** | `clarity-files` (`io.clarity.Files`) | Default system file manager (`inode/directory` + `org.freedesktop.FileManager1`), virtualized Grid/List views, async image thumbnails, resizable sidebar, Quick Access pins, LFU Recent Directories (top 5), effective user POSIX permissions (`rwx` / readable text toggle) |
 | **Clarity Terminal** | `clarity-term` (`io.clarity.Terminal`) | Multi-tab VTE 3.91 native Wayland CSD terminal, inherits `~/.config/kitty/kitty.conf`, SSH badge, macOS traffic lights, JetBrains Mono fallback chain |
 | **Clarity Monitor** | `clarity-monitor` (`io.clarity.Monitor`) | Low-overhead `/proc` + `hwmon` + NVML (ctypes) process, performance, and `systemd` services manager with tab-aware lazy sampling and minimize auto-pause |
+| **Clarity Network** | `clarity-network` (`io.clarity.Network`) | Draggable Wayland CSD NetworkManager connection editor (replaces frameless `nm-connection-editor`): Ethernet, Wi-Fi, PPPoE, Bridge, WireGuard/OpenVPN import, IPv4/IPv6 & live link diagnostics |
 
 ---
 
@@ -217,6 +218,7 @@ hyprctl clarity ping                     # -> clarity-wm 0.4.0-alpha
 ├── apps/
 │   ├── clarity-files/                 # Native Wayland CSD file manager (FileManager1)
 │   ├── clarity-monitor/               # Native Wayland CSD task & resource manager
+│   ├── clarity-network/               # Native Wayland CSD network connection manager
 │   └── clarity-term/                  # Native Wayland CSD VTE terminal
 ├── plugins/clarity-wm/                # Unified C++ Hyprland WM plugin (0.4.0-alpha)
 ├── scripts/clarity-wm-ensure.sh       # Self-healing ABI check, rebuild & loader

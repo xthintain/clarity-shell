@@ -933,6 +933,32 @@ EOF
     fi
 }
 
+deploy_clarity_network() {
+    local bin_src="$SCRIPT_DIR/apps/clarity-network/clarity-network"
+    local desk_src="$SCRIPT_DIR/apps/clarity-network/io.clarity.Network.desktop"
+    local icon_src="$SCRIPT_DIR/apps/clarity-network/io.clarity.Network.svg"
+    [[ -f "$bin_src" ]] || return
+    log "Installing Clarity Network to $HOME/.local/bin/clarity-network"
+    run mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications" \
+        "$HOME/.local/share/icons/hicolor/scalable/apps"
+    run install -Dm755 "$bin_src" "$HOME/.local/bin/clarity-network"
+    # Shadow legacy frameless GTK3 nm-connection-editor on PATH so tray menus
+    # (e.g. nm-applet -> Edit Connections) open Clarity Network's draggable CSD UI.
+    run ln -sfn "$HOME/.local/bin/clarity-network" "$HOME/.local/bin/nm-connection-editor"
+    if [[ -f "$desk_src" ]]; then
+        run install -Dm644 "$desk_src" "$HOME/.local/share/applications/io.clarity.Network.desktop"
+        if command -v update-desktop-database >/dev/null 2>&1; then
+            run update-desktop-database "$HOME/.local/share/applications" >/dev/null 2>&1 || true
+        fi
+    fi
+    if [[ -f "$icon_src" ]]; then
+        run install -Dm644 "$icon_src" "$HOME/.local/share/icons/hicolor/scalable/apps/io.clarity.Network.svg"
+        if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+            run gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" >/dev/null 2>&1 || true
+        fi
+    fi
+}
+
 deploy_hypr() {
     log "Deploying Hyprland configuration to $HYPR_DIR"
     run mkdir -p "$HYPR_DIR/scripts"
@@ -1505,6 +1531,7 @@ main() {
     deploy_clarity_term
     deploy_clarity_monitor
     deploy_clarity_files
+    deploy_clarity_network
     if [[ "$USER_ONLY" != "true" ]]; then
         deploy_keyd
         deploy_udev_rule

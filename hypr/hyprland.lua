@@ -299,6 +299,17 @@ hl.window_rule({
     persistent_size = false,
 })
 
+-- 2c. Clarity Network (native GTK4+Adw Wayland CSD network connection manager)
+hl.window_rule({
+    name = "clarity-network-default",
+    match = { class = "^io\\.clarity\\.Network$" },
+    float = true,
+    size = { "monitor_w * 0.60", "monitor_h * 0.68" },
+    center = true,
+    fullscreen_state = "0 0",
+    persistent_size = false,
+})
+
 -- 2b. Legacy/external terminals (kitty / ghostty / foot / Alacritty):
 --    Fixes kitty always opening maximized by forcing fullscreen_state = "0 0",
 --    disabling persistent_size, and assigning a crisp centered 54% x 58% default size.

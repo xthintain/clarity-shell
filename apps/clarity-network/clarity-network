@@ -1,0 +1,1850 @@
+#!/usr/bin/env python3
+"""clarity-network — Native Wayland CSD Network Connection Manager for Clarity Shell.
+
+Replaces the frameless GTK3 nm-connection-editor with a draggable, resizable
+GTK4 + Libadwaita Wayland CSD window synchronized with Clarity Shell's
+Dark / Light / Warm themes:
+  - macOS traffic-light CSD titlebar (close / minimize / maximize) + drag & double-click
+  - Resizable left sidebar with grouped connections (Ethernet, Wi-Fi, PPPoE, VPN, Bridge/Virtual)
+  - Search filter + toggle for virtual/container interfaces (docker0, br-*, lo, tun*)
+  - Async nmcli backend (Polkit/uaccess direct with optional sudo -n fallback)
+  - Full profile editor: General, IPv4, IPv6, Ethernet/Wi-Fi/PPPoE settings, live device status
+  - Guided "+ 新建连接" dialog (Ethernet, Wi-Fi, PPPoE, Bridge, WireGuard/OpenVPN import)
+  - Drop-in CLI compatibility for nm-connection-editor (--edit <uuid>, --show, --create)
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+os.environ.setdefault("GSK_RENDERER", "cairo")
+os.environ.setdefault("ADW_DISABLE_PORTAL", "1")
+os.environ.setdefault("GDK_DEBUG", "no-portals")
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+gi.require_version("Gdk", "4.0")
+
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
+
+APP_ID = "io.clarity.Network"
+CONFIG_BASE = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+SETTINGS_FILE = CONFIG_BASE / "clarity-shell" / "settings.json"
+
+CLARITY_THEMES: Dict[str, Dict[str, str]] = {
+    "dark": {
+        "bg": "#11151e",
+        "sidebar": "#151a25",
+        "surface": "#181d28",
+        "surface_alt": "#1f2634",
+        "bar_bg": "#181d28",
+        "bar_border": "rgba(255, 255, 255, 0.08)",
+        "card_bg": "rgba(255, 255, 255, 0.045)",
+        "card_border": "rgba(255, 255, 255, 0.09)",
+        "hover": "rgba(255, 255, 255, 0.07)",
+        "sel": "rgba(91, 155, 248, 0.22)",
+        "sel_border": "rgba(91, 155, 248, 0.55)",
+        "text": "#f1f5f9",
+        "text_sec": "#cbd5e1",
+        "text_muted": "#94a3b8",
+        "accent": "#5b9bf8",
+        "accent_soft": "rgba(91, 155, 248, 0.20)",
+        "success": "#34d399",
+        "success_soft": "rgba(52, 211, 153, 0.16)",
+        "danger": "#f87171",
+        "danger_soft": "rgba(248, 113, 113, 0.18)",
+        "warn": "#fbbf24",
+        "dark_scheme": "1",
+    },
+    "light": {
+        "bg": "#f7f9fc",
+        "sidebar": "#eef2f7",
+        "surface": "#ffffff",
+        "surface_alt": "#f1f5f9",
+        "bar_bg": "#f4f6fa",
+        "bar_border": "rgba(16, 24, 40, 0.10)",
+        "card_bg": "rgba(16, 24, 40, 0.03)",
+        "card_border": "rgba(16, 24, 40, 0.09)",
+        "hover": "rgba(16, 24, 40, 0.055)",
+        "sel": "rgba(47, 111, 235, 0.14)",
+        "sel_border": "rgba(47, 111, 235, 0.45)",
+        "text": "#101828",
+        "text_sec": "#344054",
+        "text_muted": "#667085",
+        "accent": "#2f6feb",
+        "accent_soft": "rgba(47, 111, 235, 0.14)",
+        "success": "#0e9f6e",
+        "success_soft": "rgba(14, 159, 110, 0.14)",
+        "danger": "#dc2626",
+        "danger_soft": "rgba(220, 38, 38, 0.12)",
+        "warn": "#b45309",
+        "dark_scheme": "0",
+    },
+    "warm": {
+        "bg": "#f7f0e4",
+        "sidebar": "#f1e7d6",
+        "surface": "#fbf5ea",
+        "surface_alt": "#efe4d2",
+        "bar_bg": "#faf3e6",
+        "bar_border": "rgba(42, 26, 8, 0.12)",
+        "card_bg": "rgba(42, 26, 8, 0.035)",
+        "card_border": "rgba(42, 26, 8, 0.10)",
+        "hover": "rgba(42, 26, 8, 0.06)",
+        "sel": "rgba(192, 86, 33, 0.16)",
+        "sel_border": "rgba(192, 86, 33, 0.45)",
+        "text": "#2a2118",
+        "text_sec": "#514236",
+        "text_muted": "#7e6c59",
+        "accent": "#c05621",
+        "accent_soft": "rgba(192, 86, 33, 0.16)",
+        "success": "#4a7c36",
+        "success_soft": "rgba(74, 124, 54, 0.15)",
+        "danger": "#b91c1c",
+        "danger_soft": "rgba(185, 28, 28, 0.13)",
+        "warn": "#a16207",
+        "dark_scheme": "0",
+    },
+}
+
+TYPE_META: Dict[str, Tuple[str, str, str, int, bool]] = {
+    # nmcli type -> (group_key, group_label, icon_name, sort_order, is_virtual)
+    "802-3-ethernet": ("ethernet", "以太网", "network-wired-symbolic", 1, False),
+    "ethernet":       ("ethernet", "以太网", "network-wired-symbolic", 1, False),
+    "802-11-wireless": ("wifi", "Wi-Fi 无线网络", "network-wireless-symbolic", 2, False),
+    "wifi":           ("wifi", "Wi-Fi 无线网络", "network-wireless-symbolic", 2, False),
+    "pppoe":          ("pppoe", "PPPoE 宽带拨号", "network-transmit-receive-symbolic", 3, False),
+    "vpn":            ("vpn", "VPN / 隧道", "network-vpn-symbolic", 4, False),
+    "wireguard":      ("vpn", "VPN / 隧道", "network-vpn-symbolic", 4, False),
+    "tun":            ("virtual", "网桥 / 虚拟网络", "network-workgroup-symbolic", 5, True),
+    "bridge":         ("virtual", "网桥 / 虚拟网络", "network-workgroup-symbolic", 5, True),
+    "bond":           ("virtual", "网桥 / 虚拟网络", "network-workgroup-symbolic", 5, True),
+    "vlan":           ("virtual", "网桥 / 虚拟网络", "network-workgroup-symbolic", 5, True),
+    "veth":           ("virtual", "网桥 / 虚拟网络", "network-workgroup-symbolic", 5, True),
+    "loopback":       ("virtual", "网桥 / 虚拟网络", "network-workgroup-symbolic", 5, True),
+    "dummy":          ("virtual", "网桥 / 虚拟网络", "network-workgroup-symbolic", 5, True),
+}
+
+IPV4_METHODS = [
+    ("auto", "自动 (DHCP)"),
+    ("manual", "手动 (静态 IP)"),
+    ("shared", "共享给其他计算机"),
+    ("link-local", "仅本地链路"),
+    ("disabled", "已禁用"),
+]
+
+IPV6_METHODS = [
+    ("auto", "自动"),
+    ("dhcp", "仅 DHCP"),
+    ("manual", "手动"),
+    ("link-local", "仅本地链路"),
+    ("disabled", "已禁用"),
+    ("ignore", "忽略"),
+]
+
+METERED_MODES = [
+    ("unknown", "自动检测"),
+    ("yes", "按流量计费 (限制后台更新)"),
+    ("no", "不计费"),
+]
+
+WIFI_BANDS = [
+    ("", "自动"),
+    ("a", "5 GHz"),
+    ("bg", "2.4 GHz"),
+]
+
+
+def read_clarity_theme() -> str:
+    try:
+        data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+        v = str(data.get("themeVariant", "dark")).strip().lower()
+        if v in CLARITY_THEMES:
+            return v
+    except Exception:
+        pass
+    return "dark"
+
+
+def _unescape_nmcli_fields(line: str) -> List[str]:
+    """Split a terse `nmcli -t` line on unescaped colons and unescape \\: / \\\\."""
+    out: List[str] = []
+    cur: List[str] = []
+    esc = False
+    for ch in line:
+        if esc:
+            cur.append(ch)
+            esc = False
+        elif ch == "\\":
+            esc = True
+        elif ch == ":":
+            out.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    if esc:
+        cur.append("\\")
+    out.append("".join(cur))
+    return out
+
+
+def _format_relative_time(ts: int) -> str:
+    if ts <= 0:
+        return "从未"
+    delta = int(time.time()) - ts
+    if delta < 60:
+        return "刚刚"
+    if delta < 3600:
+        return f"{delta // 60} 分钟前"
+    if delta < 86400:
+        return f"{delta // 3600} 小时前"
+    days = delta // 86400
+    if days < 30:
+        return f"{days} 天前"
+    if days < 365:
+        return f"{days // 30} 个月前"
+    return f"{days // 365} 年前"
+
+
+def run_nmcli(args: List[str], allow_sudo: bool = False, timeout: int = 12) -> Tuple[int, str, str]:
+    env = os.environ.copy()
+    env["LC_ALL"] = "C"
+    cmd = ["nmcli"] + args
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=timeout)
+    except FileNotFoundError:
+        return 127, "", "未找到 nmcli（请确认已安装 NetworkManager）"
+    except subprocess.TimeoutExpired:
+        return 124, "", "nmcli 执行超时"
+
+    if r.returncode == 0 or not allow_sudo:
+        return r.returncode, r.stdout, r.stderr
+
+    err_low = (r.stderr or "").lower()
+    if any(k in err_low for k in ("not authorized", "permission", "privileges", "insufficient", "access denied")):
+        try:
+            r2 = subprocess.run(
+                ["sudo", "-n", "nmcli"] + args,
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=timeout,
+            )
+            if r2.returncode == 0:
+                return 0, r2.stdout, r2.stderr
+            return r2.returncode, r2.stdout, (r2.stderr or r.stderr)
+        except Exception:
+            pass
+    return r.returncode, r.stdout, r.stderr
+
+
+@dataclass
+class ConnSummary:
+    uuid: str
+    name: str
+    conn_type: str
+    device: str
+    active: bool
+    timestamp: int = 0
+
+    @property
+    def meta(self) -> Tuple[str, str, str, int, bool]:
+        return TYPE_META.get(self.conn_type, ("other", "其他连接", "network-wired-symbolic", 6, False))
+
+    @property
+    def is_virtual(self) -> bool:
+        if self.meta[4]:
+            return True
+        low = self.name.lower()
+        return low.startswith(("br-", "docker", "veth", "virbr", "podman")) or low == "lo"
+
+
+@dataclass
+class ConnDetail:
+    props: Dict[str, str] = field(default_factory=dict)
+    dev_info: Dict[str, str] = field(default_factory=dict)
+    link_speed: str = ""
+
+
+def fetch_connections() -> Tuple[List[ConnSummary], List[Tuple[str, str, str]]]:
+    conns: List[ConnSummary] = []
+    rc, out, _ = run_nmcli(["-t", "-f", "UUID,NAME,TYPE,DEVICE,ACTIVE,TIMESTAMP", "con", "show"])
+    if rc == 0:
+        for raw in out.splitlines():
+            if not raw.strip():
+                continue
+            cols = _unescape_nmcli_fields(raw)
+            if len(cols) < 6:
+                continue
+            uuid, name, ctype, dev, act, ts_str = cols[:6]
+            try:
+                ts = int(ts_str) if ts_str.isdigit() else 0
+            except ValueError:
+                ts = 0
+            conns.append(
+                ConnSummary(
+                    uuid=uuid,
+                    name=name,
+                    conn_type=ctype,
+                    device=dev if dev and dev != "--" else "",
+                    active=(act == "yes"),
+                    timestamp=ts,
+                )
+            )
+    conns.sort(key=lambda c: (c.meta[3], 0 if c.active else 1, -c.timestamp, c.name.lower()))
+
+    devices: List[Tuple[str, str, str]] = []
+    rc2, out2, _ = run_nmcli(["-t", "-f", "DEVICE,TYPE,STATE", "dev", "status"])
+    if rc2 == 0:
+        for raw in out2.splitlines():
+            cols = _unescape_nmcli_fields(raw)
+            if len(cols) >= 3 and cols[0] and cols[0] != "lo":
+                devices.append((cols[0], cols[1], cols[2]))
+    return conns, devices
+
+
+def fetch_connection_detail(uuid: str, device: str) -> ConnDetail:
+    detail = ConnDetail()
+    rc, out, _ = run_nmcli(["-t", "--show-secrets", "con", "show", "uuid", uuid])
+    if rc != 0:
+        rc, out, _ = run_nmcli(["-t", "con", "show", "uuid", uuid])
+    if rc == 0:
+        for raw in out.splitlines():
+            if ":" not in raw:
+                continue
+            k, v = raw.split(":", 1)
+            k = k.strip()
+            v = v.strip()
+            if k in detail.props and detail.props[k] and v:
+                detail.props[k] = detail.props[k] + ", " + v
+            else:
+                detail.props[k] = v
+
+    dev = device or detail.props.get("GENERAL.DEVICES", "") or detail.props.get("connection.interface-name", "")
+    if dev and dev != "--":
+        rc2, out2, _ = run_nmcli(["-t", "dev", "show", dev])
+        if rc2 == 0:
+            for raw in out2.splitlines():
+                if ":" not in raw:
+                    continue
+                k, v = raw.split(":", 1)
+                k = k.strip()
+                v = v.strip()
+                if v and v != "--":
+                    if k in detail.dev_info:
+                        detail.dev_info[k] += ", " + v
+                    else:
+                        detail.dev_info[k] = v
+        try:
+            spd = Path(f"/sys/class/net/{dev}/speed").read_text(encoding="utf-8").strip()
+            if spd.isdigit() and int(spd) > 0:
+                val = int(spd)
+                detail.link_speed = f"{val // 1000} Gbps" if val >= 1000 and val % 1000 == 0 else f"{val} Mbps"
+        except Exception:
+            pass
+    return detail
+
+
+class NewConnectionDialog(Adw.Window):
+    def __init__(self, parent: "ClarityNetworkWindow", devices: List[Tuple[str, str, str]]) -> None:
+        super().__init__(transient_for=parent, modal=True)
+        self._parent = parent
+        self._devices = devices
+        self.set_default_size(460, 420)
+        self.set_resizable(False)
+        self.set_decorated(False)
+        self.add_css_class("clarity-net-win")
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+
+        # Headerbar
+        handle = Gtk.WindowHandle()
+        hbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        hbar.add_css_class("cn-header")
+        close_dot = Gtk.Button()
+        close_dot.add_css_class("cn-dot")
+        close_dot.add_css_class("cn-dot-close")
+        close_dot.set_valign(Gtk.Align.CENTER)
+        close_dot.connect("clicked", lambda _b: self.close())
+        hbar.append(close_dot)
+
+        title = Gtk.Label(label="新建网络连接")
+        title.add_css_class("cn-title")
+        title.set_hexpand(True)
+        title.set_halign(Gtk.Align.CENTER)
+        hbar.append(title)
+
+        spacer = Gtk.Box()
+        spacer.set_size_request(14, 1)
+        hbar.append(spacer)
+        handle.set_child(hbar)
+        root.append(handle)
+
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        body.set_margin_top(16)
+        body.set_margin_bottom(16)
+        body.set_margin_start(18)
+        body.set_margin_end(18)
+
+        # Type selector
+        type_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        tlbl = Gtk.Label(label="连接类型")
+        tlbl.set_width_chars(10)
+        tlbl.set_xalign(0)
+        tlbl.add_css_class("cn-field-label")
+        type_row.append(tlbl)
+
+        self._type_keys = ["ethernet", "wifi", "pppoe", "bridge", "vpn-import"]
+        type_labels = ["以太网 (Ethernet)", "Wi-Fi 无线网络", "PPPoE 宽带拨号", "网桥 (Bridge)", "导入 VPN 配置 (.conf / .ovpn)"]
+        self._type_dd = Gtk.DropDown.new_from_strings(type_labels)
+        self._type_dd.set_hexpand(True)
+        self._type_dd.connect("notify::selected", self._on_type_changed)
+        type_row.append(self._type_dd)
+        body.append(type_row)
+
+        # Common fields
+        self._name_entry = self._add_entry_row(body, "连接名称", "例如：有线办公网 / 家庭宽带")
+
+        eth_devs = [d[0] for d in devices if d[1] == "ethernet"]
+        wifi_devs = [d[0] for d in devices if d[1] == "wifi"]
+        all_devs = [d[0] for d in devices]
+        self._eth_devs = eth_devs
+        self._wifi_devs = wifi_devs
+        self._all_devs = all_devs
+
+        self._iface_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        ilbl = Gtk.Label(label="网络接口")
+        ilbl.set_width_chars(10)
+        ilbl.set_xalign(0)
+        ilbl.add_css_class("cn-field-label")
+        self._iface_row.append(ilbl)
+        self._iface_entry = Gtk.Entry()
+        self._iface_entry.set_hexpand(True)
+        self._iface_entry.set_placeholder_text("留空自动选择（如 eno1 / wlp4s0）")
+        if eth_devs:
+            self._iface_entry.set_text(eth_devs[0])
+        self._iface_row.append(self._iface_entry)
+        body.append(self._iface_row)
+
+        # Wi-Fi fields
+        self._wifi_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        self._ssid_entry = self._add_entry_row(self._wifi_box, "Wi-Fi 名称", "输入 SSID")
+        self._psk_entry = self._add_entry_row(self._wifi_box, "Wi-Fi 密码", "留空表示开放网络", password=True)
+        body.append(self._wifi_box)
+
+        # PPPoE fields
+        self._pppoe_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        self._pppoe_user = self._add_entry_row(self._pppoe_box, "宽带账号", "ISP 提供的拨号用户名")
+        self._pppoe_pass = self._add_entry_row(self._pppoe_box, "宽带密码", "拨号密码", password=True)
+        self._pppoe_svc = self._add_entry_row(self._pppoe_box, "服务名", "可选，留空自动协商")
+        body.append(self._pppoe_box)
+
+        # VPN import box
+        self._vpn_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        vtype_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        vlbl = Gtk.Label(label="VPN 协议")
+        vlbl.set_width_chars(10)
+        vlbl.set_xalign(0)
+        vlbl.add_css_class("cn-field-label")
+        vtype_row.append(vlbl)
+        self._vpn_proto_dd = Gtk.DropDown.new_from_strings(["WireGuard (.conf)", "OpenVPN (.ovpn)"])
+        self._vpn_proto_dd.set_hexpand(True)
+        vtype_row.append(self._vpn_proto_dd)
+        self._vpn_box.append(vtype_row)
+
+        vfile_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        flbl = Gtk.Label(label="配置文件")
+        flbl.set_width_chars(10)
+        flbl.set_xalign(0)
+        flbl.add_css_class("cn-field-label")
+        vfile_row.append(flbl)
+        self._vpn_file_entry = Gtk.Entry()
+        self._vpn_file_entry.set_hexpand(True)
+        self._vpn_file_entry.set_placeholder_text("选择 .conf 或 .ovpn 文件路径")
+        vfile_row.append(self._vpn_file_entry)
+        browse_btn = Gtk.Button(label="浏览…")
+        browse_btn.add_css_class("cn-btn")
+        browse_btn.connect("clicked", self._on_pick_vpn_file)
+        vfile_row.append(browse_btn)
+        self._vpn_box.append(vfile_row)
+        body.append(self._vpn_box)
+
+        self._err_label = Gtk.Label(label="")
+        self._err_label.set_xalign(0)
+        self._err_label.set_wrap(True)
+        self._err_label.add_css_class("cn-error-text")
+        self._err_label.set_visible(False)
+        body.append(self._err_label)
+
+        spacer2 = Gtk.Box()
+        spacer2.set_vexpand(True)
+        body.append(spacer2)
+
+        # Footer buttons
+        foot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        foot.set_halign(Gtk.Align.END)
+        cancel_btn = Gtk.Button(label="取消")
+        cancel_btn.add_css_class("cn-btn")
+        cancel_btn.connect("clicked", lambda _b: self.close())
+        foot.append(cancel_btn)
+
+        self._create_btn = Gtk.Button(label="创建连接")
+        self._create_btn.add_css_class("cn-btn-primary")
+        self._create_btn.connect("clicked", self._on_create)
+        foot.append(self._create_btn)
+        body.append(foot)
+
+        root.append(body)
+        self.set_content(root)
+        self._on_type_changed()
+
+    def _add_entry_row(self, box: Gtk.Box, label: str, placeholder: str, password: bool = False) -> Gtk.Entry:
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        lbl = Gtk.Label(label=label)
+        lbl.set_width_chars(10)
+        lbl.set_xalign(0)
+        lbl.add_css_class("cn-field-label")
+        row.append(lbl)
+        entry = Gtk.PasswordEntry() if password else Gtk.Entry()
+        if password:
+            entry.set_show_peek_icon(True)
+            entry.set_property("placeholder-text", placeholder)
+        else:
+            entry.set_placeholder_text(placeholder)
+        entry.set_hexpand(True)
+        row.append(entry)
+        box.append(row)
+        return entry
+
+    def _on_type_changed(self, *_args) -> None:
+        key = self._type_keys[self._type_dd.get_selected()]
+        self._wifi_box.set_visible(key == "wifi")
+        self._pppoe_box.set_visible(key == "pppoe")
+        self._vpn_box.set_visible(key == "vpn-import")
+        self._iface_row.set_visible(key != "vpn-import")
+        self._name_entry.get_parent().set_visible(key != "vpn-import")
+        if key == "wifi" and self._wifi_devs:
+            self._iface_entry.set_text(self._wifi_devs[0])
+        elif key in ("ethernet", "pppoe") and self._eth_devs:
+            self._iface_entry.set_text(self._eth_devs[0])
+        elif key == "bridge":
+            self._iface_entry.set_text("br0")
+
+    def _on_pick_vpn_file(self, _btn) -> None:
+        dlg = Gtk.FileDialog()
+        dlg.set_title("选择 VPN 配置文件")
+        dlg.open(self, None, self._on_vpn_file_chosen)
+
+    def _on_vpn_file_chosen(self, dlg: Gtk.FileDialog, res) -> None:
+        try:
+            f = dlg.open_finish(res)
+            if f and f.get_path():
+                self._vpn_file_entry.set_text(f.get_path())
+        except Exception:
+            pass
+
+    def _show_err(self, msg: str) -> None:
+        self._err_label.set_text(msg)
+        self._err_label.set_visible(bool(msg))
+
+    def _on_create(self, _btn) -> None:
+        key = self._type_keys[self._type_dd.get_selected()]
+        name = self._name_entry.get_text().strip()
+        iface = self._iface_entry.get_text().strip()
+
+        args: List[str] = []
+        if key == "vpn-import":
+            fpath = self._vpn_file_entry.get_text().strip()
+            if not fpath or not Path(fpath).is_file():
+                self._show_err("请选择有效的配置文件路径。")
+                return
+            proto = "wireguard" if self._vpn_proto_dd.get_selected() == 0 else "openvpn"
+            args = ["con", "import", "type", proto, "file", fpath]
+        elif key == "ethernet":
+            if not name:
+                name = f"有线连接 ({iface})" if iface else "新建以太网"
+            args = ["con", "add", "type", "ethernet", "con-name", name]
+            if iface:
+                args += ["ifname", iface]
+        elif key == "wifi":
+            ssid = self._ssid_entry.get_text().strip()
+            psk = self._psk_entry.get_text()
+            if not ssid:
+                self._show_err("请输入 Wi-Fi SSID 名称。")
+                return
+            if not name:
+                name = ssid
+            args = ["con", "add", "type", "wifi", "con-name", name, "ssid", ssid]
+            if iface:
+                args += ["ifname", iface]
+            if psk:
+                args += ["wifi-sec.key-mgmt", "wpa-psk", "wifi-sec.psk", psk]
+        elif key == "pppoe":
+            user = self._pppoe_user.get_text().strip()
+            pw = self._pppoe_pass.get_text()
+            svc = self._pppoe_svc.get_text().strip()
+            if not user:
+                self._show_err("请输入 PPPoE 宽带账号。")
+                return
+            if not name:
+                name = f"宽带连接 ({user})"
+            args = ["con", "add", "type", "pppoe", "con-name", name, "username", user]
+            if pw:
+                args += ["password", pw]
+            if iface:
+                args += ["pppoe.parent", iface]
+            if svc:
+                args += ["pppoe.service", svc]
+        elif key == "bridge":
+            if not name:
+                name = iface or "br0"
+            args = ["con", "add", "type", "bridge", "con-name", name]
+            if iface:
+                args += ["ifname", iface]
+
+        self._show_err("")
+        self._create_btn.set_sensitive(False)
+
+        def _work() -> None:
+            rc, out, err = run_nmcli(args, allow_sudo=True)
+            GLib.idle_add(self._on_create_done, rc, out, err)
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _on_create_done(self, rc: int, _out: str, err: str) -> bool:
+        self._create_btn.set_sensitive(True)
+        if rc != 0:
+            self._show_err(f"创建失败：{err.strip() or 'nmcli 返回错误'}")
+            return False
+        self._parent.flash_status("已创建新网络连接", is_error=False)
+        self._parent.reload_connections()
+        self.close()
+        return False
+
+
+class ClarityNetworkWindow(Adw.ApplicationWindow):
+    def __init__(self, app: Adw.Application, initial_uuid: str = "") -> None:
+        super().__init__(application=app)
+        self.set_title("网络连接")
+        self.set_decorated(False)
+        self.set_default_size(940, 640)
+        self.set_size_request(760, 500)
+        self.add_css_class("clarity-net-win")
+
+        self._theme_name = read_clarity_theme()
+        self._css = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(),
+            self._css,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+        )
+
+        self._connections: List[ConnSummary] = []
+        self._devices: List[Tuple[str, str, str]] = []
+        self._selected_uuid: str = initial_uuid
+        self._selected_summary: Optional[ConnSummary] = None
+        self._selected_detail: Optional[ConnDetail] = None
+        self._show_virtual: bool = True
+        self._search_text: str = ""
+        self._delete_armed_uuid: str = ""
+        self._delete_timer_id: int = 0
+        self._status_timer_id: int = 0
+        self._load_gen: int = 0
+        self._detail_gen: int = 0
+
+        self._build_ui()
+        self._apply_theme(self._theme_name)
+        self._watch_settings()
+        self._install_shortcuts()
+        self.reload_connections()
+
+    # ---- Theme sync ---------------------------------------------------------
+    def _watch_settings(self) -> None:
+        self._settings_mon = None
+        try:
+            gfile = Gio.File.new_for_path(str(SETTINGS_FILE))
+            mon = gfile.monitor_file(Gio.FileMonitorFlags.NONE, None)
+            mon.connect("changed", self._on_settings_changed)
+            self._settings_mon = mon
+        except Exception:
+            pass
+
+    def _on_settings_changed(self, *_args) -> None:
+        nxt = read_clarity_theme()
+        if nxt != self._theme_name:
+            self._apply_theme(nxt)
+
+    def _apply_theme(self, name: str) -> None:
+        if name not in CLARITY_THEMES:
+            name = "dark"
+        self._theme_name = name
+        t = CLARITY_THEMES[name]
+        sm = Adw.StyleManager.get_default()
+        sm.set_color_scheme(
+            Adw.ColorScheme.FORCE_DARK if t["dark_scheme"] == "1" else Adw.ColorScheme.FORCE_LIGHT
+        )
+        css = f"""
+        window.clarity-net-win {{
+            background-color: {t["bg"]};
+            color: {t["text"]};
+        }}
+        .cn-header {{
+            background-color: {t["bar_bg"]};
+            border-bottom: 1px solid {t["bar_border"]};
+            padding: 8px 12px;
+        }}
+        .cn-dot {{
+            min-width: 12px; min-height: 12px;
+            padding: 0; margin: 0;
+            border-radius: 999px;
+            border: 1px solid rgba(0, 0, 0, 0.18);
+        }}
+        .cn-dot-close {{ background-color: #ff5f57; }}
+        .cn-dot-min   {{ background-color: #febc2e; }}
+        .cn-dot-max   {{ background-color: #28c840; }}
+        .cn-title {{
+            font-weight: 600;
+            font-size: 13px;
+            color: {t["text"]};
+        }}
+        .cn-sidebar {{
+            background-color: {t["sidebar"]};
+        }}
+        .cn-paned > separator {{
+            background-color: {t["bar_border"]};
+            min-width: 1px;
+        }}
+        .cn-section-hdr {{
+            font-size: 11px;
+            font-weight: 700;
+            color: {t["text_muted"]};
+            padding: 10px 10px 4px 10px;
+        }}
+        .cn-conn-row {{
+            background: transparent;
+            border: 1px solid transparent;
+            border-radius: 9px;
+            padding: 7px 10px;
+            margin: 1px 6px;
+        }}
+        .cn-conn-row:hover {{
+            background-color: {t["hover"]};
+        }}
+        .cn-conn-row.selected {{
+            background-color: {t["sel"]};
+            border-color: {t["sel_border"]};
+        }}
+        .cn-conn-name {{
+            font-size: 13px;
+            font-weight: 500;
+            color: {t["text"]};
+        }}
+        .cn-conn-sub {{
+            font-size: 11px;
+            color: {t["text_muted"]};
+        }}
+        .cn-status-dot-on {{
+            background-color: {t["success"]};
+            min-width: 8px; min-height: 8px;
+            border-radius: 999px;
+        }}
+        .cn-status-dot-off {{
+            background-color: {t["text_muted"]};
+            opacity: 0.4;
+            min-width: 8px; min-height: 8px;
+            border-radius: 999px;
+        }}
+        .cn-card {{
+            background-color: {t["surface"]};
+            border: 1px solid {t["card_border"]};
+            border-radius: 12px;
+            padding: 14px 16px;
+        }}
+        .cn-pill-on {{
+            background-color: {t["success_soft"]};
+            color: {t["success"]};
+            border-radius: 999px;
+            padding: 2px 9px;
+            font-size: 11px;
+            font-weight: 600;
+        }}
+        .cn-pill-off {{
+            background-color: {t["card_bg"]};
+            color: {t["text_muted"]};
+            border-radius: 999px;
+            padding: 2px 9px;
+            font-size: 11px;
+            font-weight: 600;
+        }}
+        .cn-badge {{
+            background-color: {t["accent_soft"]};
+            color: {t["accent"]};
+            border-radius: 6px;
+            padding: 2px 7px;
+            font-size: 11px;
+            font-weight: 600;
+        }}
+        .cn-btn {{
+            background-color: {t["card_bg"]};
+            border: 1px solid {t["card_border"]};
+            border-radius: 8px;
+            padding: 5px 12px;
+            color: {t["text"]};
+            font-size: 12px;
+        }}
+        .cn-btn:hover {{
+            background-color: {t["hover"]};
+        }}
+        .cn-btn.active {{
+            background-color: {t["accent_soft"]};
+            border-color: {t["sel_border"]};
+            color: {t["accent"]};
+        }}
+        .cn-btn-primary {{
+            background-color: {t["accent"]};
+            border: 1px solid {t["accent"]};
+            border-radius: 8px;
+            padding: 5px 14px;
+            color: #ffffff;
+            font-weight: 600;
+            font-size: 12px;
+        }}
+        .cn-btn-danger {{
+            background-color: {t["danger_soft"]};
+            border: 1px solid {t["danger"]};
+            border-radius: 8px;
+            padding: 5px 12px;
+            color: {t["danger"]};
+            font-weight: 600;
+            font-size: 12px;
+        }}
+        .cn-tab-btn {{
+            background: transparent;
+            border: 1px solid transparent;
+            border-radius: 8px;
+            padding: 5px 12px;
+            color: {t["text_sec"]};
+            font-size: 12px;
+            font-weight: 500;
+        }}
+        .cn-tab-btn:hover {{
+            background-color: {t["hover"]};
+        }}
+        .cn-tab-btn.active {{
+            background-color: {t["accent_soft"]};
+            border-color: {t["sel_border"]};
+            color: {t["accent"]};
+            font-weight: 600;
+        }}
+        .cn-field-label {{
+            font-size: 12px;
+            color: {t["text_sec"]};
+        }}
+        .cn-muted {{
+            font-size: 11.5px;
+            color: {t["text_muted"]};
+        }}
+        .cn-mono {{
+            font-family: "JetBrains Mono", monospace;
+            font-size: 12px;
+            color: {t["text"]};
+        }}
+        .cn-footer {{
+            background-color: {t["bar_bg"]};
+            border-top: 1px solid {t["bar_border"]};
+            padding: 8px 14px;
+        }}
+        .cn-error-text {{
+            color: {t["danger"]};
+            font-size: 12px;
+        }}
+        .cn-ok-text {{
+            color: {t["success"]};
+            font-size: 12px;
+        }}
+        entry, passwordentry {{
+            background-color: {t["surface_alt"]};
+            color: {t["text"]};
+            border: 1px solid {t["card_border"]};
+            border-radius: 8px;
+            min-height: 30px;
+        }}
+        """
+        self._css.load_from_string(css)
+
+    # ---- UI construction ----------------------------------------------------
+    def _build_ui(self) -> None:
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+
+        # ---- Top draggable CSD HeaderBar ----
+        handle = Gtk.WindowHandle()
+        hbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        hbar.add_css_class("cn-header")
+
+        # macOS traffic lights
+        lights = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=7)
+        lights.set_valign(Gtk.Align.CENTER)
+        for cls, tip, cb in (
+            ("cn-dot-close", "关闭", lambda _b: self.close()),
+            ("cn-dot-min", "最小化", lambda _b: self.minimize()),
+            ("cn-dot-max", "最大化 / 还原", lambda _b: self._toggle_maximize()),
+        ):
+            btn = Gtk.Button()
+            btn.add_css_class("cn-dot")
+            btn.add_css_class(cls)
+            btn.set_tooltip_text(tip)
+            btn.set_focusable(False)
+            btn.connect("clicked", cb)
+            lights.append(btn)
+        hbar.append(lights)
+
+        title = Gtk.Label(label="网络连接")
+        title.add_css_class("cn-title")
+        title.set_margin_start(6)
+        hbar.append(title)
+
+        # Search bar
+        self._search_entry = Gtk.SearchEntry()
+        self._search_entry.set_placeholder_text("过滤连接名或接口…")
+        self._search_entry.set_hexpand(True)
+        self._search_entry.set_size_request(180, -1)
+        self._search_entry.connect("search-changed", self._on_search_changed)
+        hbar.append(self._search_entry)
+
+        # Virtual/Docker interfaces toggle
+        self._virt_btn = Gtk.ToggleButton(label="显示网桥/虚拟")
+        self._virt_btn.set_active(True)
+        self._virt_btn.add_css_class("cn-btn")
+        self._virt_btn.add_css_class("active")
+        self._virt_btn.set_tooltip_text("显示或隐藏 docker0 / br-* / tun / lo 等虚拟接口")
+        self._virt_btn.connect("toggled", self._on_toggle_virtual)
+        hbar.append(self._virt_btn)
+
+        # Add & Refresh buttons
+        add_btn = Gtk.Button(label="+ 新建")
+        add_btn.add_css_class("cn-btn-primary")
+        add_btn.set_tooltip_text("新建以太网、Wi-Fi、PPPoE、网桥或导入 VPN 连接")
+        add_btn.connect("clicked", self._on_new_connection)
+        hbar.append(add_btn)
+
+        ref_btn = Gtk.Button()
+        ref_btn.set_icon_name("view-refresh-symbolic")
+        ref_btn.add_css_class("cn-btn")
+        ref_btn.set_tooltip_text("刷新连接列表 (F5)")
+        ref_btn.connect("clicked", lambda _b: self.reload_connections())
+        hbar.append(ref_btn)
+
+        # Double-click titlebar to toggle maximize
+        dbl = Gtk.GestureClick()
+        dbl.set_button(1)
+        dbl.connect("pressed", self._on_header_click)
+        hbar.add_controller(dbl)
+
+        handle.set_child(hbar)
+        root.append(handle)
+
+        # ---- Main Paned Split ----
+        paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
+        paned.add_css_class("cn-paned")
+        paned.set_vexpand(True)
+        paned.set_position(285)
+        paned.set_shrink_start_child(False)
+        paned.set_shrink_end_child(False)
+
+        # Left sidebar
+        side_wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        side_wrap.add_css_class("cn-sidebar")
+        side_wrap.set_size_request(230, -1)
+
+        side_scroll = Gtk.ScrolledWindow()
+        side_scroll.set_vexpand(True)
+        side_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self._sidebar_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        self._sidebar_box.set_margin_bottom(10)
+        side_scroll.set_child(self._sidebar_box)
+        side_wrap.append(side_scroll)
+
+        # Sidebar bottom quick bar (+ / - / count)
+        side_foot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        side_foot.add_css_class("cn-footer")
+        sb_add = Gtk.Button(label="+")
+        sb_add.add_css_class("cn-btn")
+        sb_add.set_tooltip_text("新建连接")
+        sb_add.connect("clicked", self._on_new_connection)
+        side_foot.append(sb_add)
+
+        self._sb_del = Gtk.Button(label="−")
+        self._sb_del.add_css_class("cn-btn")
+        self._sb_del.set_tooltip_text("删除当前选中连接")
+        self._sb_del.connect("clicked", self._on_delete_clicked)
+        side_foot.append(self._sb_del)
+
+        self._count_label = Gtk.Label(label="")
+        self._count_label.add_css_class("cn-muted")
+        self._count_label.set_hexpand(True)
+        self._count_label.set_halign(Gtk.Align.END)
+        side_foot.append(self._count_label)
+        side_wrap.append(side_foot)
+
+        paned.set_start_child(side_wrap)
+
+        # Right inspector / editor pane
+        right_wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        right_wrap.set_hexpand(True)
+        right_wrap.set_vexpand(True)
+
+        self._right_stack = Gtk.Stack()
+        self._right_stack.set_vexpand(True)
+        self._right_stack.set_hexpand(True)
+
+        empty_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        empty_box.set_valign(Gtk.Align.CENTER)
+        empty_box.set_halign(Gtk.Align.CENTER)
+        empty_lbl = Gtk.Label(label="在左侧选择一个网络连接进行查看或编辑")
+        empty_lbl.add_css_class("cn-muted")
+        empty_box.append(empty_lbl)
+        self._right_stack.add_named(empty_box, "empty")
+
+        editor_scroll = Gtk.ScrolledWindow()
+        editor_scroll.set_vexpand(True)
+        editor_scroll.set_hexpand(True)
+        editor_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+
+        editor_body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        editor_body.set_margin_top(16)
+        editor_body.set_margin_bottom(16)
+        editor_body.set_margin_start(18)
+        editor_body.set_margin_end(18)
+
+        # Top connection hero card
+        hero = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        hero.add_css_class("cn-card")
+
+        hero_top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self._hero_icon = Gtk.Image.new_from_icon_name("network-wired-symbolic")
+        self._hero_icon.set_pixel_size(28)
+        hero_top.append(self._hero_icon)
+
+        hero_titles = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        hero_titles.set_hexpand(True)
+        self._hero_name = Gtk.Label(label="")
+        self._hero_name.set_xalign(0)
+        self._hero_name.add_css_class("cn-title")
+        self._hero_name.set_ellipsize(Pango.EllipsizeMode.END)
+        hero_titles.append(self._hero_name)
+
+        self._hero_meta = Gtk.Label(label="")
+        self._hero_meta.set_xalign(0)
+        self._hero_meta.add_css_class("cn-muted")
+        self._hero_meta.set_ellipsize(Pango.EllipsizeMode.END)
+        hero_titles.append(self._hero_meta)
+        hero_top.append(hero_titles)
+
+        self._hero_status_pill = Gtk.Label(label="未连接")
+        self._hero_status_pill.set_valign(Gtk.Align.CENTER)
+        self._hero_status_pill.add_css_class("cn-pill-off")
+        hero_top.append(self._hero_status_pill)
+
+        self._toggle_conn_btn = Gtk.Button(label="连接")
+        self._toggle_conn_btn.add_css_class("cn-btn")
+        self._toggle_conn_btn.set_valign(Gtk.Align.CENTER)
+        self._toggle_conn_btn.connect("clicked", self._on_toggle_active)
+        hero_top.append(self._toggle_conn_btn)
+
+        self._del_btn = Gtk.Button(label="删除")
+        self._del_btn.add_css_class("cn-btn")
+        self._del_btn.set_valign(Gtk.Align.CENTER)
+        self._del_btn.connect("clicked", self._on_delete_clicked)
+        hero_top.append(self._del_btn)
+
+        hero.append(hero_top)
+
+        self._hero_quick_ip = Gtk.Label(label="")
+        self._hero_quick_ip.set_xalign(0)
+        self._hero_quick_ip.set_selectable(True)
+        self._hero_quick_ip.add_css_class("cn-mono")
+        hero.append(self._hero_quick_ip)
+        editor_body.append(hero)
+
+        # Sub-tabs bar
+        tab_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self._tab_buttons: Dict[str, Gtk.Button] = {}
+        for tkey, tlabel in (
+            ("general", "常规"),
+            ("ipv4", "IPv4"),
+            ("ipv6", "IPv6"),
+            ("specific", "介质 / 认证"),
+            ("status", "实时状态"),
+        ):
+            tb = Gtk.Button(label=tlabel)
+            tb.add_css_class("cn-tab-btn")
+            tb.connect("clicked", self._on_switch_tab, tkey)
+            tab_bar.append(tb)
+            self._tab_buttons[tkey] = tb
+        editor_body.append(tab_bar)
+
+        self._tab_stack = Gtk.Stack()
+        self._tab_stack.set_transition_type(Gtk.StackTransitionType.NONE)
+        self._build_tabs()
+        editor_body.append(self._tab_stack)
+
+        editor_scroll.set_child(editor_body)
+        self._right_stack.add_named(editor_scroll, "editor")
+        right_wrap.append(self._right_stack)
+
+        # Bottom action footer
+        foot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        foot.add_css_class("cn-footer")
+
+        self._status_label = Gtk.Label(label="就绪")
+        self._status_label.set_xalign(0)
+        self._status_label.set_hexpand(True)
+        self._status_label.set_ellipsize(Pango.EllipsizeMode.END)
+        self._status_label.add_css_class("cn-muted")
+        foot.append(self._status_label)
+
+        self._reset_btn = Gtk.Button(label="重置")
+        self._reset_btn.add_css_class("cn-btn")
+        self._reset_btn.connect("clicked", lambda _b: self._load_selected_detail())
+        foot.append(self._reset_btn)
+
+        self._save_btn = Gtk.Button(label="保存并应用")
+        self._save_btn.add_css_class("cn-btn-primary")
+        self._save_btn.connect("clicked", self._on_save_clicked)
+        foot.append(self._save_btn)
+
+        right_wrap.append(foot)
+        paned.set_end_child(right_wrap)
+        root.append(paned)
+
+        self.set_content(root)
+        self._set_active_tab("general")
+
+    def _build_tabs(self) -> None:
+        # ---- Tab 1: General ----
+        gen_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        gen_card.add_css_class("cn-card")
+        self._f_name = self._make_entry(gen_card, "连接名称", "connection.id")
+        self._f_iface = self._make_entry(gen_card, "绑定接口", "留空表示任意可用网卡（如 eno1 / wlp4s0）")
+        self._f_autoconnect = self._make_switch(gen_card, "自动连接", "启动或检测到链路时自动启用此连接")
+        self._f_priority = self._make_entry(gen_card, "连接优先级", "整数，越大越优先（默认 0）")
+        self._f_metered = self._make_dropdown(gen_card, "计费连接", [m[1] for m in METERED_MODES])
+        self._tab_stack.add_named(gen_card, "general")
+
+        # ---- Tab 2: IPv4 ----
+        v4_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        v4_card.add_css_class("cn-card")
+        self._f_v4_method = self._make_dropdown(v4_card, "IPv4 方式", [m[1] for m in IPV4_METHODS])
+        self._f_v4_method.connect("notify::selected", self._sync_ipv4_sensitivity)
+        self._f_v4_addr = self._make_entry(v4_card, "IPv4 地址", "CIDR 格式，例如 192.168.1.100/24（多个用逗号分隔）")
+        self._f_v4_gw = self._make_entry(v4_card, "默认网关", "例如 192.168.1.1")
+        self._f_v4_dns = self._make_entry(v4_card, "DNS 服务器", "例如 223.5.5.5, 1.1.1.1")
+        self._f_v4_search = self._make_entry(v4_card, "搜索域", "可选，例如 lan, corp.local")
+        self._f_v4_ignore_dns = self._make_switch(v4_card, "忽略自动 DNS", "仅使用上方手动配置的 DNS 服务器")
+        self._tab_stack.add_named(v4_card, "ipv4")
+
+        # ---- Tab 3: IPv6 ----
+        v6_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        v6_card.add_css_class("cn-card")
+        self._f_v6_method = self._make_dropdown(v6_card, "IPv6 方式", [m[1] for m in IPV6_METHODS])
+        self._f_v6_method.connect("notify::selected", self._sync_ipv6_sensitivity)
+        self._f_v6_addr = self._make_entry(v6_card, "IPv6 地址", "例如 2001:db8::10/64")
+        self._f_v6_gw = self._make_entry(v6_card, "IPv6 网关", "可选")
+        self._f_v6_dns = self._make_entry(v6_card, "IPv6 DNS", "例如 2400:3200::1, 2606:4700:4700::1111")
+        self._f_v6_ignore_dns = self._make_switch(v6_card, "忽略自动 DNS", "仅使用上方手动配置的 IPv6 DNS")
+        self._tab_stack.add_named(v6_card, "ipv6")
+
+        # ---- Tab 4: Specific (Ethernet / Wi-Fi / PPPoE / Other) ----
+        spec_wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+
+        self._spec_eth = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        self._spec_eth.add_css_class("cn-card")
+        self._f_eth_mtu = self._make_entry(self._spec_eth, "MTU", "自动（留空或填 0；常规为 1500）")
+        self._f_eth_mac = self._make_entry(self._spec_eth, "克隆 MAC 地址", "留空使用硬件默认 MAC（支持 preserve / random / permanent）")
+        spec_wrap.append(self._spec_eth)
+
+        self._spec_wifi = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        self._spec_wifi.add_css_class("cn-card")
+        self._f_wifi_ssid = self._make_entry(self._spec_wifi, "Wi-Fi SSID", "无线网络名称")
+        self._f_wifi_psk = self._make_entry(self._spec_wifi, "安全密码", "WPA/WPA2/WPA3 预共享密钥", password=True)
+        self._f_wifi_band = self._make_dropdown(self._spec_wifi, "频段偏好", [b[1] for b in WIFI_BANDS])
+        self._f_wifi_hidden = self._make_switch(self._spec_wifi, "隐藏网络", "连接不广播 SSID 的无线网络")
+        spec_wrap.append(self._spec_wifi)
+
+        self._spec_pppoe = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        self._spec_pppoe.add_css_class("cn-card")
+        self._f_pppoe_user = self._make_entry(self._spec_pppoe, "宽带账号", "PPPoE 用户名")
+        self._f_pppoe_pass = self._make_entry(self._spec_pppoe, "宽带密码", "PPPoE 密码", password=True)
+        self._f_pppoe_parent = self._make_entry(self._spec_pppoe, "父网卡接口", "例如 eno1")
+        self._f_pppoe_svc = self._make_entry(self._spec_pppoe, "服务名", "留空自动协商")
+        self._f_pppoe_mtu = self._make_entry(self._spec_pppoe, "PPP MTU", "推荐 1492（留空自动）")
+        spec_wrap.append(self._spec_pppoe)
+
+        self._spec_other = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self._spec_other.add_css_class("cn-card")
+        self._spec_other_lbl = Gtk.Label(label="该类型连接可在「常规 / IPv4 / IPv6」标签页中调整配置，或在「实时状态」查看运行详情。")
+        self._spec_other_lbl.set_wrap(True)
+        self._spec_other_lbl.set_xalign(0)
+        self._spec_other_lbl.add_css_class("cn-muted")
+        self._spec_other.append(self._spec_other_lbl)
+        spec_wrap.append(self._spec_other)
+
+        self._tab_stack.add_named(spec_wrap, "specific")
+
+        # ---- Tab 5: Live Status ----
+        self._status_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self._status_card.add_css_class("cn-card")
+        self._tab_stack.add_named(self._status_card, "status")
+
+    def _make_entry(self, box: Gtk.Box, label: str, placeholder: str, password: bool = False) -> Gtk.Entry:
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        lbl = Gtk.Label(label=label)
+        lbl.set_width_chars(12)
+        lbl.set_xalign(0)
+        lbl.add_css_class("cn-field-label")
+        row.append(lbl)
+        entry = Gtk.PasswordEntry() if password else Gtk.Entry()
+        if password:
+            entry.set_show_peek_icon(True)
+            entry.set_property("placeholder-text", placeholder)
+        else:
+            entry.set_placeholder_text(placeholder)
+        entry.set_hexpand(True)
+        row.append(entry)
+        box.append(row)
+        return entry
+
+    def _make_switch(self, box: Gtk.Box, label: str, subtitle: str) -> Gtk.Switch:
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        text_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        text_box.set_hexpand(True)
+        lbl = Gtk.Label(label=label)
+        lbl.set_xalign(0)
+        lbl.add_css_class("cn-field-label")
+        text_box.append(lbl)
+        sub = Gtk.Label(label=subtitle)
+        sub.set_xalign(0)
+        sub.add_css_class("cn-muted")
+        text_box.append(sub)
+        row.append(text_box)
+        sw = Gtk.Switch()
+        sw.set_valign(Gtk.Align.CENTER)
+        row.append(sw)
+        box.append(row)
+        return sw
+
+    def _make_dropdown(self, box: Gtk.Box, label: str, items: List[str]) -> Gtk.DropDown:
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        lbl = Gtk.Label(label=label)
+        lbl.set_width_chars(12)
+        lbl.set_xalign(0)
+        lbl.add_css_class("cn-field-label")
+        row.append(lbl)
+        dd = Gtk.DropDown.new_from_strings(items)
+        dd.set_hexpand(True)
+        row.append(dd)
+        box.append(row)
+        return dd
+
+    def _install_shortcuts(self) -> None:
+        ctrl = Gtk.EventControllerKey()
+        ctrl.connect("key-pressed", self._on_key_pressed)
+        self.add_controller(ctrl)
+
+    def _on_key_pressed(self, _ctrl, keyval: int, _keycode: int, state: Gdk.ModifierType) -> bool:
+        ctrl_down = bool(state & Gdk.ModifierType.CONTROL_MASK)
+        if keyval == Gdk.KEY_F5 or (ctrl_down and keyval in (Gdk.KEY_r, Gdk.KEY_R)):
+            self.reload_connections()
+            return True
+        if ctrl_down and keyval in (Gdk.KEY_n, Gdk.KEY_N):
+            self._on_new_connection(None)
+            return True
+        if ctrl_down and keyval in (Gdk.KEY_s, Gdk.KEY_S):
+            self._on_save_clicked(None)
+            return True
+        if ctrl_down and keyval in (Gdk.KEY_f, Gdk.KEY_F):
+            self._search_entry.grab_focus()
+            return True
+        if ctrl_down and keyval in (Gdk.KEY_w, Gdk.KEY_W):
+            self.close()
+            return True
+        return False
+
+    def _on_header_click(self, _gesture, n_press: int, _x: float, _y: float) -> None:
+        if n_press == 2:
+            self._toggle_maximize()
+
+    def _toggle_maximize(self) -> None:
+        if self.is_maximized():
+            self.unmaximize()
+        else:
+            self.maximize()
+
+    def _set_active_tab(self, key: str) -> None:
+        self._tab_stack.set_visible_child_name(key)
+        for k, btn in self._tab_buttons.items():
+            if k == key:
+                btn.add_css_class("active")
+            else:
+                btn.remove_css_class("active")
+
+    def _on_switch_tab(self, _btn, key: str) -> None:
+        self._set_active_tab(key)
+
+    def _on_search_changed(self, entry: Gtk.SearchEntry) -> None:
+        self._search_text = entry.get_text().strip().lower()
+        self._rebuild_sidebar()
+
+    def _on_toggle_virtual(self, btn: Gtk.ToggleButton) -> None:
+        self._show_virtual = btn.get_active()
+        if self._show_virtual:
+            btn.add_css_class("active")
+        else:
+            btn.remove_css_class("active")
+        self._rebuild_sidebar()
+
+    def flash_status(self, text: str, is_error: bool = False) -> None:
+        if self._status_timer_id:
+            GLib.source_remove(self._status_timer_id)
+            self._status_timer_id = 0
+        self._status_label.remove_css_class("cn-muted")
+        self._status_label.remove_css_class("cn-error-text")
+        self._status_label.remove_css_class("cn-ok-text")
+        self._status_label.add_css_class("cn-error-text" if is_error else "cn-ok-text")
+        self._status_label.set_text(text)
+        self._status_timer_id = GLib.timeout_add(4500, self._reset_status_label)
+
+    def _reset_status_label(self) -> bool:
+        self._status_timer_id = 0
+        self._status_label.remove_css_class("cn-error-text")
+        self._status_label.remove_css_class("cn-ok-text")
+        self._status_label.add_css_class("cn-muted")
+        self._status_label.set_text("就绪 · 更改保存至 NetworkManager")
+        return False
+
+    # ---- Loading & Sidebar --------------------------------------------------
+    def reload_connections(self) -> None:
+        self._load_gen += 1
+        gen = self._load_gen
+
+        def _work() -> None:
+            conns, devs = fetch_connections()
+            GLib.idle_add(self._apply_connections, gen, conns, devs)
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _apply_connections(
+        self,
+        gen: int,
+        conns: List[ConnSummary],
+        devs: List[Tuple[str, str, str]],
+    ) -> bool:
+        if gen != self._load_gen:
+            return False
+        self._connections = conns
+        self._devices = devs
+
+        # Keep existing selection if still present, else select first visible
+        uuids = {c.uuid for c in conns}
+        if self._selected_uuid not in uuids:
+            self._selected_uuid = conns[0].uuid if conns else ""
+
+        self._rebuild_sidebar()
+        if self._selected_uuid:
+            self._select_uuid(self._selected_uuid)
+        else:
+            self._right_stack.set_visible_child_name("empty")
+        return False
+
+    def _rebuild_sidebar(self) -> None:
+        while (child := self._sidebar_box.get_first_child()) is not None:
+            self._sidebar_box.remove(child)
+
+        q = self._search_text
+        grouped: Dict[Tuple[int, str], List[ConnSummary]] = {}
+        shown_count = 0
+
+        for c in self._connections:
+            if not self._show_virtual and c.is_virtual:
+                continue
+            if q and q not in c.name.lower() and q not in c.device.lower() and q not in c.conn_type.lower():
+                continue
+            gkey = (c.meta[3], c.meta[1])
+            grouped.setdefault(gkey, []).append(c)
+            shown_count += 1
+
+        self._count_label.set_text(f"{shown_count} / {len(self._connections)} 个连接")
+
+        if shown_count == 0:
+            lbl = Gtk.Label(label="无匹配的网络连接")
+            lbl.add_css_class("cn-muted")
+            lbl.set_margin_top(24)
+            self._sidebar_box.append(lbl)
+            return
+
+        for (_ord, glabel) in sorted(grouped.keys()):
+            hdr = Gtk.Label(label=f"{glabel}  ({len(grouped[(_ord, glabel)])})")
+            hdr.set_xalign(0)
+            hdr.add_css_class("cn-section-hdr")
+            self._sidebar_box.append(hdr)
+
+            for c in grouped[(_ord, glabel)]:
+                btn = Gtk.Button()
+                btn.add_css_class("cn-conn-row")
+                if c.uuid == self._selected_uuid:
+                    btn.add_css_class("selected")
+                btn.connect("clicked", lambda _b, u=c.uuid: self._select_uuid(u))
+
+                row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=9)
+                dot = Gtk.Box()
+                dot.set_valign(Gtk.Align.CENTER)
+                dot.add_css_class("cn-status-dot-on" if c.active else "cn-status-dot-off")
+                row.append(dot)
+
+                col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                col.set_hexpand(True)
+                nlbl = Gtk.Label(label=c.name)
+                nlbl.set_xalign(0)
+                nlbl.set_ellipsize(Pango.EllipsizeMode.END)
+                nlbl.add_css_class("cn-conn-name")
+                col.append(nlbl)
+
+                sub_parts = []
+                if c.device:
+                    sub_parts.append(c.device)
+                sub_parts.append(_format_relative_time(c.timestamp))
+                slbl = Gtk.Label(label=" · ".join(sub_parts))
+                slbl.set_xalign(0)
+                slbl.set_ellipsize(Pango.EllipsizeMode.END)
+                slbl.add_css_class("cn-conn-sub")
+                col.append(slbl)
+                row.append(col)
+
+                btn.set_child(row)
+                self._sidebar_box.append(btn)
+
+    def _select_uuid(self, uuid: str) -> None:
+        self._selected_uuid = uuid
+        self._disarm_delete()
+        summary = next((c for c in self._connections if c.uuid == uuid), None)
+        self._selected_summary = summary
+        self._rebuild_sidebar()
+        if summary is None:
+            self._right_stack.set_visible_child_name("empty")
+            return
+        self._right_stack.set_visible_child_name("editor")
+        self._load_selected_detail()
+
+    def _load_selected_detail(self) -> None:
+        summary = self._selected_summary
+        if summary is None:
+            return
+        self._detail_gen += 1
+        gen = self._detail_gen
+        self._hero_name.set_text(summary.name)
+        self._hero_meta.set_text(f"{summary.meta[1]}  ·  {summary.device or '未绑定接口'}  ·  UUID {summary.uuid[:8]}…")
+        self._hero_icon.set_from_icon_name(summary.meta[2])
+        self._update_hero_active(summary.active)
+
+        def _work() -> None:
+            det = fetch_connection_detail(summary.uuid, summary.device)
+            GLib.idle_add(self._populate_editor, gen, summary, det)
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _update_hero_active(self, active: bool) -> None:
+        self._hero_status_pill.remove_css_class("cn-pill-on")
+        self._hero_status_pill.remove_css_class("cn-pill-off")
+        if active:
+            self._hero_status_pill.add_css_class("cn-pill-on")
+            self._hero_status_pill.set_text("已连接")
+            self._toggle_conn_btn.set_label("断开")
+        else:
+            self._hero_status_pill.add_css_class("cn-pill-off")
+            self._hero_status_pill.set_text("未连接")
+            self._toggle_conn_btn.set_label("连接")
+
+    def _populate_editor(self, gen: int, summary: ConnSummary, det: ConnDetail) -> bool:
+        if gen != self._detail_gen:
+            return False
+        self._selected_detail = det
+        p = det.props
+        d = det.dev_info
+
+        # Hero quick summary
+        ip4 = d.get("IP4.ADDRESS[1]", "") or p.get("IP4.ADDRESS[1]", "")
+        gw4 = d.get("IP4.GATEWAY", "") or p.get("IP4.GATEWAY", "")
+        quick_parts = []
+        if ip4:
+            quick_parts.append(f"IPv4 {ip4}")
+        if gw4:
+            quick_parts.append(f"网关 {gw4}")
+        if det.link_speed:
+            quick_parts.append(f"速率 {det.link_speed}")
+        self._hero_quick_ip.set_text("   ·   ".join(quick_parts) if quick_parts else "暂无活动 IP 信息")
+
+        # General
+        self._f_name.set_text(p.get("connection.id", summary.name))
+        self._f_iface.set_text(p.get("connection.interface-name", ""))
+        self._f_autoconnect.set_active(p.get("connection.autoconnect", "yes") == "yes")
+        self._f_priority.set_text(p.get("connection.autoconnect-priority", "0"))
+        metered_val = p.get("connection.metered", "unknown")
+        self._select_dropdown_key(self._f_metered, METERED_MODES, metered_val)
+
+        # IPv4
+        self._select_dropdown_key(self._f_v4_method, IPV4_METHODS, p.get("ipv4.method", "auto"))
+        self._f_v4_addr.set_text(p.get("ipv4.addresses", ""))
+        self._f_v4_gw.set_text(p.get("ipv4.gateway", ""))
+        self._f_v4_dns.set_text(p.get("ipv4.dns", ""))
+        self._f_v4_search.set_text(p.get("ipv4.dns-search", ""))
+        self._f_v4_ignore_dns.set_active(p.get("ipv4.ignore-auto-dns", "no") == "yes")
+        self._sync_ipv4_sensitivity()
+
+        # IPv6
+        self._select_dropdown_key(self._f_v6_method, IPV6_METHODS, p.get("ipv6.method", "auto"))
+        self._f_v6_addr.set_text(p.get("ipv6.addresses", ""))
+        self._f_v6_gw.set_text(p.get("ipv6.gateway", ""))
+        self._f_v6_dns.set_text(p.get("ipv6.dns", ""))
+        self._f_v6_ignore_dns.set_active(p.get("ipv6.ignore-auto-dns", "no") == "yes")
+        self._sync_ipv6_sensitivity()
+
+        # Type-specific
+        ctype = summary.conn_type
+        is_eth = ctype in ("802-3-ethernet", "ethernet")
+        is_wifi = ctype in ("802-11-wireless", "wifi")
+        is_pppoe = ctype == "pppoe"
+        self._spec_eth.set_visible(is_eth)
+        self._spec_wifi.set_visible(is_wifi)
+        self._spec_pppoe.set_visible(is_pppoe)
+        self._spec_other.set_visible(not (is_eth or is_wifi or is_pppoe))
+
+        if is_eth:
+            mtu = p.get("802-3-ethernet.mtu", "auto")
+            self._f_eth_mtu.set_text("" if mtu in ("auto", "0", "") else mtu)
+            mac = p.get("802-3-ethernet.cloned-mac-address", "")
+            self._f_eth_mac.set_text("" if mac == "--" else mac)
+        elif is_wifi:
+            self._f_wifi_ssid.set_text(p.get("802-11-wireless.ssid", ""))
+            self._f_wifi_psk.set_text(p.get("802-11-wireless-security.psk", ""))
+            self._select_dropdown_key(self._f_wifi_band, WIFI_BANDS, p.get("802-11-wireless.band", ""))
+            self._f_wifi_hidden.set_active(p.get("802-11-wireless.hidden", "no") == "yes")
+        elif is_pppoe:
+            self._f_pppoe_user.set_text(p.get("pppoe.username", ""))
+            self._f_pppoe_pass.set_text(p.get("pppoe.password", ""))
+            self._f_pppoe_parent.set_text(p.get("pppoe.parent", ""))
+            self._f_pppoe_svc.set_text(p.get("pppoe.service", ""))
+            pmtu = p.get("ppp.mtu", "auto")
+            self._f_pppoe_mtu.set_text("" if pmtu in ("auto", "0", "") else pmtu)
+
+        # Live status table
+        self._populate_status_tab(summary, det)
+        return False
+
+    def _populate_status_tab(self, summary: ConnSummary, det: ConnDetail) -> None:
+        while (child := self._status_card.get_first_child()) is not None:
+            self._status_card.remove(child)
+
+        p = det.props
+        d = det.dev_info
+        rows = [
+            ("连接 UUID", summary.uuid),
+            ("连接类型", f"{summary.meta[1]} ({summary.conn_type})"),
+            ("活动接口", summary.device or p.get("connection.interface-name", "") or "—"),
+            ("连接状态", d.get("GENERAL.STATE", "已连接" if summary.active else "未连接")),
+            ("驱动模块", d.get("GENERAL.DRIVER", "—")),
+            ("硬件 MAC", d.get("GENERAL.HWADDR", "—")),
+            ("链路速率", det.link_speed or "—"),
+            ("当前 MTU", d.get("GENERAL.MTU", "—")),
+            ("活动 IPv4", d.get("IP4.ADDRESS[1]", p.get("IP4.ADDRESS[1]", "—"))),
+            ("IPv4 网关", d.get("IP4.GATEWAY", p.get("IP4.GATEWAY", "—"))),
+            ("IPv4 DNS", d.get("IP4.DNS[1]", p.get("IP4.DNS[1]", "—"))),
+            ("活动 IPv6", d.get("IP6.ADDRESS[1]", p.get("IP6.ADDRESS[1]", "—"))),
+            ("IPv6 网关", d.get("IP6.GATEWAY", p.get("IP6.GATEWAY", "—"))),
+            ("最近使用", _format_relative_time(summary.timestamp)),
+        ]
+
+        for k, v in rows:
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            kl = Gtk.Label(label=k)
+            kl.set_width_chars(12)
+            kl.set_xalign(0)
+            kl.add_css_class("cn-field-label")
+            row.append(kl)
+            vl = Gtk.Label(label=str(v or "—"))
+            vl.set_xalign(0)
+            vl.set_hexpand(True)
+            vl.set_selectable(True)
+            vl.set_ellipsize(Pango.EllipsizeMode.END)
+            vl.add_css_class("cn-mono")
+            row.append(vl)
+            self._status_card.append(row)
+
+    @staticmethod
+    def _select_dropdown_key(dd: Gtk.DropDown, choices: List[Tuple[str, str]], key: str) -> None:
+        for i, (k, _label) in enumerate(choices):
+            if k == key:
+                dd.set_selected(i)
+                return
+        dd.set_selected(0)
+
+    def _sync_ipv4_sensitivity(self, *_args) -> None:
+        m = IPV4_METHODS[self._f_v4_method.get_selected()][0]
+        is_manual = (m == "manual")
+        is_off = (m == "disabled")
+        self._f_v4_addr.set_sensitive(is_manual)
+        self._f_v4_gw.set_sensitive(is_manual)
+        self._f_v4_dns.set_sensitive(not is_off)
+        self._f_v4_search.set_sensitive(not is_off)
+        self._f_v4_ignore_dns.set_sensitive(m in ("auto", "manual"))
+
+    def _sync_ipv6_sensitivity(self, *_args) -> None:
+        m = IPV6_METHODS[self._f_v6_method.get_selected()][0]
+        is_manual = (m == "manual")
+        is_off = m in ("disabled", "ignore")
+        self._f_v6_addr.set_sensitive(is_manual)
+        self._f_v6_gw.set_sensitive(is_manual)
+        self._f_v6_dns.set_sensitive(not is_off)
+        self._f_v6_ignore_dns.set_sensitive(not is_off)
+
+    # ---- Actions ------------------------------------------------------------
+    def _on_new_connection(self, _btn) -> None:
+        dlg = NewConnectionDialog(self, self._devices)
+        dlg.present()
+
+    def _on_toggle_active(self, _btn) -> None:
+        summary = self._selected_summary
+        if summary is None:
+            return
+        action = "down" if summary.active else "up"
+        self._toggle_conn_btn.set_sensitive(False)
+        self.flash_status("正在断开连接…" if action == "down" else "正在建立连接…")
+
+        def _work() -> None:
+            rc, _out, err = run_nmcli(["con", action, "uuid", summary.uuid], allow_sudo=True, timeout=20)
+            GLib.idle_add(self._on_action_done, rc, err, "已断开连接" if action == "down" else "连接已激活")
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _on_action_done(self, rc: int, err: str, ok_msg: str) -> bool:
+        self._toggle_conn_btn.set_sensitive(True)
+        if rc != 0:
+            self.flash_status(f"操作失败：{err.strip() or 'nmcli 返回错误'}", is_error=True)
+        else:
+            self.flash_status(ok_msg, is_error=False)
+        self.reload_connections()
+        return False
+
+    def _disarm_delete(self) -> None:
+        if self._delete_timer_id:
+            GLib.source_remove(self._delete_timer_id)
+            self._delete_timer_id = 0
+        self._delete_armed_uuid = ""
+        self._del_btn.set_label("删除")
+        self._del_btn.remove_css_class("cn-btn-danger")
+        self._del_btn.add_css_class("cn-btn")
+
+    def _on_delete_clicked(self, _btn) -> None:
+        summary = self._selected_summary
+        if summary is None:
+            return
+        if self._delete_armed_uuid != summary.uuid:
+            self._delete_armed_uuid = summary.uuid
+            self._del_btn.set_label("确认删除?")
+            self._del_btn.remove_css_class("cn-btn")
+            self._del_btn.add_css_class("cn-btn-danger")
+            if self._delete_timer_id:
+                GLib.source_remove(self._delete_timer_id)
+            self._delete_timer_id = GLib.timeout_add(4000, lambda: (self._disarm_delete(), False)[1])
+            return
+
+        uuid = summary.uuid
+        name = summary.name
+        self._disarm_delete()
+        self._del_btn.set_sensitive(False)
+
+        def _work() -> None:
+            rc, _out, err = run_nmcli(["con", "delete", "uuid", uuid], allow_sudo=True)
+            GLib.idle_add(self._on_delete_done, rc, err, name)
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _on_delete_done(self, rc: int, err: str, name: str) -> bool:
+        self._del_btn.set_sensitive(True)
+        if rc != 0:
+            self.flash_status(f"删除失败：{err.strip()}", is_error=True)
+            return False
+        self.flash_status(f"已删除连接：{name}", is_error=False)
+        self._selected_uuid = ""
+        self.reload_connections()
+        return False
+
+    def _on_save_clicked(self, _btn) -> None:
+        summary = self._selected_summary
+        if summary is None:
+            return
+
+        name = self._f_name.get_text().strip()
+        if not name:
+            self.flash_status("连接名称不能为空", is_error=True)
+            return
+
+        prio_txt = self._f_priority.get_text().strip() or "0"
+        try:
+            prio_val = str(int(prio_txt))
+        except ValueError:
+            self.flash_status("连接优先级必须是整数", is_error=True)
+            return
+
+        v4_method = IPV4_METHODS[self._f_v4_method.get_selected()][0]
+        v4_addr = self._f_v4_addr.get_text().strip()
+        v4_gw = self._f_v4_gw.get_text().strip()
+        v4_dns = self._f_v4_dns.get_text().strip()
+        v4_search = self._f_v4_search.get_text().strip()
+
+        if v4_method == "manual" and not v4_addr:
+            self.flash_status("手动 IPv4 模式需要填写 IP 地址（例如 192.168.1.100/24）", is_error=True)
+            return
+        if v4_method == "manual" and "/" not in v4_addr:
+            self.flash_status("IPv4 地址需包含子网前缀长度（例如 /24）", is_error=True)
+            return
+
+        v6_method = IPV6_METHODS[self._f_v6_method.get_selected()][0]
+        v6_addr = self._f_v6_addr.get_text().strip()
+        v6_gw = self._f_v6_gw.get_text().strip()
+        v6_dns = self._f_v6_dns.get_text().strip()
+
+        if v6_method == "manual" and not v6_addr:
+            self.flash_status("手动 IPv6 模式需要填写 IPv6 地址（例如 2001:db8::10/64）", is_error=True)
+            return
+
+        mods: List[str] = [
+            "connection.id", name,
+            "connection.interface-name", self._f_iface.get_text().strip(),
+            "connection.autoconnect", "yes" if self._f_autoconnect.get_active() else "no",
+            "connection.autoconnect-priority", prio_val,
+            "connection.metered", METERED_MODES[self._f_metered.get_selected()][0],
+            "ipv4.method", v4_method,
+            "ipv4.addresses", v4_addr if v4_method == "manual" else "",
+            "ipv4.gateway", v4_gw if v4_method == "manual" else "",
+            "ipv4.dns", v4_dns if v4_method != "disabled" else "",
+            "ipv4.dns-search", v4_search if v4_method != "disabled" else "",
+            "ipv4.ignore-auto-dns", "yes" if self._f_v4_ignore_dns.get_active() else "no",
+            "ipv6.method", v6_method,
+            "ipv6.addresses", v6_addr if v6_method == "manual" else "",
+            "ipv6.gateway", v6_gw if v6_method == "manual" else "",
+            "ipv6.dns", v6_dns if v6_method not in ("disabled", "ignore") else "",
+            "ipv6.ignore-auto-dns", "yes" if self._f_v6_ignore_dns.get_active() else "no",
+        ]
+
+        ctype = summary.conn_type
+        if ctype in ("802-3-ethernet", "ethernet"):
+            mtu = self._f_eth_mtu.get_text().strip()
+            mods += ["802-3-ethernet.mtu", mtu if mtu else "auto"]
+            mods += ["802-3-ethernet.cloned-mac-address", self._f_eth_mac.get_text().strip()]
+        elif ctype in ("802-11-wireless", "wifi"):
+            ssid = self._f_wifi_ssid.get_text().strip()
+            if ssid:
+                mods += ["802-11-wireless.ssid", ssid]
+            psk = self._f_wifi_psk.get_text()
+            if psk:
+                mods += ["802-11-wireless-security.key-mgmt", "wpa-psk", "802-11-wireless-security.psk", psk]
+            mods += ["802-11-wireless.band", WIFI_BANDS[self._f_wifi_band.get_selected()][0]]
+            mods += ["802-11-wireless.hidden", "yes" if self._f_wifi_hidden.get_active() else "no"]
+        elif ctype == "pppoe":
+            user = self._f_pppoe_user.get_text().strip()
+            if user:
+                mods += ["pppoe.username", user]
+            pw = self._f_pppoe_pass.get_text()
+            if pw:
+                mods += ["pppoe.password", pw]
+            mods += ["pppoe.parent", self._f_pppoe_parent.get_text().strip()]
+            mods += ["pppoe.service", self._f_pppoe_svc.get_text().strip()]
+            pmtu = self._f_pppoe_mtu.get_text().strip()
+            mods += ["ppp.mtu", pmtu if pmtu else "auto"]
+
+        uuid = summary.uuid
+        was_active = summary.active
+        self._save_btn.set_sensitive(False)
+        self.flash_status("正在保存配置…")
+
+        def _work() -> None:
+            rc, _out, err = run_nmcli(["con", "modify", "uuid", uuid] + mods, allow_sudo=True)
+            if rc == 0 and was_active:
+                rc2, _o2, e2 = run_nmcli(["con", "up", "uuid", uuid], allow_sudo=True, timeout=20)
+                if rc2 != 0:
+                    GLib.idle_add(self._on_save_done, 0, f"配置已保存，但重新应用时提示：{e2.strip()}")
+                    return
+            GLib.idle_add(self._on_save_done, rc, err)
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _on_save_done(self, rc: int, err: str) -> bool:
+        self._save_btn.set_sensitive(True)
+        if rc != 0:
+            self.flash_status(f"保存失败：{err.strip() or 'nmcli 返回错误'}", is_error=True)
+            return False
+        if err:
+            self.flash_status(err, is_error=False)
+        else:
+            self.flash_status("已保存并应用更改", is_error=False)
+        self.reload_connections()
+        return False
+
+
+class ClarityNetworkApp(Adw.Application):
+    def __init__(self) -> None:
+        super().__init__(
+            application_id=APP_ID,
+            flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE,
+        )
+        self._win: Optional[ClarityNetworkWindow] = None
+
+    def _parse_edit_uuid(self, argv: List[str]) -> str:
+        for i, arg in enumerate(argv[1:], start=1):
+            if arg in ("--edit", "-e") and i + 1 < len(argv):
+                return argv[i + 1].strip()
+            if arg.startswith("--edit="):
+                return arg.split("=", 1)[1].strip()
+        return ""
+
+    def do_command_line(self, command_line: Gio.ApplicationCommandLine) -> int:
+        argv = command_line.get_arguments()
+        edit_uuid = self._parse_edit_uuid(argv)
+        if self._win is None:
+            self._win = ClarityNetworkWindow(self, initial_uuid=edit_uuid)
+            self._win.connect("close-request", self._on_closed)
+        else:
+            if edit_uuid:
+                self._win._select_uuid(edit_uuid)
+            else:
+                self._win.reload_connections()
+        self._win.present()
+        return 0
+
+    def do_activate(self) -> None:
+        if self._win is None:
+            self._win = ClarityNetworkWindow(self)
+            self._win.connect("close-request", self._on_closed)
+        self._win.present()
+
+    def _on_closed(self, _win) -> bool:
+        self._win = None
+        return False
+
+
+def main() -> int:
+    app = ClarityNetworkApp()
+    return app.run(sys.argv)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

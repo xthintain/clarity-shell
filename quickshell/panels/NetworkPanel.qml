@@ -123,17 +123,46 @@ PanelWindow {
                 Item { Layout.fillWidth: true }
 
                 Rectangle {
+                    implicitWidth: mgrLbl.implicitWidth + 16
+                    implicitHeight: 22
+                    radius: Theme.radiusChip
+                    color: mgrHover.hovered ? Theme.overlay24 : Theme.overlay0A
+                    border.width: 1
+                    border.color: Theme.border
+                    Behavior on color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
+                    HoverHandler { id: mgrHover }
+                    Text {
+                        id: mgrLbl
+                        anchors.centerIn: parent
+                        text: "连接管理"
+                        color: Theme.textPrimary
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fontXs
+                        font.weight: Font.Medium
+                    }
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            panel.close();
+                            var h = String(Quickshell.env("HOME") || "");
+                            var bin = h !== "" ? (h + "/.local/bin/clarity-network") : "clarity-network";
+                            Quickshell.execDetached([bin]);
+                        }
+                    }
+                }
+
+                Rectangle {
                     width: 22; height: 22
                     radius: Theme.radiusChip
                     color: xHover.hovered ? Theme.overlay24 : "transparent"
                     Behavior on color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
                     HoverHandler { id: xHover }
-                    Image {
+                    TintedIcon {
                         anchors.centerIn: parent
                         width: 10; height: 10
-                        sourceSize.width: 20; sourceSize.height: 20
-                        fillMode: Image.PreserveAspectFit
-                        opacity: 0.75
+                        opacity: 0.8
+                        tint: Theme.textPrimary
                         source: Theme.themedIcon("window-close-symbolic",
                                 "/usr/share/icons/Adwaita/symbolic/ui/window-close-symbolic.svg")
                     }
