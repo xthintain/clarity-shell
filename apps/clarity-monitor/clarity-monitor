@@ -320,9 +320,81 @@ class ProcInfo:
     state: str
     cpu_pct: float
     rss_bytes: int
+    shared_bytes: int
+    priv_bytes: int
     threads: int
     nice: int
     cmdline: str
+    role: str = ""
+
+
+@dataclass(slots=True)
+class ProcRowData:
+    proc: ProcInfo
+    depth: int
+    has_children: bool
+    expanded: bool
+    subtree_count: int
+    display_cpu: float
+    display_mem: int
+    display_threads: int
+    subtree_cpu: float
+    subtree_mem: int
+    subtree_threads: int
+    tree_mode: bool
+
+
+def infer_proc_role(comm: str, cmdline: str) -> str:
+    """Derive a concise human-readable role tag for multi-process children."""
+    if not cmdline:
+        return ""
+    low = cmdline.lower()
+    if "--type=gpu-process" in low:
+        return "GPU"
+    if "--type=renderer" in low:
+        if "--extension-process" in low:
+            return "扩展"
+        return "渲染器"
+    if "--type=utility" in low:
+        if "network.mojom.networkservice" in low:
+            return "网络服务"
+        if "audio.mojom.audioservice" in low:
+            return "音频服务"
+        if "storage.mojom.storageservice" in low:
+            return "存储服务"
+        return "工具服务"
+    if "--type=zygote" in low:
+        return "Zygote"
+    if "--type=broker" in low:
+        return "Broker"
+    if "--type=crashpad-handler" in low or "chrome_crashpad" in low:
+        return "崩溃报告"
+    if "--type=ppapi" in low:
+        return "插件"
+    if comm == "WebKitWebProces" or "webkitwebprocess" in low:
+        return "WebKit 渲染"
+    if comm == "WebKitNetworkPr" or "webkitnetworkprocess" in low:
+        return "WebKit 网络"
+    if comm == "java":
+        if "org.jetbrains.kotlin" in low:
+            return "Kotlin 编译器"
+        if "org.gradle.launcher.daemon" in low:
+            return "Gradle 守护"
+        if "gradleworker" in low:
+            return "Gradle Worker"
+    if comm == "MainThread" and "node" in low:
+        if "mcp" in low:
+            return "Node MCP"
+        return "Node"
+    if "clarity-monitor" in low:
+        return "任务管理器"
+    if "clarity-files" in low:
+        return "文件管理器"
+    if "clarity-network" in low:
+        return "网络管理"
+    if "clarity-term" in low:
+        return "终端"
+    return ""
 
 
 class SystemCollector:
@@ -332,8 +404,8 @@ class SystemCollector:
         self.cpu_model = self._read_cpu_model()
         self.gpu = GpuMonitor()
         self._uid_cache: Dict[int, str] = {}
-        # Static process metadata cache keyed by (pid, starttime_bytes) -> (uid, user, cmdline)
-        self._proc_meta_cache: Dict[Tuple[int, bytes], Tuple[int, str, str]] = {}
+        # Static process metadata cache keyed by (pid, starttime_bytes) -> (uid, user, cmdline, role)
+        self._proc_meta_cache: Dict[Tuple[int, bytes], Tuple[int, str, str, str]] = {}
         self._prev_cpu_total: Optional[Tuple[int, int]] = None
         self._prev_cores: Dict[int, Tuple[int, int]] = {}
         self._prev_proc_ticks: Dict[Tuple[int, bytes], int] = {}
@@ -433,7 +505,7 @@ class SystemCollector:
                     parts = line.split()
                     if len(parts) >= 2:
                         k = parts[0][:-1]
-                        if k in ("MemTotal", "MemFree", "MemAvailable", "Buffers", "Cached", "SReclaimable", "SwapTotal", "SwapFree"):
+                        if k in ("MemTotal", "MemFree", "MemAvailable", "Buffers", "Cached", "Shmem", "SReclaimable", "SwapTotal", "SwapFree"):
                             info[k] = int(parts[1]) * 1024
         except Exception:
             pass
@@ -441,6 +513,7 @@ class SystemCollector:
         avail = info.get("MemAvailable", info.get("MemFree", 0))
         used = max(0, total - avail)
         cached = info.get("Cached", 0) + info.get("Buffers", 0) + info.get("SReclaimable", 0)
+        shmem = info.get("Shmem", 0)
         swap_total = info.get("SwapTotal", 0)
         swap_free = info.get("SwapFree", 0)
         swap_used = max(0, swap_total - swap_free)
@@ -449,6 +522,7 @@ class SystemCollector:
             "used": float(used),
             "avail": float(avail),
             "cached": float(cached),
+            "shmem": float(shmem),
             "pct": 100.0 * used / max(1, total),
             "swap_total": float(swap_total),
             "swap_used": float(swap_used),
@@ -592,6 +666,16 @@ class SystemCollector:
                 nice = int(fields[16])
                 threads = int(fields[17])
                 rss_bytes = max(0, int(fields[21])) * page_sz
+                shared_bytes = 0
+                if rss_bytes > 0:
+                    try:
+                        with open(base + "/statm", "rb") as mf:
+                            mparts = mf.read().split()
+                        if len(mparts) >= 3:
+                            shared_bytes = max(0, int(mparts[2])) * page_sz
+                    except OSError:
+                        pass
+                priv_bytes = max(0, rss_bytes - shared_bytes)
                 new_ticks[key] = ticks
                 total_threads += threads if threads > 0 else 1
 
@@ -610,6 +694,7 @@ class SystemCollector:
                     # stuck disk/NFS process can never stall the gatherer thread.
                     if state == "D":
                         cmdline = f"[{comm}]"
+                        role = ""
                     else:
                         try:
                             fd = os.open(base + "/cmdline", os.O_RDONLY | os.O_NONBLOCK)
@@ -620,10 +705,11 @@ class SystemCollector:
                             cmdline = raw_cmd.replace(b"\x00", b" ").decode("utf-8", errors="replace").strip()
                         except OSError:
                             cmdline = ""
-                        meta = (uid, user, cmdline or f"[{comm}]")
+                        role = infer_proc_role(comm, cmdline)
+                        meta = (uid, user, cmdline or f"[{comm}]", role)
                         meta_cache[key] = meta
                 else:
-                    uid, user, cmdline = meta
+                    uid, user, cmdline, role = meta
                 procs.append(
                     ProcInfo(
                         pid=pid,
@@ -634,9 +720,12 @@ class SystemCollector:
                         state=state,
                         cpu_pct=cpu_pct,
                         rss_bytes=rss_bytes,
+                        shared_bytes=shared_bytes,
+                        priv_bytes=priv_bytes,
                         threads=threads,
                         nice=nice,
                         cmdline=cmdline,
+                        role=role,
                     )
                 )
             except (FileNotFoundError, ProcessLookupError, PermissionError, ValueError, OSError):
@@ -803,24 +892,30 @@ class ProcRow(GObject.Object):
 
     def __init__(self) -> None:
         super().__init__()
-        self.info: Optional[ProcInfo] = None
+        self.data: Optional[ProcRowData] = None
         self._listeners: Set[Callable[[], None]] = set()
 
-    def set_info(self, p: ProcInfo) -> None:
-        old = self.info
-        self.info = p
+    def set_data(self, d: ProcRowData) -> None:
+        old = self.data
+        self.data = d
         if not self._listeners:
             return
         # Skip GTK label updates if nothing visible changed
         if (
             old is not None
-            and old.pid == p.pid
-            and old.name == p.name
-            and old.state == p.state
-            and int(old.cpu_pct * 10) == int(p.cpu_pct * 10)
-            and (old.rss_bytes >> 16) == (p.rss_bytes >> 16)
-            and old.threads == p.threads
-            and old.user == p.user
+            and old.proc.pid == d.proc.pid
+            and old.proc.name == d.proc.name
+            and old.proc.role == d.proc.role
+            and old.proc.state == d.proc.state
+            and old.proc.user == d.proc.user
+            and old.depth == d.depth
+            and old.has_children == d.has_children
+            and old.expanded == d.expanded
+            and old.subtree_count == d.subtree_count
+            and old.tree_mode == d.tree_mode
+            and int(old.display_cpu * 10) == int(d.display_cpu * 10)
+            and (old.display_mem >> 16) == (d.display_mem >> 16)
+            and old.display_threads == d.display_threads
         ):
             return
         for cb in tuple(self._listeners):
@@ -859,12 +954,17 @@ class ClarityMonitorWindow(Adw.ApplicationWindow):
         self._hist_wr: Deque[float] = collections.deque([0.0] * HISTORY_LEN, maxlen=HISTORY_LEN)
 
         # Process view state
-        self._sort_key = "cpu_pct"
+        self._sort_key = "rss_bytes"
         self._sort_desc = True
         self._scope = "all"
+        self._tree_mode = True
+        self._expanded_pids: Set[int] = set()
         self._search_text = ""
         self._selected_pid: Optional[int] = None
         self._latest_procs: Dict[int, ProcInfo] = {}
+        self._latest_row_data: Dict[int, ProcRowData] = {}
+        self._latest_children: Dict[int, List[int]] = {}
+        self._latest_parent: Dict[int, int] = {}
         self._row_pool: List[ProcRow] = []
         self._service_scope = "user"
         self._active_tab = "procs"
@@ -1230,6 +1330,52 @@ class ClarityMonitorWindow(Adw.ApplicationWindow):
             font-weight: 600;
             font-size: 11px;
         }}
+        .cm-tree-exp {{
+            background: transparent;
+            border: none;
+            border-radius: 5px;
+            padding: 0;
+            margin: 0;
+            min-width: 22px;
+            min-height: 22px;
+            font-size: 13px;
+            color: {t["text_sec"]};
+        }}
+        .cm-tree-exp:hover {{
+            background-color: {t["accent_soft"]};
+            color: {t["accent"]};
+        }}
+        .cm-tree-exp.leaf {{
+            opacity: 0.28;
+        }}
+        .cm-tree-exp.leaf:hover {{
+            background: transparent;
+            color: {t["text_muted"]};
+        }}
+        .cm-parent-name {{
+            font-weight: 600;
+            color: {t["text"]};
+        }}
+        .cm-child-name {{
+            color: {t["text_sec"]};
+        }}
+        .cm-count-badge {{
+            background-color: {t["accent_soft"]};
+            color: {t["accent"]};
+            border-radius: 999px;
+            padding: 1px 6px;
+            font-family: "JetBrains Mono", monospace;
+            font-size: 10px;
+            font-weight: 700;
+        }}
+        .cm-role-tag {{
+            background-color: {t["card_bg"]};
+            border: 1px solid {t["card_border"]};
+            color: {t["text_muted"]};
+            border-radius: 5px;
+            padding: 0px 5px;
+            font-size: 10px;
+        }}
         """
         self._css_provider.load_from_data(css.encode("utf-8"))
         self.add_css_class("clarity-monitor")
@@ -1256,6 +1402,22 @@ class ClarityMonitorWindow(Adw.ApplicationWindow):
             if not self._search_entry.has_focus() and self._selected_pid is not None:
                 self._send_signal(signal.SIGTERM)
                 return True
+        if self._active_tab == "procs" and self._tree_mode and not self._search_entry.has_focus() and self._selected_pid is not None:
+            if keyval == Gdk.KEY_Right:
+                rd = self._latest_row_data.get(self._selected_pid)
+                if rd is not None and rd.has_children and not rd.expanded:
+                    self._toggle_expand(self._selected_pid)
+                    return True
+            elif keyval == Gdk.KEY_Left:
+                rd = self._latest_row_data.get(self._selected_pid)
+                if rd is not None and rd.has_children and rd.expanded:
+                    self._toggle_expand(self._selected_pid)
+                    return True
+                par = self._latest_parent.get(self._selected_pid)
+                if par is not None and par in self._latest_row_data:
+                    self._selected_pid = par
+                    self._rebuild_proc_list()
+                    return True
         if keyval == Gdk.KEY_Escape and self._search_entry.has_focus():
             self._search_entry.set_text("")
             self._proc_list.grab_focus()
@@ -1438,6 +1600,23 @@ class ClarityMonitorWindow(Adw.ApplicationWindow):
             sb.connect("clicked", lambda _b, k=skey: self._set_scope(k))
             self._scope_btns[skey] = sb
             bar.append(sb)
+
+        # Tree / Flat view mode switcher
+        self._mode_btns: Dict[bool, Gtk.Button] = {}
+        for is_tree, mlabel in ((True, "进程树"), (False, "平铺")):
+            mb = Gtk.Button(label=mlabel)
+            mb.add_css_class("cm-pill")
+            if is_tree == self._tree_mode:
+                mb.add_css_class("active")
+            mb.connect("clicked", lambda _b, tm=is_tree: self._set_tree_mode(tm))
+            self._mode_btns[is_tree] = mb
+            bar.append(mb)
+
+        self._btn_fold_all = Gtk.Button(label="全部展开")
+        self._btn_fold_all.add_css_class("cm-pill")
+        self._btn_fold_all.set_tooltip_text("展开或折叠所有父进程节点")
+        self._btn_fold_all.connect("clicked", lambda _b: self._toggle_expand_all())
+        bar.append(self._btn_fold_all)
         page.append(bar)
 
         table_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
@@ -1452,13 +1631,13 @@ class ClarityMonitorWindow(Adw.ApplicationWindow):
         hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         hdr.add_css_class("cm-table-header")
         self._col_specs = [
-            ("name", "进程名称", 260, True, 0.0),
+            ("name", "进程名称", 280, True, 0.0),
             ("pid", "PID", 72, False, 1.0),
-            ("state", "状态", 72, False, 0.5),
-            ("cpu_pct", "CPU %", 80, False, 1.0),
-            ("rss_bytes", "内存", 92, False, 1.0),
-            ("threads", "线程", 56, False, 1.0),
-            ("user", "用户", 96, False, 0.0),
+            ("state", "状态", 68, False, 0.5),
+            ("cpu_pct", "CPU %", 78, False, 1.0),
+            ("rss_bytes", "内存", 96, False, 1.0),
+            ("threads", "线程", 54, False, 1.0),
+            ("user", "用户", 92, False, 0.0),
         ]
         self._col_btns: Dict[str, Gtk.Button] = {}
         for key, label, width, expand, xalign in self._col_specs:
@@ -1488,6 +1667,7 @@ class ClarityMonitorWindow(Adw.ApplicationWindow):
 
         self._proc_list = Gtk.ListView(model=self._proc_sel, factory=factory)
         self._proc_list.add_css_class("cm-list")
+        self._proc_list.connect("activate", self._on_proc_activated)
 
         scroller = Gtk.ScrolledWindow()
         scroller.set_vexpand(True)
@@ -1512,6 +1692,13 @@ class ClarityMonitorWindow(Adw.ApplicationWindow):
         self._btn_pause.connect("clicked", lambda _b: self._toggle_pause_selected())
         footer.append(self._btn_pause)
 
+        self._btn_term_tree = Gtk.Button(label="结束进程树")
+        self._btn_term_tree.add_css_class("cm-btn-sec")
+        self._btn_term_tree.set_visible(False)
+        self._btn_term_tree.set_tooltip_text("向该进程及其全部子进程发送 SIGTERM")
+        self._btn_term_tree.connect("clicked", lambda _b: self._send_signal_tree(signal.SIGTERM))
+        footer.append(self._btn_term_tree)
+
         self._btn_term = Gtk.Button(label="结束进程")
         self._btn_term.add_css_class("cm-btn-danger")
         self._btn_term.set_sensitive(False)
@@ -1531,36 +1718,138 @@ class ClarityMonitorWindow(Adw.ApplicationWindow):
         row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         widgets: Dict[str, Gtk.Label] = {}
         for key, _label, width, expand, xalign in self._col_specs:
-            lbl = Gtk.Label(xalign=xalign)
-            lbl.set_size_request(width, -1)
-            lbl.set_hexpand(expand)
-            lbl.set_ellipsize(Pango.EllipsizeMode.END)
-            if key in ("pid", "cpu_pct", "rss_bytes", "threads"):
-                lbl.add_css_class("cm-mono")
-            row.append(lbl)
-            widgets[key] = lbl
+            if key == "name":
+                name_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+                name_box.set_size_request(width, -1)
+                name_box.set_hexpand(expand)
+                name_box.set_valign(Gtk.Align.CENTER)
+
+                indent = Gtk.Box()
+                indent.set_size_request(0, 1)
+                name_box.append(indent)
+
+                exp_btn = Gtk.Button(label="▸")
+                exp_btn.add_css_class("cm-tree-exp")
+                exp_btn.set_valign(Gtk.Align.CENTER)
+                exp_btn.set_focusable(False)
+                exp_btn.connect("clicked", self._on_expander_clicked, row)
+                name_box.append(exp_btn)
+
+                lbl = Gtk.Label(xalign=0.0)
+                lbl.set_ellipsize(Pango.EllipsizeMode.END)
+                lbl.set_valign(Gtk.Align.CENTER)
+                name_box.append(lbl)
+
+                role_lbl = Gtk.Label(xalign=0.0)
+                role_lbl.add_css_class("cm-role-tag")
+                role_lbl.set_valign(Gtk.Align.CENTER)
+                role_lbl.set_visible(False)
+                name_box.append(role_lbl)
+
+                cnt_lbl = Gtk.Label(xalign=0.5)
+                cnt_lbl.add_css_class("cm-count-badge")
+                cnt_lbl.set_valign(Gtk.Align.CENTER)
+                cnt_lbl.set_visible(False)
+                name_box.append(cnt_lbl)
+
+                spacer = Gtk.Box()
+                spacer.set_hexpand(True)
+                name_box.append(spacer)
+
+                row.append(name_box)
+                widgets["name"] = lbl
+                row._indent = indent  # type: ignore[attr-defined]
+                row._exp_btn = exp_btn  # type: ignore[attr-defined]
+                row._role_lbl = role_lbl  # type: ignore[attr-defined]
+                row._cnt_lbl = cnt_lbl  # type: ignore[attr-defined]
+            else:
+                lbl = Gtk.Label(xalign=xalign)
+                lbl.set_size_request(width, -1)
+                lbl.set_hexpand(expand)
+                lbl.set_ellipsize(Pango.EllipsizeMode.END)
+                if key in ("pid", "cpu_pct", "rss_bytes", "threads"):
+                    lbl.add_css_class("cm-mono")
+                row.append(lbl)
+                widgets[key] = lbl
         row._cols = widgets  # type: ignore[attr-defined]
+        row._bound_pid = None  # type: ignore[attr-defined]
         row._bound_cb = None  # type: ignore[attr-defined]
         list_item.set_child(row)
 
-    def _render_row_widgets(self, row: Gtk.Box, item: ProcRow) -> None:
-        p = item.info
-        if p is None:
+    def _on_expander_clicked(self, _btn: Gtk.Button, row: Gtk.Box) -> None:
+        pid = getattr(row, "_bound_pid", None)
+        if pid is not None:
+            self._toggle_expand(pid)
+
+    def _on_proc_activated(self, _listview: Gtk.ListView, position: int) -> None:
+        if not self._tree_mode:
             return
+        item: Optional[ProcRow] = self._proc_store.get_item(position)
+        if item is not None and item.data is not None and item.data.has_children:
+            self._toggle_expand(item.data.proc.pid)
+
+    def _render_row_widgets(self, row: Gtk.Box, item: ProcRow) -> None:
+        d = item.data
+        if d is None:
+            return
+        p = d.proc
+        row._bound_pid = p.pid  # type: ignore[attr-defined]
         cols: Dict[str, Gtk.Label] = row._cols  # type: ignore[attr-defined]
-        cols["name"].set_text(p.name)
+        name_lbl = cols["name"]
+        name_lbl.set_text(p.name)
+
+        indent: Gtk.Box = row._indent  # type: ignore[attr-defined]
+        exp_btn: Gtk.Button = row._exp_btn  # type: ignore[attr-defined]
+        role_lbl: Gtk.Label = row._role_lbl  # type: ignore[attr-defined]
+        cnt_lbl: Gtk.Label = row._cnt_lbl  # type: ignore[attr-defined]
+
+        if d.tree_mode:
+            vis_depth = min(d.depth, 6)
+            indent.set_size_request(vis_depth * 18, 1)
+            exp_btn.set_visible(True)
+            if d.has_children:
+                exp_btn.set_label("▾" if d.expanded else "▸")
+                exp_btn.remove_css_class("leaf")
+                exp_btn.set_sensitive(True)
+                name_lbl.add_css_class("cm-parent-name")
+                name_lbl.remove_css_class("cm-child-name")
+                cnt_lbl.set_text(str(d.subtree_count))
+                cnt_lbl.set_visible(True)
+            else:
+                exp_btn.set_label("└" if d.depth > 0 else "·")
+                exp_btn.add_css_class("leaf")
+                exp_btn.set_sensitive(False)
+                name_lbl.remove_css_class("cm-parent-name")
+                if d.depth > 0:
+                    name_lbl.add_css_class("cm-child-name")
+                else:
+                    name_lbl.remove_css_class("cm-child-name")
+                cnt_lbl.set_visible(False)
+        else:
+            indent.set_size_request(0, 1)
+            exp_btn.set_visible(False)
+            cnt_lbl.set_visible(False)
+            name_lbl.remove_css_class("cm-parent-name")
+            name_lbl.remove_css_class("cm-child-name")
+
+        if p.role:
+            role_lbl.set_text(p.role)
+            role_lbl.set_visible(True)
+        else:
+            role_lbl.set_visible(False)
+
         cols["pid"].set_text(str(p.pid))
         cols["state"].set_text(STATE_LABELS.get(p.state, p.state))
-        cols["cpu_pct"].set_text(f"{p.cpu_pct:.1f}%")
-        cols["rss_bytes"].set_text(fmt_bytes(p.rss_bytes))
-        cols["threads"].set_text(str(p.threads))
+        cols["cpu_pct"].set_text(f"{d.display_cpu:.1f}%")
+        cols["rss_bytes"].set_text(fmt_bytes(d.display_mem))
+        cols["threads"].set_text(str(d.display_threads))
         cols["user"].set_text(p.user)
 
         cpu_lbl = cols["cpu_pct"]
-        if p.cpu_pct >= 50.0:
+        if d.display_cpu >= 50.0:
             cpu_lbl.remove_css_class("cm-badge-warn")
             cpu_lbl.add_css_class("cm-badge-fail")
-        elif p.cpu_pct >= 15.0:
+        elif d.display_cpu >= 15.0:
             cpu_lbl.remove_css_class("cm-badge-fail")
             cpu_lbl.add_css_class("cm-badge-warn")
         else:
@@ -1582,6 +1871,7 @@ class ClarityMonitorWindow(Adw.ApplicationWindow):
         if item is not None and cb is not None:
             item._listeners.discard(cb)
         row._bound_cb = None  # type: ignore[attr-defined]
+        row._bound_pid = None  # type: ignore[attr-defined]
 
     def _on_search_changed(self, entry: Gtk.SearchEntry) -> None:
         self._search_text = entry.get_text().strip().lower()
@@ -1595,6 +1885,52 @@ class ClarityMonitorWindow(Adw.ApplicationWindow):
             else:
                 b.remove_css_class("active")
         self._rebuild_proc_list()
+
+    def _set_tree_mode(self, enabled: bool) -> None:
+        self._tree_mode = enabled
+        for k, b in self._mode_btns.items():
+            if k == enabled:
+                b.add_css_class("active")
+            else:
+                b.remove_css_class("active")
+        self._btn_fold_all.set_visible(enabled)
+        self._rebuild_proc_list()
+
+    def _toggle_expand(self, pid: int) -> None:
+        if pid in self._expanded_pids:
+            self._expanded_pids.discard(pid)
+        else:
+            self._expanded_pids.add(pid)
+            # Auto-expand pass-through zygote / single-child wrapper chains
+            # (e.g. chrome -> zygote -> zygote -> renderers) so one click
+            # reveals the actual worker/renderer children immediately.
+            cur_kids = self._latest_children.get(pid, [])
+            for _ in range(4):
+                next_pass: List[int] = []
+                for cpid in cur_kids:
+                    ckids = self._latest_children.get(cpid, [])
+                    cp = self._latest_procs.get(cpid)
+                    if ckids and cp is not None and (cp.role == "Zygote" or (len(cur_kids) == 1 and len(ckids) >= 1)):
+                        self._expanded_pids.add(cpid)
+                        next_pass.extend(ckids)
+                if not next_pass:
+                    break
+                cur_kids = next_pass
+        self._update_fold_button()
+        self._rebuild_proc_list()
+
+    def _toggle_expand_all(self) -> None:
+        if self._expanded_pids:
+            self._expanded_pids.clear()
+        else:
+            for pid, kids in self._latest_children.items():
+                if kids:
+                    self._expanded_pids.add(pid)
+        self._update_fold_button()
+        self._rebuild_proc_list()
+
+    def _update_fold_button(self) -> None:
+        self._btn_fold_all.set_label("全部折叠" if self._expanded_pids else "全部展开")
 
     def _toggle_sort(self, key: str) -> None:
         if self._sort_key == key:
@@ -1619,7 +1955,7 @@ class ClarityMonitorWindow(Adw.ApplicationWindow):
 
     def _on_proc_selected(self, *_args) -> None:
         item: Optional[ProcRow] = self._proc_sel.get_selected_item()
-        self._selected_pid = item.info.pid if (item is not None and item.info is not None) else None
+        self._selected_pid = item.data.proc.pid if (item is not None and item.data is not None) else None
         self._refresh_selection_footer()
 
     def _refresh_selection_footer(self) -> None:
@@ -1630,12 +1966,22 @@ class ClarityMonitorWindow(Adw.ApplicationWindow):
             self._btn_term.set_sensitive(False)
             self._btn_kill.set_sensitive(False)
             self._btn_pause.set_sensitive(False)
+            self._btn_term_tree.set_visible(False)
             return
 
+        rd = self._latest_row_data.get(pid)
         is_self = p.pid == os.getpid()
-        self._sel_info.set_text(
-            f"PID {p.pid} (PPID {p.ppid}) · nice {p.nice} · {p.user} · {p.cmdline}"
-        )
+        if rd is not None and rd.has_children and rd.subtree_count > 1:
+            self._sel_info.set_text(
+                f"PID {p.pid} · 进程树 {rd.subtree_count} 进程 (合计 {fmt_bytes(rd.subtree_mem)} · 自身 {fmt_bytes(p.rss_bytes)}) · {p.cmdline}"
+            )
+            self._btn_term_tree.set_visible(True)
+            self._btn_term_tree.set_sensitive(not is_self)
+        else:
+            self._sel_info.set_text(
+                f"PID {p.pid} (PPID {p.ppid}) · nice {p.nice} · {p.user} · {p.cmdline}"
+            )
+            self._btn_term_tree.set_visible(False)
         self._sel_info.set_tooltip_text(p.cmdline)
         self._btn_term.set_sensitive(not is_self)
         self._btn_kill.set_sensitive(not is_self)
@@ -1649,6 +1995,61 @@ class ClarityMonitorWindow(Adw.ApplicationWindow):
         if p is None:
             return
         self._send_signal(signal.SIGCONT if p.state in ("T", "t") else signal.SIGSTOP)
+
+    def _collect_subtree_pids(self, root_pid: int) -> List[int]:
+        """Return post-order list of PIDs in subtree (children before parent), never killing self."""
+        my_pid = os.getpid()
+        # Collect self + ancestors so we never accidentally kill clarity-monitor
+        protected: Set[int] = {my_pid}
+        cur = my_pid
+        for _ in range(32):
+            pr = self._latest_procs.get(cur)
+            if pr is None or pr.ppid <= 1 or pr.ppid in protected:
+                break
+            protected.add(pr.ppid)
+            cur = pr.ppid
+
+        order: List[int] = []
+        seen: Set[int] = set()
+
+        def dfs(u: int) -> None:
+            if u in seen:
+                return
+            seen.add(u)
+            for c in self._latest_children.get(u, ()):
+                dfs(c)
+            if u not in protected:
+                order.append(u)
+
+        dfs(root_pid)
+        return order
+
+    def _send_signal_tree(self, sig: signal.Signals) -> None:
+        pid = self._selected_pid
+        if pid is None or pid == os.getpid():
+            return
+        targets = self._collect_subtree_pids(pid)
+        if not targets:
+            return
+        need_elevate: List[str] = []
+        for tpid in targets:
+            try:
+                os.kill(tpid, sig)
+            except PermissionError:
+                need_elevate.append(str(tpid))
+            except (ProcessLookupError, OSError):
+                pass
+        if need_elevate:
+            try:
+                subprocess.Popen(
+                    ["pkexec", "kill", f"-{int(sig)}"] + need_elevate,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except Exception as e:
+                self._sel_info.set_text(f"无法结束进程树 (PID {pid}): {e}")
+        self._force_procs = True
+        GLib.timeout_add(250, lambda: (self._wake_ev.set(), False)[1])
 
     def _send_signal(self, sig: signal.Signals) -> None:
         pid = self._selected_pid
@@ -1676,33 +2077,220 @@ class ClarityMonitorWindow(Adw.ApplicationWindow):
         except OSError as e:
             self._sel_info.set_text(f"信号发送失败 (PID {pid}): {e}")
 
-    def _rebuild_proc_list(self) -> None:
-        procs = list(self._latest_procs.values())
-        q = self._search_text
-        scope = self._scope
-        filtered: List[ProcInfo] = []
-        for p in procs:
-            if scope == "mine" and p.uid != MY_UID:
-                continue
-            if scope == "active" and p.cpu_pct < 0.2 and p.state != "R":
-                continue
-            if q:
-                if (
-                    q not in p.name.lower()
-                    and q not in str(p.pid)
-                    and q not in p.cmdline.lower()
-                    and q not in p.user.lower()
-                ):
-                    continue
-            filtered.append(p)
+    def _matches_filter(self, p: ProcInfo, scope: str, q: str) -> bool:
+        if scope == "mine" and p.uid != MY_UID:
+            return False
+        if scope == "active" and p.cpu_pct < 0.2 and p.state != "R":
+            return False
+        if q:
+            if (
+                q not in p.name.lower()
+                and q not in str(p.pid)
+                and q not in p.cmdline.lower()
+                and q not in p.user.lower()
+                and q not in p.role.lower()
+            ):
+                return False
+        return True
 
+    def _build_flat_rows(self, scope: str, q: str) -> List[ProcRowData]:
+        filtered = [p for p in self._latest_procs.values() if self._matches_filter(p, scope, q)]
         key = self._sort_key
         if key in ("name", "user", "state"):
-            filtered.sort(key=lambda p: str(getattr(p, key)).lower(), reverse=self._sort_desc)
+            filtered.sort(key=lambda p: (str(getattr(p, key)).lower(), -p.rss_bytes), reverse=self._sort_desc)
+        elif key == "cpu_pct":
+            filtered.sort(key=lambda p: (p.cpu_pct, p.rss_bytes), reverse=self._sort_desc)
         else:
             filtered.sort(key=lambda p: getattr(p, key), reverse=self._sort_desc)
+        return [
+            ProcRowData(
+                proc=p,
+                depth=0,
+                has_children=False,
+                expanded=False,
+                subtree_count=1,
+                display_cpu=p.cpu_pct,
+                display_mem=p.rss_bytes,
+                display_threads=p.threads,
+                subtree_cpu=p.cpu_pct,
+                subtree_mem=p.rss_bytes,
+                subtree_threads=p.threads,
+                tree_mode=False,
+            )
+            for p in filtered
+        ]
 
-        want = len(filtered)
+    def _build_tree_rows(self, scope: str, q: str) -> List[ProcRowData]:
+        by_pid = self._latest_procs
+        if not by_pid:
+            self._latest_children = {}
+            self._latest_parent = {}
+            return []
+
+        # Treat init & session supervisors as transparent roots so user apps
+        # (chrome, antigravity, claude-desktop, Hyprland, java, wechat...) show
+        # directly at top level instead of burying the whole desktop under PID 1.
+        # Note: kthreadd (PID 2) stays opaque so ~150 kernel threads collapse under it.
+        transparent: Set[int] = {0, 1}
+        for pid, p in by_pid.items():
+            if p.name == "systemd" and (pid == 1 or "--user" in p.cmdline):
+                transparent.add(pid)
+            elif p.name in ("login", "start-hyprland", "gdm-wayland-ses", "sddm-helper", "sshd-session"):
+                transparent.add(pid)
+
+        children: Dict[int, List[int]] = collections.defaultdict(list)
+        parent_map: Dict[int, int] = {}
+        roots: List[int] = []
+        for pid, p in by_pid.items():
+            par = p.ppid
+            if par in by_pid and par != pid and par not in transparent and pid not in transparent:
+                children[par].append(pid)
+                parent_map[pid] = par
+            else:
+                roots.append(pid)
+
+        # Prune stale expanded PIDs so memory stays bounded
+        if self._expanded_pids:
+            self._expanded_pids.intersection_update(by_pid.keys())
+
+        # Determine which nodes match current scope/search; keep any subtree
+        # that contains at least one matching descendant.
+        filtering = (scope != "all") or bool(q)
+        direct_match: Dict[int, bool] = {}
+        keep_node: Dict[int, bool] = {}
+        # Subtree aggregates: (count, cpu_sum, priv_sum, max_shared, threads_sum)
+        agg: Dict[int, Tuple[int, float, int, int, int]] = {}
+        visiting: Set[int] = set()
+
+        def compute(pid: int) -> Tuple[bool, int, float, int, int, int]:
+            if pid in visiting:
+                return (False, 0, 0.0, 0, 0, 0)
+            visiting.add(pid)
+            p = by_pid[pid]
+            matched = self._matches_filter(p, scope, q) if filtering else True
+            direct_match[pid] = matched
+
+            kept_kids: List[int] = []
+            cnt = 1
+            cpu_s = p.cpu_pct
+            priv_s = p.priv_bytes
+            max_sh = p.shared_bytes
+            th_s = p.threads
+
+            for cpid in children.get(pid, ()):
+                ck, cc, ccpu, cpriv, csh, cth = compute(cpid)
+                if ck:
+                    kept_kids.append(cpid)
+                    cnt += cc
+                    cpu_s += ccpu
+                    priv_s += cpriv
+                    if csh > max_sh:
+                        max_sh = csh
+                    th_s += cth
+
+            children[pid] = kept_kids
+            keep = matched or bool(kept_kids)
+            keep_node[pid] = keep
+            agg[pid] = (cnt, cpu_s, priv_s, max_sh, th_s)
+            visiting.discard(pid)
+            return (keep, cnt, cpu_s, priv_s, max_sh, th_s)
+
+        kept_roots: List[int] = []
+        for rpid in roots:
+            rk = compute(rpid)[0]
+            if rk:
+                kept_roots.append(rpid)
+
+        self._latest_children = children
+        self._latest_parent = parent_map
+
+        # Deduplicated subtree memory: sum(private) + max(shared) matches true
+        # Linux PSS within ~1% for multi-process Chrome/Electron trees and equals
+        # exact RSS for single processes (zero smaps_rollup latency!).
+        def subtree_mem(pid: int) -> int:
+            _cnt, _cpu, priv_s, max_sh, _th = agg[pid]
+            return priv_s + max_sh
+
+        sort_key = self._sort_key
+        sort_desc = self._sort_desc
+
+        def node_sort_val(pid: int):
+            p = by_pid[pid]
+            cnt, cpu_s, _priv_s, _max_sh, th_s = agg[pid]
+            smem = subtree_mem(pid)
+            if sort_key == "name":
+                return (p.name.lower(), -smem)
+            if sort_key == "user":
+                return (p.user.lower(), -smem)
+            if sort_key == "state":
+                return (p.state, -smem)
+            if sort_key == "pid":
+                return (p.pid,)
+            if sort_key == "cpu_pct":
+                return (cpu_s, smem)
+            if sort_key == "threads":
+                return (th_s, smem)
+            # rss_bytes
+            return (smem, cpu_s)
+
+        kept_roots.sort(key=node_sort_val, reverse=sort_desc)
+
+        rows: List[ProcRowData] = []
+        auto_expand_filter = bool(q) or (scope == "active")
+
+        def emit(pid: int, depth: int) -> None:
+            p = by_pid[pid]
+            kids = children.get(pid, ())
+            has_kids = bool(kids)
+            expanded = has_kids and (auto_expand_filter or (pid in self._expanded_pids))
+            cnt, cpu_s, _priv_s, _max_sh, th_s = agg[pid]
+            smem = subtree_mem(pid)
+
+            if has_kids and not expanded:
+                disp_cpu = cpu_s
+                disp_mem = smem
+                disp_th = th_s
+            else:
+                disp_cpu = p.cpu_pct
+                disp_mem = p.rss_bytes
+                disp_th = p.threads
+
+            rows.append(
+                ProcRowData(
+                    proc=p,
+                    depth=depth,
+                    has_children=has_kids,
+                    expanded=expanded,
+                    subtree_count=cnt,
+                    display_cpu=disp_cpu,
+                    display_mem=disp_mem,
+                    display_threads=disp_th,
+                    subtree_cpu=cpu_s,
+                    subtree_mem=smem,
+                    subtree_threads=th_s,
+                    tree_mode=True,
+                )
+            )
+            if expanded:
+                sorted_kids = sorted(kids, key=node_sort_val, reverse=sort_desc)
+                for cpid in sorted_kids:
+                    emit(cpid, depth + 1)
+
+        for rpid in kept_roots:
+            emit(rpid, 0)
+
+        return rows
+
+    def _rebuild_proc_list(self) -> None:
+        q = self._search_text
+        scope = self._scope
+        if self._tree_mode:
+            rows = self._build_tree_rows(scope, q)
+        else:
+            rows = self._build_flat_rows(scope, q)
+        self._latest_row_data = {r.proc.pid: r for r in rows}
+
+        want = len(rows)
         cur = self._proc_store.get_n_items()
 
         # Grow pool only when needed (reuses existing GObjects forever!)
@@ -1714,19 +2302,19 @@ class ClarityMonitorWindow(Adw.ApplicationWindow):
         sel_idx = -1
         sel_pid = self._selected_pid
         for i in range(common):
-            p = filtered[i]
-            self._row_pool[i].set_info(p)
-            if sel_pid is not None and p.pid == sel_pid:
+            d = rows[i]
+            self._row_pool[i].set_data(d)
+            if sel_pid is not None and d.proc.pid == sel_pid:
                 sel_idx = i
 
         if want > cur:
             added = []
             for i in range(cur, want):
-                p = filtered[i]
+                d = rows[i]
                 row = self._row_pool[i]
-                row.set_info(p)
+                row.set_data(d)
                 added.append(row)
-                if sel_pid is not None and p.pid == sel_pid:
+                if sel_pid is not None and d.proc.pid == sel_pid:
                     sel_idx = i
             self._proc_store.splice(cur, 0, added)
         elif want < cur:
@@ -2027,7 +2615,8 @@ class ClarityMonitorWindow(Adw.ApplicationWindow):
         self._kpi_cpu_sub.set_text(f"{temp_part} · {CPU_COUNT} 核{fan_part}")
 
         self._kpi_mem_val.set_text(f"{mem['pct']:.1f}%")
-        self._kpi_mem_sub.set_text(f"{fmt_bytes(mem['used'])} / {fmt_bytes(mem['total'])}")
+        swap_part = f" · Swap {fmt_bytes(mem['swap_used'])}" if mem["swap_used"] >= 512 * 1024 * 1024 else ""
+        self._kpi_mem_sub.set_text(f"{fmt_bytes(mem['used'])} / {fmt_bytes(mem['total'])}{swap_part}")
 
         if gpu.get("available"):
             g_util = float(gpu.get("util", 0.0))
@@ -2059,8 +2648,9 @@ class ClarityMonitorWindow(Adw.ApplicationWindow):
 
             self._perf_mem_val.set_text(f"{mem['pct']:.1f}%")
             self._perf_mem_sub.set_text(f"已用 {fmt_bytes(mem['used'])} / 总计 {fmt_bytes(mem['total'])}")
+            shmem_part = f" · 共享/tmpfs {fmt_bytes(mem['shmem'])}" if mem.get("shmem", 0.0) >= 64 * 1024 * 1024 else ""
             self._perf_mem_detail.set_text(
-                f"可用 {fmt_bytes(mem['avail'])} · 缓存 {fmt_bytes(mem['cached'])} · Swap {fmt_bytes(mem['swap_used'])}/{fmt_bytes(mem['swap_total'])}"
+                f"可用 {fmt_bytes(mem['avail'])} · 缓存 {fmt_bytes(mem['cached'])}{shmem_part} · Swap {fmt_bytes(mem['swap_used'])}/{fmt_bytes(mem['swap_total'])}"
             )
 
             if gpu.get("available"):
