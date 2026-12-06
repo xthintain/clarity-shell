@@ -34,6 +34,12 @@ from typing import Dict, List, Optional, Tuple
 
 # Keep RSS lean (~90-120 MiB vs 250+ MiB Vulkan/LLVM pipeline) while staying crisp
 os.environ.setdefault("GSK_RENDERER", "cairo")
+# Clarity Files syncs its theme directly from Clarity Shell's settings.json.
+# Disabling GTK4/Libadwaita portal settings probing eliminates a 25s circular
+# D-Bus deadlock when xdg-desktop-portal (OpenDirectory) activates
+# org.freedesktop.FileManager1 while waiting synchronously on its main loop.
+os.environ.setdefault("ADW_DISABLE_PORTAL", "1")
+os.environ.setdefault("GDK_DEBUG", "no-portals")
 
 import gi
 
@@ -2366,10 +2372,11 @@ class ClarityFilesApp(Adw.Application):
             self._service_hold = False
             self.release()
 
-    def _register_filemanager1(self) -> None:
+    def _register_filemanager1(self, conn: Optional[Gio.DBusConnection] = None) -> None:
         if self._fm_name_id:
             return
-        conn = self.get_dbus_connection()
+        if conn is None:
+            conn = self.get_dbus_connection()
         if conn is None:
             return
         try:
@@ -2395,6 +2402,18 @@ class ClarityFilesApp(Adw.Application):
         try:
             uris = list(parameters.unpack()[0]) if parameters else []
             paths = [p for p in (_uri_to_path(u) for u in uris) if p is not None]
+            if method_name not in ("ShowFolders", "ShowItems", "ShowItemProperties"):
+                invocation.return_dbus_error("org.freedesktop.DBus.Error.UnknownMethod", f"Unknown method: {method_name}")
+                return
+            # Reply to D-Bus (e.g. xdg-desktop-portal) immediately so callers
+            # never block while the GTK window constructs and scans directories.
+            invocation.return_value(None)
+            GLib.idle_add(self._handle_fm1_action, method_name, paths)
+        except Exception as e:
+            invocation.return_dbus_error("io.clarity.Files.Error", str(e))
+
+    def _handle_fm1_action(self, method_name: str, paths: List[Path]) -> bool:
+        try:
             if method_name == "ShowFolders":
                 target = paths[0] if paths else Path.home()
                 if target.is_file():
@@ -2403,19 +2422,28 @@ class ClarityFilesApp(Adw.Application):
                 win.navigate(target)
                 win.present()
             elif method_name == "ShowItems":
-                win = self._ensure_window()
+                first = paths[0] if paths else None
+                init_dir = (first.parent if (first and first.parent.is_dir()) else Path.home()) if first else None
+                win = self._ensure_window(initial_dir=init_dir)
                 if paths:
                     win.reveal_items(paths, show_properties=False)
                 win.present()
             elif method_name == "ShowItemProperties":
-                win = self._ensure_window()
+                first = paths[0] if paths else None
+                init_dir = (first.parent if (first and first.parent.is_dir()) else Path.home()) if first else None
+                win = self._ensure_window(initial_dir=init_dir)
                 if paths:
                     win.reveal_items(paths, show_properties=True)
                 win.present()
+        finally:
             self._release_service_hold()
-            invocation.return_value(None)
-        except Exception as e:
-            invocation.return_dbus_error("io.clarity.Files.Error", str(e))
+        return False
+
+    def do_dbus_register(self, connection: Gio.DBusConnection, object_path: str) -> bool:
+        ok = Adw.Application.do_dbus_register(self, connection, object_path)
+        if ok:
+            self._register_filemanager1(connection)
+        return ok
 
     def do_startup(self) -> None:
         Adw.Application.do_startup(self)

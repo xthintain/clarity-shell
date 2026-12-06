@@ -13,8 +13,8 @@ Item {
         id: sourceImage
         anchors.fill: parent
         source: root.source
-        sourceSize.width: 64
-        sourceSize.height: 64
+        sourceSize.width: Math.max(24, Math.ceil(root.width * 2))
+        sourceSize.height: Math.max(24, Math.ceil(root.height * 2))
         fillMode: Image.PreserveAspectFit
         visible: false
     }

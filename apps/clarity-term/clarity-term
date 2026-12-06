@@ -25,6 +25,12 @@ import sys
 from pathlib import Path
 from typing import Dict, List, Optional
 
+# Use Cairo renderer by default so a terminal window does not load the full
+# OpenGL/Vulkan/LLVM GPU driver stack (~100-150 MiB RSS savings per process).
+os.environ.setdefault("GSK_RENDERER", "cairo")
+os.environ.setdefault("ADW_DISABLE_PORTAL", "1")
+os.environ.setdefault("GDK_DEBUG", "no-portals")
+
 import gi
 
 gi.require_version("Gtk", "4.0")

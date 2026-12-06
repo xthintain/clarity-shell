@@ -37,6 +37,8 @@ import gi
 # shader compiler pipeline; Cairo SHM rendering slashes RSS by >60% and avoids
 # GPU wakeups on every refresh tick.
 os.environ.setdefault("GSK_RENDERER", "cairo")
+os.environ.setdefault("ADW_DISABLE_PORTAL", "1")
+os.environ.setdefault("GDK_DEBUG", "no-portals")
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")

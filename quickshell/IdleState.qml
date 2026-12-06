@@ -38,6 +38,7 @@ Item {
 
     property bool dimmed: false
     property int idleSeconds: 0
+    property double _idleSinceMs: 0
     // Brightness (percent) captured just before dimming, restored on wake.
     // We deliberately do NOT use `brightnessctl -s` / `-r`: the save slot is a
     // single global value, so a second dim cycle would overwrite the original
@@ -70,12 +71,19 @@ Item {
         // suspendEnabled policy setting.
         root.suspendTriggered = false;
         root.lastAction = "configure";
+        if (root.enabled && activityMonitor.isIdle) {
+            root._syncIdleSeconds();
+            root.evaluate();
+            root._scheduleNextStage();
+        }
         return root.snapshot();
     }
 
     function setSuspendOnAc(on) {
         root.suspendOnAc = on ? true : false;
         root.lastAction = "suspendOnAc:" + root.suspendOnAc;
+        if (root.enabled && activityMonitor.isIdle)
+            root._scheduleNextStage();
         return root.suspendOnAc;
     }
 
@@ -86,6 +94,11 @@ Item {
         else if (stage === "suspend") root.suspendEnabled = on;
         else return false;
         root.lastAction = "stage:" + stage + "=" + on;
+        if (root.enabled && activityMonitor.isIdle) {
+            root._syncIdleSeconds();
+            root.evaluate();
+            root._scheduleNextStage();
+        }
         return true;
     }
 
@@ -115,6 +128,54 @@ Item {
     // set after boot) never fired. One never-rebound monitor with timeout 1
     // gives us a plain "is the seat idle right now" flag; elapsed idle time is
     // counted here, which also makes runtime `configure` work instantly.
+    function _syncIdleSeconds() {
+        if (!activityMonitor.isIdle || root._idleSinceMs <= 0) {
+            root.idleSeconds = 0;
+            return 0;
+        }
+        var secs = Math.max(1, Math.floor((Date.now() - root._idleSinceMs) / 1000));
+        root.idleSeconds = secs;
+        return secs;
+    }
+
+    // Schedule a single wake-up for the next pending idle stage instead of
+    // ticking every 1s for 54 minutes (~3,270 -> ~4 wakeups per idle cycle).
+    function _scheduleNextStage() {
+        idleTick.stop();
+        if (!root.enabled || !activityMonitor.isIdle)
+            return;
+        var nowSec = root._syncIdleSeconds();
+        var nextSec = Infinity;
+        if (root.dimEnabled && root.dimTimeout > 0 && !root.dimmed)
+            nextSec = Math.min(nextSec, root.dimTimeout);
+        if (root.lockEnabled && root.lockTimeout > 0 && !LockState.locked)
+            nextSec = Math.min(nextSec, root.lockTimeout);
+        if (root.dpmsEnabled && root.dpmsTimeout > 0 && !root.dpmsOff)
+            nextSec = Math.min(nextSec, root.dpmsTimeout);
+        if (root.suspendEnabled && !root.suspendTriggered && root.suspendTimeout > 0)
+            nextSec = Math.min(nextSec, root.suspendTimeout);
+        if (!isFinite(nextSec))
+            return;
+        var deltaMs = Math.max(250, Math.min(3600000, Math.ceil((nextSec - nowSec) * 1000) + 50));
+        idleTick.interval = deltaMs;
+        idleTick.restart();
+    }
+
+    onEnabledChanged: {
+        if (root.enabled && activityMonitor.isIdle)
+            root._scheduleNextStage();
+        else
+            idleTick.stop();
+    }
+
+    Connections {
+        target: LockState
+        function onLockedChanged() {
+            if (root.enabled && activityMonitor.isIdle)
+                root._scheduleNextStage();
+        }
+    }
+
     IdleMonitor {
         id: activityMonitor
         enabled: root.enabled
@@ -123,10 +184,15 @@ Item {
 
         onIsIdleChanged: {
             if (isIdle) {
+                root._idleSinceMs = Date.now() - 1000;
                 root.idleSeconds = 1;
+                root.evaluate();
+                root._scheduleNextStage();
                 return;
             }
             // Activity: reset the counter and undo dim / dpms.
+            idleTick.stop();
+            root._idleSinceMs = 0;
             root.idleSeconds = 0;
             root.resumeHits += 1;
             root.wake();
@@ -136,11 +202,13 @@ Item {
     Timer {
         id: idleTick
         interval: 1000
-        repeat: true
-        running: root.enabled && activityMonitor.isIdle
+        repeat: false
         onTriggered: {
-            root.idleSeconds += 1;
+            if (!root.enabled || !activityMonitor.isIdle)
+                return;
+            root._syncIdleSeconds();
             root.evaluate();
+            root._scheduleNextStage();
         }
     }
 
@@ -194,6 +262,8 @@ Item {
 
     // ---- probing ------------------------------------------------------------
     function snapshot() {
+        if (activityMonitor.isIdle)
+            root._syncIdleSeconds();
         return JSON.stringify({
             enabled: root.enabled,
             dim: root.dimEnabled ? root.dimTimeout : 0,

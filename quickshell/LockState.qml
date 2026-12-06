@@ -138,6 +138,13 @@ Item {
         }
     }
 
+    Component.onDestruction: {
+        if (sleepInhibitor.running)
+            sleepInhibitor.running = false;
+        if (lockSignalWatcher.running)
+            lockSignalWatcher.running = false;
+    }
+
     function submit() {
         if (root.password.length === 0 || root.authenticating)
             return false;
@@ -271,9 +278,10 @@ Item {
         id: sleepInhibitor
         command: ["sh", "-c",
             "command -v systemd-inhibit >/dev/null 2>&1 || exit 127; "
-            + "exec systemd-inhibit --what=sleep --who=ClarityShell "
+            + "PDEATH=''; command -v setpriv >/dev/null 2>&1 && PDEATH='setpriv --pdeathsig TERM'; "
+            + "exec $PDEATH systemd-inhibit --what=sleep --who=ClarityShell "
             + "--why='Lock before sleep' --mode=delay "
-            + "sh -c 'trap \"exit 0\" TERM INT; while :; do sleep 3600 & wait $!; done'"]
+            + "sh -c 'trap \"exit 0\" TERM INT; exec sleep infinity'"]
         running: true
         onStarted: inhibitStableTimer.restart()
         onExited: function (code) {
@@ -317,10 +325,11 @@ Item {
         id: lockSignalWatcher
         command: ["sh", "-c",
             "command -v dbus-monitor >/dev/null 2>&1 || exit 127; "
+            + "PDEATH=''; command -v setpriv >/dev/null 2>&1 && PDEATH='setpriv --pdeathsig TERM'; "
             + "if command -v stdbuf >/dev/null 2>&1; then "
-            + "  exec stdbuf -oL dbus-monitor --system \"$@\"; "
+            + "  exec $PDEATH stdbuf -oL dbus-monitor --system \"$@\"; "
             + "else "
-            + "  exec dbus-monitor --system \"$@\"; "
+            + "  exec $PDEATH dbus-monitor --system \"$@\"; "
             + "fi",
             "_",
             "type='signal',interface='org.freedesktop.login1.Session',member='Lock'",

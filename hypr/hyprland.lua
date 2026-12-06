@@ -177,6 +177,11 @@ hl.config({
         key_press_enables_dpms = true,
         allow_session_lock_restore = true,
     },
+    render = {
+        -- Auto direct scanout for fullscreen games/video to bypass full GPU
+        -- compositing while keeping regular desktop windows composited.
+        direct_scanout = 2,
+    },
 })
 
 -- --- Animations (Apple-style Spring + Smooth Ease) --------------------------

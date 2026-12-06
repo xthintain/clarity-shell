@@ -730,10 +730,11 @@ Item {
         onTriggered: root.refreshMinimized()
     }
 
-    // Safety net poll in case a compositor event is missed.
+    // Safety net poll in case a compositor event is missed (all structural
+    // window events already trigger minRefreshTimer / settledRefreshTimer).
     Timer {
-        interval: 5000
-        running: true
+        interval: 30000
+        running: !LockState.locked
         repeat: true
         triggeredOnStart: true
         onTriggered: root.refreshMinimized()
@@ -871,14 +872,24 @@ Item {
         return null;
     }
 
+    // Cached O(1) lookups for running appId -> iconName / iconSource; cleared
+    // whenever DesktopEntries updates in refreshIcons().
+    property var _iconNameCache: ({})
+    property var _iconSourceCache: ({})
+
     function resolveIconNameForAppId(appId) {
         var raw = String(appId || "").trim();
         if (raw === "")
             return "";
+        var key = raw.toLowerCase();
+        if (root._iconNameCache[key] !== undefined)
+            return root._iconNameCache[key];
         var entry = root._desktopEntryFor(raw);
-        if (entry && entry.icon && String(entry.icon).trim() !== "")
-            return String(entry.icon).trim();
-        return raw;
+        var res = (entry && entry.icon && String(entry.icon).trim() !== "")
+            ? String(entry.icon).trim()
+            : raw;
+        root._iconNameCache[key] = res;
+        return res;
     }
 
     // Resolve a running appId to a real icon URL via Quickshell icon theme or
@@ -888,30 +899,40 @@ Item {
         if (raw === "")
             return "";
         var low = raw.toLowerCase();
+        if (root._iconSourceCache[low] !== undefined)
+            return root._iconSourceCache[low];
+        var res = "";
         var direct = Quickshell.iconPath(raw, true);
-        if (direct !== "")
-            return direct;
-        var directLow = Quickshell.iconPath(low, true);
-        if (directLow !== "")
-            return directLow;
-
-        var entry = root._desktopEntryFor(raw);
-        if (entry && entry.icon) {
-            var ep = Quickshell.iconPath(String(entry.icon), true);
-            if (ep !== "")
-                return ep;
+        if (direct !== "") {
+            res = direct;
+        } else {
+            var directLow = Quickshell.iconPath(low, true);
+            if (directLow !== "") {
+                res = directLow;
+            } else {
+                var entry = root._desktopEntryFor(raw);
+                if (entry && entry.icon) {
+                    var ep = Quickshell.iconPath(String(entry.icon), true);
+                    if (ep !== "")
+                        res = ep;
+                }
+                if (res === "") {
+                    var seg = root._lastDnsSegment(raw);
+                    if (seg !== "" && seg !== low) {
+                        var segPath = Quickshell.iconPath(seg, true);
+                        if (segPath !== "")
+                            res = segPath;
+                    }
+                }
+            }
         }
-
-        var seg = root._lastDnsSegment(raw);
-        if (seg !== "" && seg !== low) {
-            var segPath = Quickshell.iconPath(seg, true);
-            if (segPath !== "")
-                return segPath;
-        }
-        return "";
+        root._iconSourceCache[low] = res;
+        return res;
     }
 
     function refreshIcons() {
+        root._iconNameCache = ({});
+        root._iconSourceCache = ({});
         var pinnedChanged = false;
         var nextPinned = [];
         for (var i = 0; i < root.pinnedApps.length; i++) {

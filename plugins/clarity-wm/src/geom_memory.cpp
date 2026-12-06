@@ -3,14 +3,18 @@
 
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 namespace Clarity::GeomMemory {
 
@@ -81,8 +85,31 @@ namespace Clarity::GeomMemory {
             return false;
         }
 
-        void writeDisk() {
-            const auto path = stateFilePath();
+        std::mutex              g_writeMtx;
+        std::condition_variable g_writeCv;
+        std::thread             g_writeThread;
+        bool                    g_writerStop = false;
+        std::optional<std::pair<std::filesystem::path, std::string>> g_pendingWrite;
+
+        std::string serializeEntries() {
+            std::ostringstream out;
+            for (const auto& [cls, e] : g_entries) {
+                const auto safeCls = sanitizeField(cls);
+                const auto safeMon = sanitizeField(e.monitor);
+                if (safeCls.empty() || e.w < 120 || e.h < 80)
+                    continue;
+                out << safeCls << '\t' << e.w << '\t' << e.h << '\t';
+                if (e.x.has_value())
+                    out << *e.x;
+                out << '\t';
+                if (e.y.has_value())
+                    out << *e.y;
+                out << '\t' << safeMon << '\n';
+            }
+            return out.str();
+        }
+
+        void writePayloadSync(const std::filesystem::path& path, const std::string& payload) {
             if (path.empty())
                 return;
 
@@ -97,25 +124,59 @@ namespace Clarity::GeomMemory {
             if (!out.is_open())
                 return;
 
-            for (const auto& [cls, e] : g_entries) {
-                const auto safeCls = sanitizeField(cls);
-                const auto safeMon = sanitizeField(e.monitor);
-                if (safeCls.empty() || e.w < 120 || e.h < 80)
-                    continue;
-                out << safeCls << '\t' << e.w << '\t' << e.h << '\t';
-                if (e.x.has_value())
-                    out << *e.x;
-                out << '\t';
-                if (e.y.has_value())
-                    out << *e.y;
-                out << '\t' << safeMon << '\n';
-            }
+            out.write(payload.data(), static_cast<std::streamsize>(payload.size()));
             out.flush();
             out.close();
             if (!out)
                 return;
 
             std::filesystem::rename(tmp, path, ec);
+        }
+
+        void writerLoop() {
+            for (;;) {
+                std::pair<std::filesystem::path, std::string> job;
+                {
+                    std::unique_lock<std::mutex> lk(g_writeMtx);
+                    g_writeCv.wait(lk, []() { return g_writerStop || g_pendingWrite.has_value(); });
+                    if (!g_pendingWrite.has_value()) {
+                        if (g_writerStop)
+                            break;
+                        continue;
+                    }
+                    job = std::move(*g_pendingWrite);
+                    g_pendingWrite.reset();
+                }
+                writePayloadSync(job.first, job.second);
+            }
+        }
+
+        void writeDiskAsync() {
+            const auto path = stateFilePath();
+            if (path.empty())
+                return;
+            auto payload = serializeEntries();
+            {
+                std::lock_guard<std::mutex> lk(g_writeMtx);
+                g_pendingWrite = std::make_pair(path, std::move(payload));
+                if (!g_writeThread.joinable()) {
+                    g_writerStop  = false;
+                    g_writeThread = std::thread(writerLoop);
+                }
+            }
+            g_writeCv.notify_one();
+        }
+
+        void stopWriterSync() {
+            std::thread worker;
+            {
+                std::lock_guard<std::mutex> lk(g_writeMtx);
+                g_writerStop = true;
+                worker       = std::move(g_writeThread);
+            }
+            g_writeCv.notify_all();
+            if (worker.joinable())
+                worker.join();
         }
 
     } // namespace
@@ -198,7 +259,7 @@ namespace Clarity::GeomMemory {
 
         g_entries[cls] = std::move(next);
         if (flushToDisk)
-            writeDisk();
+            writeDiskAsync();
         return true;
     }
 
@@ -210,8 +271,19 @@ namespace Clarity::GeomMemory {
                     dirty = true;
             }
         }
-        if (dirty)
-            writeDisk();
+        if (dirty) {
+            const auto path = stateFilePath();
+            if (!path.empty()) {
+                auto payload = serializeEntries();
+                {
+                    std::lock_guard<std::mutex> lk(g_writeMtx);
+                    g_pendingWrite = std::make_pair(path, std::move(payload));
+                }
+            }
+        }
+        // Drain any pending write and join the worker thread safely before
+        // PLUGIN_EXIT returns and the .so is unloaded.
+        stopWriterSync();
     }
 
     bool applyOnOpen(const PHLWINDOW& win) {
