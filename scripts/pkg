@@ -1,0 +1,514 @@
+#!/usr/bin/env python3
+"""pkg — Unified Fedora dnf wrapper with automatic .deb & Arch .pkg.tar.* -> .rpm conversion.
+
+Uses mature packaging backends:
+  - fpm (Effing Package Management): native `-s deb -t rpm` and `-s pacman -t rpm`
+  - alien (optional fallback / `--backend alien` for `.deb` -> `.rpm`)
+  - dnf / dnf5 for installation, removal, upgrades, search, and repository management
+
+Usage:
+  pkg install <pkg|file.rpm|file.deb|file.pkg.tar.zst...> [dnf flags...]
+  pkg convert <file.deb|file.pkg.tar.*> [-o OUTPUT.rpm] [--keep-deps] [--backend fpm|alien]
+  pkg inspect <file.deb|file.pkg.tar.*|file.rpm>
+  pkg remove <pkg...>              (alias: rm, uninstall)
+  pkg upgrade [pkg...]             (alias: up, update)
+  pkg search <query...>            (alias: s)
+  pkg cache [list|clean]
+  pkg doctor
+  pkg <any dnf subcommand...>
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")) / "clarity" / "pkg-converted"
+
+ARCH_SUFFIXES = (
+    ".pkg.tar.zst",
+    ".pkg.tar.xz",
+    ".pkg.tar.gz",
+    ".pkg.tar.bz2",
+    ".pkg.tar.lz4",
+    ".pkg.tar",
+)
+
+ALIASES = {
+    "i": "install",
+    "add": "install",
+    "rm": "remove",
+    "del": "remove",
+    "uninstall": "remove",
+    "up": "upgrade",
+    "update": "upgrade",
+    "s": "search",
+    "localinstall": "install",
+}
+
+READONLY_DNF_CMDS = {
+    "search",
+    "info",
+    "list",
+    "repoquery",
+    "provides",
+    "whatprovides",
+    "check-update",
+    "check-upgrade",
+    "repolist",
+    "repoinfo",
+    "leaves",
+    "history",
+    "help",
+    "--help",
+    "-h",
+    "--version",
+}
+
+INSTALL_LIKE_CMDS = {"install", "reinstall", "upgrade", "downgrade"}
+
+
+def _color(code: str, text: str) -> str:
+    if sys.stdout.isatty() and not os.environ.get("NO_COLOR"):
+        return f"\033[{code}m{text}\033[0m"
+    return text
+
+
+def info(msg: str) -> None:
+    print(f"{_color('1;34', '[pkg]')} {msg}", flush=True)
+
+
+def ok(msg: str) -> None:
+    print(f"{_color('1;32', '[pkg]')} {msg}", flush=True)
+
+
+def warn(msg: str) -> None:
+    print(f"{_color('1;33', '[pkg]')} {msg}", file=sys.stderr, flush=True)
+
+
+def err(msg: str) -> None:
+    print(f"{_color('1;31', '[pkg]')} {msg}", file=sys.stderr, flush=True)
+
+
+def find_fpm() -> str | None:
+    found = shutil.which("fpm")
+    if found:
+        return found
+    home = Path.home()
+    candidates = [
+        home / ".local" / "bin" / "fpm",
+        home / "bin" / "fpm",
+    ]
+    gem_base = home / ".local" / "share" / "gem" / "ruby"
+    if gem_base.is_dir():
+        candidates.extend(sorted(gem_base.glob("*/bin/fpm"), reverse=True))
+    for p in candidates:
+        if p.is_file() and os.access(p, os.X_OK):
+            return str(p)
+    return None
+
+
+def find_dnf() -> str:
+    return shutil.which("dnf") or shutil.which("dnf5") or "dnf"
+
+
+def detect_foreign_pkg(arg: str) -> str | None:
+    """Return 'deb' or 'pacman' if `arg` is an existing local foreign package file."""
+    if not arg or arg.startswith("-"):
+        return None
+    p = Path(os.path.expanduser(arg))
+    if not p.is_file():
+        return None
+    low = p.name.lower()
+    if low.endswith(".deb"):
+        return "deb"
+    if any(low.endswith(suf) for suf in ARCH_SUFFIXES):
+        return "pacman"
+    return None
+
+
+def strip_pkg_suffix(name: str) -> str:
+    low = name.lower()
+    for suf in ARCH_SUFFIXES + (".deb", ".rpm"):
+        if low.endswith(suf) and len(name) > len(suf):
+            return name[: -len(suf)]
+    return name
+
+
+def cache_path_for(src: Path, keep_deps: bool, backend: str) -> Path:
+    st = src.stat()
+    key = hashlib.sha256(
+        f"{src.resolve()}:{st.st_size}:{st.st_mtime_ns}:{keep_deps}:{backend}".encode("utf-8")
+    ).hexdigest()[:10]
+    stem = strip_pkg_suffix(src.name)
+    safe = "".join(ch if ch.isalnum() or ch in "._+-" else "-" for ch in stem).strip("-._") or "package"
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    return CACHE_DIR / f"{safe}-{key}.rpm"
+
+
+def convert_with_fpm(src: Path, src_type: str, out_rpm: Path, keep_deps: bool) -> Path:
+    fpm_bin = find_fpm()
+    if not fpm_bin:
+        raise RuntimeError(
+            "未找到 fpm 二进制。请运行 Clarity install.sh 或执行：\n"
+            "  gem install --user-install --no-document --source https://mirrors.aliyun.com/rubygems/ fpm"
+        )
+    if not shutil.which("rpmbuild"):
+        raise RuntimeError("未找到 rpmbuild（rpm-build）。请先执行：sudo dnf install -y rpm-build")
+
+    out_rpm.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        fpm_bin,
+        "-s", src_type,
+        "-t", "rpm",
+        "-f",
+        "--no-rpm-auto-add-directories",
+        "--no-rpm-autoreqprov",
+        "--rpm-rpmbuild-define", "_build_id_links none",
+        "--rpm-rpmbuild-define", "debug_package %{nil}",
+        "-p", str(out_rpm),
+    ]
+    if not keep_deps:
+        cmd += ["--no-depends", "--no-auto-depends"]
+    cmd.append(str(src))
+
+    env = dict(os.environ)
+    extra_bins = [str(Path.home() / ".local" / "bin"), str(Path.home() / "bin")]
+    cur_path = env.get("PATH", "/usr/local/bin:/usr/bin:/bin")
+    env["PATH"] = ":".join(extra_bins) + ":" + cur_path
+
+    info(f"使用 fpm 转换 ({src_type} -> rpm): {src.name}")
+    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+    if proc.returncode != 0 or not out_rpm.is_file():
+        detail = (proc.stderr or proc.stdout or "").strip()
+        raise RuntimeError(f"fpm 转换失败（退出码 {proc.returncode}）：\n{detail}")
+    return out_rpm
+
+
+def convert_with_alien(src: Path, out_rpm: Path) -> Path:
+    alien_bin = shutil.which("alien")
+    if not alien_bin:
+        raise RuntimeError("未找到 alien。请先执行：sudo dnf install -y alien rpm-build")
+    if not shutil.which("rpmbuild"):
+        raise RuntimeError("未找到 rpmbuild（rpm-build）。请先执行：sudo dnf install -y rpm-build")
+
+    out_rpm.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dir = Path(tempfile.mkdtemp(prefix="clarity-alien-"))
+    try:
+        info(f"使用 alien 转换 (deb -> rpm): {src.name}")
+        cmd = [alien_bin, "--to-rpm", "--keep-version", str(src.resolve())]
+        if os.geteuid() != 0 and shutil.which("fakeroot"):
+            cmd = ["fakeroot", "--"] + cmd
+        proc = subprocess.run(cmd, cwd=str(tmp_dir), capture_output=True, text=True, check=False)
+        rpms = sorted(tmp_dir.glob("*.rpm"))
+        if proc.returncode != 0 or not rpms:
+            detail = (proc.stderr or proc.stdout or "").strip()
+            raise RuntimeError(f"alien 转换失败（退出码 {proc.returncode}）：\n{detail}")
+        shutil.move(str(rpms[0]), str(out_rpm))
+        return out_rpm
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def convert_package(
+    src_str: str,
+    out_path: str | None = None,
+    keep_deps: bool = False,
+    backend: str = "auto",
+) -> Path:
+    src = Path(os.path.expanduser(src_str)).resolve()
+    if not src.is_file():
+        raise RuntimeError(f"找不到包文件：{src_str}")
+
+    src_type = detect_foreign_pkg(str(src))
+    if src_type is None:
+        raise RuntimeError(
+            f"不支持的转换格式：{src.name}（仅支持 .deb 和 Arch .pkg.tar.zst/.xz/.gz/.bz2/.tar）"
+        )
+
+    chosen = backend.lower()
+    if chosen == "auto":
+        if find_fpm():
+            chosen = "fpm"
+        elif src_type == "deb" and shutil.which("alien"):
+            chosen = "alien"
+        else:
+            chosen = "fpm"
+
+    if chosen == "alien" and src_type != "deb":
+        raise RuntimeError("alien 仅支持 .deb 转换，Arch .pkg.tar.* 请使用 fpm 后端。")
+
+    dst = Path(os.path.expanduser(out_path)).resolve() if out_path else cache_path_for(src, keep_deps, chosen)
+    if out_path is None and dst.is_file() and dst.stat().st_size > 0:
+        info(f"复用已转换缓存：{dst}")
+        return dst
+
+    if chosen == "alien":
+        rpm_path = convert_with_alien(src, dst)
+    else:
+        try:
+            rpm_path = convert_with_fpm(src, src_type, dst, keep_deps)
+        except RuntimeError as fpm_exc:
+            if backend == "auto" and src_type == "deb" and shutil.which("alien"):
+                warn(f"fpm 转换失败，自动回退到 alien：{fpm_exc}")
+                rpm_path = convert_with_alien(src, dst)
+            else:
+                raise
+
+    ok(f"转换完成 -> {rpm_path}")
+    return rpm_path
+
+
+def cmd_convert(args: list[str]) -> int:
+    src = ""
+    out_path: str | None = None
+    keep_deps = False
+    backend = "auto"
+
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-o", "--output"):
+            if i + 1 >= len(args):
+                err(f"{a} 需要指定输出路径")
+                return 2
+            out_path = args[i + 1]
+            i += 2
+        elif a == "--keep-deps":
+            keep_deps = True
+            i += 1
+        elif a == "--backend":
+            if i + 1 >= len(args):
+                err("--backend 需要指定 fpm 或 alien")
+                return 2
+            backend = args[i + 1]
+            if backend not in ("auto", "fpm", "alien"):
+                err(f"不支持的后端：{backend}（可选 auto|fpm|alien）")
+                return 2
+            i += 2
+        elif a in ("-h", "--help"):
+            print("用法: pkg convert <file.deb|file.pkg.tar.zst> [-o OUTPUT.rpm] [--keep-deps] [--backend fpm|alien]")
+            return 0
+        elif a.startswith("-"):
+            err(f"未知选项：{a}")
+            return 2
+        else:
+            if src:
+                err("pkg convert 一次仅接受一个输入包文件")
+                return 2
+            src = a
+            i += 1
+
+    if not src:
+        err("请指定要转换的 .deb 或 Arch .pkg.tar.* 文件")
+        return 2
+
+    try:
+        rpm_path = convert_package(src, out_path=out_path, keep_deps=keep_deps, backend=backend)
+        print(str(rpm_path))
+        return 0
+    except RuntimeError as exc:
+        err(str(exc))
+        return 1
+
+
+def cmd_inspect(args: list[str]) -> int:
+    if not args or args[0] in ("-h", "--help"):
+        print("用法: pkg inspect <file.deb|file.pkg.tar.*|file.rpm>")
+        return 0
+    src = Path(os.path.expanduser(args[0])).resolve()
+    if not src.is_file():
+        err(f"找不到文件：{args[0]}")
+        return 1
+    low = src.name.lower()
+    if low.endswith(".rpm"):
+        return subprocess.run(["rpm", "-qip", str(src)], check=False).returncode
+    if low.endswith(".deb"):
+        if shutil.which("dpkg-deb"):
+            rc = subprocess.run(["dpkg-deb", "-I", str(src)], check=False).returncode
+            if rc == 0:
+                print("\n--- Files (first 30) ---")
+                p = subprocess.run(["dpkg-deb", "-c", str(src)], capture_output=True, text=True, check=False)
+                for ln in (p.stdout or "").splitlines()[:30]:
+                    print(ln)
+            return rc
+        err("未找到 dpkg-deb")
+        return 1
+    if any(low.endswith(suf) for suf in ARCH_SUFFIXES):
+        extractor = shutil.which("bsdtar") or shutil.which("tar")
+        if not extractor:
+            err("未找到 bsdtar 或 tar")
+            return 1
+        print("=== .PKGINFO ===")
+        subprocess.run([extractor, "-xOf", str(src), ".PKGINFO"], check=False)
+        print("\n=== Files (first 30) ===")
+        p = subprocess.run([extractor, "-tf", str(src)], capture_output=True, text=True, check=False)
+        files = [ln for ln in (p.stdout or "").splitlines() if not ln.startswith(".")]
+        for ln in files[:30]:
+            print(ln)
+        if len(files) > 30:
+            print(f"... 共 {len(files)} 个条目")
+        return 0
+    err(f"不支持查看的包格式：{src.name}")
+    return 1
+
+
+def cmd_cache(args: list[str]) -> int:
+    sub = args[0] if args else "list"
+    if sub == "clean":
+        if CACHE_DIR.is_dir():
+            count = len(list(CACHE_DIR.glob("*.rpm")))
+            shutil.rmtree(CACHE_DIR, ignore_errors=True)
+            ok(f"已清理 {count} 个已转换的 RPM 缓存（{CACHE_DIR}）")
+        else:
+            info("缓存目录为空")
+        return 0
+    if sub == "list":
+        if not CACHE_DIR.is_dir():
+            info(f"暂无转换缓存（{CACHE_DIR}）")
+            return 0
+        rpms = sorted(CACHE_DIR.glob("*.rpm"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if not rpms:
+            info(f"暂无转换缓存（{CACHE_DIR}）")
+            return 0
+        for p in rpms:
+            sz_k = max(1, p.stat().st_size // 1024)
+            print(f"  {sz_k:>8} KiB  {p}")
+        return 0
+    err(f"未知 cache 子命令：{sub}（可选 list|clean）")
+    return 2
+
+
+def cmd_doctor() -> int:
+    print("Clarity pkg 工具链体检：")
+    tools = [
+        ("dnf", find_dnf(), True, "Fedora 主包管理器"),
+        ("fpm", find_fpm(), True, "deb / Arch(.pkg.tar.zst) -> rpm 转换引擎"),
+        ("rpmbuild", shutil.which("rpmbuild"), True, "RPM 构建后端 (rpm-build)"),
+        ("alien", shutil.which("alien"), False, "deb -> rpm 备选后端"),
+        ("dpkg-deb", shutil.which("dpkg-deb"), False, "Debian .deb 解析/查看"),
+        ("bsdtar", shutil.which("bsdtar"), False, "Arch .pkg.tar.zst 解析/解压"),
+        ("zstd", shutil.which("zstd"), True, "Zstandard 解压支持"),
+        ("fakeroot", shutil.which("fakeroot"), False, "alien 非 root 打包支持"),
+    ]
+    missing_req = False
+    for name, path, required, desc in tools:
+        if path:
+            print(f"  {_color('1;32', '[OK]')}   {name:<10} -> {path}  ({desc})")
+        elif required:
+            missing_req = True
+            print(f"  {_color('1;31', '[MISS]')} {name:<10} -> 未安装（必需：{desc}）")
+        else:
+            print(f"  {_color('1;33', '[OPT]')}  {name:<10} -> 未安装（可选：{desc}）")
+    if missing_req:
+        warn("缺少必需组件，可重新运行 Clarity install.sh 自动补齐。")
+        return 1
+    ok("所有必需组件就绪，可直接用 `pkg install <file.deb|file.pkg.tar.zst|repo-pkg>`。")
+    return 0
+
+
+def print_help() -> None:
+    print(
+        """pkg — Clarity 统一包管理命令（封装 dnf + fpm/alien，支持 .deb 与 Arch .pkg.tar.* 自动转 RPM）
+
+常用命令:
+  pkg install <包名|*.rpm|*.deb|*.pkg.tar.zst...> [dnf参数]   安装软件（自动转换 .deb / Arch 包）
+  pkg convert <*.deb|*.pkg.tar.*> [-o out.rpm] [--keep-deps]  仅转换为 .rpm，不安装
+  pkg inspect <*.deb|*.pkg.tar.*|*.rpm>                       查看包元数据与文件清单
+  pkg remove <包名...>          (别名: rm, uninstall)         卸载软件
+  pkg upgrade [包名...]         (别名: up, update)            升级软件
+  pkg search <关键词>           (别名: s)                     搜索仓库软件
+  pkg list / info / autoremove / clean / history ...          透传任意 dnf 命令
+  pkg cache [list|clean]                                      查看或清理转换后的 RPM 缓存
+  pkg doctor                                                  检查 dnf / fpm / alien / rpmbuild 状态
+
+pkg 专属安装选项（仅影响 .deb / Arch 转换）:
+  --keep-deps            保留原包的依赖声明（默认忽略跨发行版依赖名冲突）
+  --backend fpm|alien    指定转换后端（默认 auto：优先 fpm，.deb 失败时回退 alien）
+"""
+    )
+
+
+def run_dnf(dnf_args: list[str], needs_root: bool) -> int:
+    dnf_bin = find_dnf()
+    cmd = [dnf_bin] + dnf_args
+    if needs_root and os.geteuid() != 0:
+        sudo = shutil.which("sudo")
+        if sudo:
+            cmd = [sudo] + cmd
+    return subprocess.run(cmd, check=False).returncode
+
+
+def main(argv: list[str]) -> int:
+    if not argv or argv[0] in ("help", "-h", "--help"):
+        print_help()
+        return 0
+
+    raw_cmd = argv[0]
+    cmd = ALIASES.get(raw_cmd, raw_cmd)
+    rest = argv[1:]
+
+    if cmd == "convert":
+        return cmd_convert(rest)
+    if cmd == "inspect":
+        return cmd_inspect(rest)
+    if cmd == "cache":
+        return cmd_cache(rest)
+    if cmd == "doctor":
+        return cmd_doctor()
+
+    # Extract pkg-only flags and auto-convert any local .deb / Arch .pkg.tar.* arguments
+    if cmd in INSTALL_LIKE_CMDS:
+        keep_deps = False
+        backend = "auto"
+        converted_any = False
+        forwarded: list[str] = []
+        i = 0
+        while i < len(rest):
+            a = rest[i]
+            if a == "--keep-deps":
+                keep_deps = True
+                i += 1
+                continue
+            if a == "--backend":
+                if i + 1 >= len(rest):
+                    err("--backend 需要指定 fpm 或 alien")
+                    return 2
+                backend = rest[i + 1]
+                i += 2
+                continue
+            foreign = detect_foreign_pkg(a)
+            if foreign:
+                try:
+                    rpm_path = convert_package(a, keep_deps=keep_deps, backend=backend)
+                except RuntimeError as exc:
+                    err(str(exc))
+                    return 1
+                forwarded.append(str(rpm_path))
+                converted_any = True
+            else:
+                forwarded.append(a)
+            i += 1
+
+        if converted_any and "--nogpgcheck" not in forwarded and "--gpgcheck" not in forwarded:
+            forwarded.insert(0, "--nogpgcheck")
+        return run_dnf([cmd] + forwarded, needs_root=True)
+
+    # Generic dnf passthrough with smart sudo detection
+    if cmd in READONLY_DNF_CMDS:
+        needs_root = False
+    elif cmd == "group" and rest and rest[0] in ("list", "info"):
+        needs_root = False
+    else:
+        needs_root = True
+    return run_dnf([cmd] + rest, needs_root=needs_root)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

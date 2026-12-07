@@ -411,6 +411,7 @@ fedora_packages() {
         pixman-devel libdrm-devel pango-devel libinput-devel systemd-devel
         wayland-devel libxkbcommon-devel
         xdg-desktop-portal-hyprland xdg-utils
+        rpm-build alien bsdtar dpkg fakeroot ruby ruby-devel zstd
     )
     printf '%s\n' "${pkgs[@]}"
 }
@@ -725,6 +726,58 @@ install_deps_fedora() {
     fi
     if [[ "$WITH_KEYD" == "true" ]]; then
         warn "keyd is not packaged in Fedora; skipping its optional configs."
+    fi
+    install_fpm_gem
+}
+
+find_installed_fpm() {
+    local cand
+    for cand in "$HOME/.local/bin/fpm" "$HOME/bin/fpm" "$HOME"/.local/share/gem/ruby/*/bin/fpm; do
+        if [[ -x "$cand" ]]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    command -v fpm 2>/dev/null || return 1
+}
+
+install_fpm_gem() {
+    local existing
+    existing="$(find_installed_fpm || true)"
+    if [[ -n "$existing" ]]; then
+        log "fpm already installed: $existing"
+        return 0
+    fi
+    if ! command -v gem >/dev/null 2>&1; then
+        warn "gem not found; skipping fpm installation (pkg will fall back to alien for .deb)."
+        return 0
+    fi
+    if [[ "$DRY_RUN" == "true" ]]; then
+        printf '  [dry-run] gem install --user-install --no-document fpm (via Chinese RubyGems mirror)\n'
+        return 0
+    fi
+
+    local gem_mirrors=(
+        "https://mirrors.aliyun.com/rubygems/"
+        "https://mirrors.tuna.tsinghua.edu.cn/rubygems/"
+        "https://gems.ruby-china.com/"
+    )
+    local gm installed="false"
+    if [[ "$MIRROR_MODE" != "official" ]]; then
+        for gm in "${gem_mirrors[@]}"; do
+            if have_curl && ! probe_url "${gm}specs.4.8.gz"; then
+                continue
+            fi
+            log "Installing fpm via Chinese RubyGems mirror: $gm"
+            if gem install --user-install --no-document --clear-sources --source "$gm" fpm; then
+                installed="true"
+                break
+            fi
+        done
+    fi
+    if [[ "$installed" != "true" ]]; then
+        log "Installing fpm from default RubyGems source."
+        gem install --user-install --no-document fpm || warn "fpm installation failed; pkg will fall back to alien for .deb."
     fi
 }
 
@@ -1121,6 +1174,19 @@ deploy_autostart_manager() {
         log "Installing clarity-session.target to $unit_dir/clarity-session.target"
         run mkdir -p "$unit_dir"
         run install -Dm644 "$target_src" "$unit_dir/clarity-session.target"
+    fi
+}
+
+deploy_pkg_manager() {
+    local pkg_src="$SCRIPT_DIR/scripts/pkg"
+    [[ -f "$pkg_src" ]] || return
+    log "Installing Clarity pkg (dnf + deb/Arch converter wrapper) to $HOME/.local/bin/pkg"
+    run mkdir -p "$HOME/.local/bin"
+    run install -Dm755 "$pkg_src" "$HOME/.local/bin/pkg"
+    local fpm_bin
+    fpm_bin="$(find_installed_fpm || true)"
+    if [[ -n "$fpm_bin" && "$fpm_bin" != "$HOME/.local/bin/fpm" ]]; then
+        run ln -sfn "$fpm_bin" "$HOME/.local/bin/fpm"
     fi
 }
 
@@ -1970,6 +2036,7 @@ main() {
     deploy_desktop_helper
     deploy_clarity_settings
     deploy_autostart_manager
+    deploy_pkg_manager
     if [[ "$USER_ONLY" != "true" ]]; then
         resolve_live_hyprland_env
         deploy_keyd

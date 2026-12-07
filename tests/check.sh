@@ -76,6 +76,7 @@ if python3 -m py_compile "$ROOT/apps/clarity-network/clarity-network" 2>/dev/nul
 if python3 -m py_compile "$ROOT/apps/clarity-settings/clarity-settings" 2>/dev/null; then pass "clarity-settings (python3 py_compile)"; else fail "clarity-settings syntax"; fi
 if python3 -m py_compile "$ROOT/scripts/clarity-desktop-helper" 2>/dev/null; then pass "clarity-desktop-helper (python3 py_compile)"; else fail "clarity-desktop-helper syntax"; fi
 if python3 -m py_compile "$ROOT/scripts/clarity-autostart-helper" 2>/dev/null; then pass "clarity-autostart-helper (python3 py_compile)"; else fail "clarity-autostart-helper syntax"; fi
+if python3 -m py_compile "$ROOT/scripts/pkg" 2>/dev/null; then pass "pkg (python3 py_compile)"; else fail "pkg syntax"; fi
 if [[ -f "$ROOT/system/clarity-session.target" ]]; then pass "clarity-session.target present"; else fail "missing system/clarity-session.target"; fi
 if [[ -f "$ROOT/hyprpm.toml" && -f "$ROOT/plugins/clarity-wm/Makefile" ]]; then
     pass "clarity-wm hyprpm manifest & plugin Makefile present"
@@ -705,6 +706,54 @@ then
     pass "clarity-desktop-helper: inspects, extracts app.asar logo, installs and removes .tar.gz app"
 else
     fail "clarity-desktop-helper: inspects, extracts app.asar logo, installs and removes .tar.gz app"
+fi
+
+# 6m. pkg: converts real .deb and Arch .pkg.tar.zst into valid .rpm via fpm
+if command -v rpmbuild >/dev/null 2>&1 && { command -v fpm >/dev/null 2>&1 || [[ -x "$HOME/bin/fpm" ]] || [[ -x "$HOME/.local/bin/fpm" ]]; }; then
+    if python3 - "$ROOT/scripts/pkg" "$UT_DIR/pkg-ut" <<'PYEOF'
+import os, shutil, subprocess, sys
+from pathlib import Path
+
+pkg_bin, base = Path(sys.argv[1]), Path(sys.argv[2])
+src_dir = base / "src" / "usr" / "bin"
+out_dir = base / "out"
+src_dir.mkdir(parents=True, exist_ok=True)
+out_dir.mkdir(parents=True, exist_ok=True)
+
+demo = src_dir / "clarity-pkg-ut-bin"
+demo.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+demo.chmod(0o755)
+
+env = {
+    **os.environ,
+    "PATH": f"{Path.home() / '.local' / 'bin'}:{Path.home() / 'bin'}:{os.environ.get('PATH', '')}",
+    "XDG_CACHE_HOME": str(base / "cache"),
+}
+fpm = shutil.which("fpm", path=env["PATH"])
+assert fpm, "fpm not found on PATH"
+
+deb_in = base / "demo_1.0.0_amd64.deb"
+arch_in = base / "demo-1.0.0-1-x86_64.pkg.tar.zst"
+subprocess.run([fpm, "-s", "dir", "-t", "deb", "-n", "clarity-pkg-ut", "-v", "1.0.0", "-a", "x86_64", "-C", str(base / "src"), "-p", str(deb_in), "usr/bin/clarity-pkg-ut-bin"], env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+subprocess.run([fpm, "-s", "dir", "-t", "pacman", "-n", "clarity-pkg-ut", "-v", "1.0.0", "-a", "x86_64", "--pacman-compression", "zstd", "-C", str(base / "src"), "-p", str(arch_in), "usr/bin/clarity-pkg-ut-bin"], env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+rpm_from_deb = out_dir / "from-deb.rpm"
+rpm_from_arch = out_dir / "from-arch.rpm"
+subprocess.run([sys.executable, str(pkg_bin), "convert", str(deb_in), "-o", str(rpm_from_deb)], env=env, check=True, stdout=subprocess.DEVNULL)
+subprocess.run([sys.executable, str(pkg_bin), "convert", str(arch_in), "-o", str(rpm_from_arch)], env=env, check=True, stdout=subprocess.DEVNULL)
+
+for r in (rpm_from_deb, rpm_from_arch):
+    assert r.is_file() and r.stat().st_size > 0, r
+    ql = subprocess.run(["rpm", "-qlp", str(r)], capture_output=True, text=True, check=True).stdout
+    assert "/usr/bin/clarity-pkg-ut-bin" in ql, ql
+PYEOF
+    then
+        pass "pkg: converts .deb and Arch .pkg.tar.zst to valid .rpm via fpm"
+    else
+        fail "pkg: converts .deb and Arch .pkg.tar.zst to valid .rpm via fpm"
+    fi
+else
+    skip "pkg conversion test (fpm or rpmbuild not installed)"
 fi
 
 echo
