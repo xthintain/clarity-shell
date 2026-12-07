@@ -21,6 +21,7 @@ import json
 import os
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -200,9 +201,59 @@ def get_child_cwd(pid: int) -> Optional[str]:
         return None
 
 
+_LOCAL_HOSTS = {
+    "localhost",
+    "localhost.localdomain",
+    socket.gethostname().lower(),
+    socket.gethostname().split(".", 1)[0].lower(),
+}
+
+
+def has_ssh_descendant(pid: int, max_depth: int = 4) -> bool:
+    """Check whether `pid` or a shallow descendant is an active ssh/mosh client."""
+    if pid <= 0:
+        return False
+    queue: List[tuple[int, int]] = [(pid, 0)]
+    seen = {pid}
+    while queue:
+        cur, depth = queue.pop(0)
+        try:
+            comm = Path(f"/proc/{cur}/comm").read_text("utf-8", errors="ignore").strip().lower()
+            if comm in {"ssh", "slogin", "mosh-client"}:
+                return True
+        except OSError:
+            continue
+        if depth >= max_depth:
+            continue
+        task_dir = Path(f"/proc/{cur}/task")
+        try:
+            for tid in task_dir.iterdir():
+                cfile = tid / "children"
+                try:
+                    raw = cfile.read_text("utf-8", errors="ignore").strip()
+                except OSError:
+                    continue
+                for tok in raw.split():
+                    if tok.isdigit():
+                        cpid = int(tok)
+                        if cpid not in seen:
+                            seen.add(cpid)
+                            queue.append((cpid, depth + 1))
+        except OSError:
+            continue
+    return False
+
+
 def is_ssh_title(title: str) -> bool:
     t = title.strip().lower()
-    return t.startswith("ssh ") or t == "ssh" or ("@" in t and ":" in t)
+    if t == "ssh" or t.startswith("ssh "):
+        return True
+    if "@" in t and ":" in t:
+        after_at = t.split("@", 1)[1]
+        host = after_at.split(":", 1)[0].strip()
+        if host and " " not in host and host not in _LOCAL_HOSTS:
+            return True
+    return False
 
 
 class TerminalTab:
@@ -924,7 +975,10 @@ class ClarityTermWindow(Adw.ApplicationWindow):
         active_title = self.active_tab.title if self.active_tab else "~"
         self.title_label.set_text(active_title)
         self.set_title(active_title)
-        self.ssh_badge.set_visible(is_ssh_title(active_title))
+        is_ssh = False
+        if self.active_tab is not None:
+            is_ssh = has_ssh_descendant(self.active_tab.child_pid) or is_ssh_title(active_title)
+        self.ssh_badge.set_visible(is_ssh)
 
     def open_new_window(self, cwd: str) -> None:
         subprocess.Popen(
