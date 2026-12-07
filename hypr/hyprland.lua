@@ -603,8 +603,8 @@ hl.bind("XF86Launch2",     hl.dsp.exec_cmd("qs -c clarity-shell ipc call power t
 hl.bind("XF86Launch3",     hl.dsp.exec_cmd("qs -c clarity-shell ipc call power toggle"),    { description = "Power panel" })
 hl.bind("XF86Favorites",   hl.dsp.exec_cmd("qs -c clarity-shell ipc call power toggle"),    { description = "Power panel" })
 hl.bind("XF86Search",      hl.dsp.exec_cmd("qs -c clarity-shell ipc call launcher toggle"), { description = "Clarity Spotlight launcher" })
-hl.bind("XF86Explorer",    hl.dsp.exec_cmd("qs -c clarity-shell ipc call finder toggle"),   { description = "Clarity Finder" })
-hl.bind("XF86MyComputer",  hl.dsp.exec_cmd("qs -c clarity-shell ipc call finder toggle"),   { description = "Clarity Finder" })
+hl.bind("XF86Explorer",    hl.dsp.exec_cmd(files),                                        { description = "Clarity Files" })
+hl.bind("XF86MyComputer",  hl.dsp.exec_cmd(files),                                        { description = "Clarity Files" })
 hl.bind("XF86Calculator",  hl.dsp.exec_cmd(
     "sh -c 'for c in gnome-calculator kcalc qalculate-gtk galculator speedcrunch; do "
     .. "if command -v \"$c\" >/dev/null 2>&1; then exec \"$c\"; fi; done; "

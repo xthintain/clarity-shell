@@ -184,6 +184,16 @@ Item {
         return src;
     }
 
+    property bool _pinsMigrated: false
+
+    function _defaultPinnedByName(name) {
+        for (var i = 0; i < root.defaultPinnedApps.length; i++) {
+            if (root.defaultPinnedApps[i].name === name)
+                return root.defaultPinnedApps[i];
+        }
+        return null;
+    }
+
     function _pinnedEntryFromStored(e) {
         if (!e || typeof e !== "object")
             return null;
@@ -191,6 +201,28 @@ Item {
         var name = String(e.name || appId);
         if (name === "" && appId === "")
             return null;
+        var cmd = String(e.cmd || appId);
+        // Migrate legacy built-in pins saved before Clarity Files/Terminal
+        // replaced thunar/kitty, while preserving user-pinned apps untouched.
+        if (appId === "") {
+            var migratedDef = null;
+            if (name === "Files" && cmd === "thunar")
+                migratedDef = root._defaultPinnedByName("Files");
+            else if (name === "Terminal" && cmd === "kitty")
+                migratedDef = root._defaultPinnedByName("Terminal");
+            if (migratedDef) {
+                root._pinsMigrated = true;
+                return {
+                    name: migratedDef.name,
+                    cmd: migratedDef.cmd,
+                    icon: migratedDef.icon,
+                    iconSource: root._resolvePinnedIconSource(migratedDef.icon, "", ""),
+                    match: migratedDef.match.slice(),
+                    appId: "",
+                    pinned: true
+                };
+            }
+        }
         var iconName = String(e.icon || "");
         if (iconName === "" && appId !== "")
             iconName = root.resolveIconNameForAppId(appId);
@@ -198,7 +230,7 @@ Item {
             iconName = appId || name;
         return {
             name: name,
-            cmd: String(e.cmd || appId),
+            cmd: cmd,
             icon: iconName,
             iconSource: root._resolvePinnedIconSource(iconName, appId, e.iconSource),
             match: (e.match && e.match.length) ? e.match : [appId || name],
@@ -208,6 +240,7 @@ Item {
     }
 
     function _buildPinned() {
+        root._pinsMigrated = false;
         var stored = String(ShellState.pinnedDockApps || "").trim();
         if (stored === "")
             return root.defaultPinnedApps;
@@ -226,6 +259,10 @@ Item {
 
     function _loadPinned() {
         root.pinnedApps = root._buildPinned();
+        if (root._pinsMigrated) {
+            root._pinsMigrated = false;
+            root._persistPinned();
+        }
         root.refreshDynamicApps();
     }
 
@@ -404,7 +441,15 @@ Item {
             if (!root._isSafeExecToken(parts[i]))
                 return false;
         }
-        Quickshell.execDetached(parts);
+        var home = String(Quickshell.env("HOME") || "");
+        var curPath = String(Quickshell.env("PATH") || "/usr/local/bin:/usr/bin:/bin");
+        var localBin = home !== "" ? (home + "/.local/bin") : "";
+        if (localBin !== "" && parts[0].indexOf("/") === -1
+                && (":" + curPath + ":").indexOf(":" + localBin + ":") === -1) {
+            Quickshell.execDetached(["env", "PATH=" + localBin + ":" + curPath].concat(parts));
+        } else {
+            Quickshell.execDetached(parts);
+        }
         return true;
     }
 
