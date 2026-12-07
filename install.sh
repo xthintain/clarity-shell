@@ -388,7 +388,7 @@ arch_packages() {
         pam
         cmake ninja meson cpio pkgconf git gcc make
         pixman libdrm pango libinput systemd-libs wayland libxkbcommon
-        xdg-desktop-portal-hyprland
+        xdg-desktop-portal-hyprland xdg-utils
     )
     [[ "$WITH_KEYD" == "true" ]] && pkgs+=(keyd)
     printf '%s\n' "${pkgs[@]}"
@@ -410,7 +410,7 @@ fedora_packages() {
         cmake ninja-build meson cpio pkgconf-pkg-config git gcc-c++ make
         pixman-devel libdrm-devel pango-devel libinput-devel systemd-devel
         wayland-devel libxkbcommon-devel
-        xdg-desktop-portal-hyprland
+        xdg-desktop-portal-hyprland xdg-utils
     )
     printf '%s\n' "${pkgs[@]}"
 }
@@ -893,20 +893,29 @@ deploy_clarity_files() {
     local bin_src="$SCRIPT_DIR/apps/clarity-files/clarity-files"
     local desk_src="$SCRIPT_DIR/apps/clarity-files/io.clarity.Files.desktop"
     local icon_src="$SCRIPT_DIR/apps/clarity-files/io.clarity.Files.svg"
-    local dbus_dir="$HOME/.local/share/dbus-1/services"
-    local dbus_svc="$dbus_dir/org.freedesktop.FileManager1.service"
+    local bin_dst="$HOME/.local/bin/clarity-files"
+    local desk_dst="$HOME/.local/share/applications/io.clarity.Files.desktop"
     [[ -f "$bin_src" ]] || return
-    log "Installing Clarity Files to $HOME/.local/bin/clarity-files"
+    log "Installing Clarity Files to $bin_dst"
     run mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications" \
-        "$HOME/.local/share/icons/hicolor/scalable/apps" "$dbus_dir"
-    run install -Dm755 "$bin_src" "$HOME/.local/bin/clarity-files"
+        "$HOME/.local/share/icons/hicolor/scalable/apps"
+    run install -Dm755 "$bin_src" "$bin_dst"
     if [[ -f "$desk_src" ]]; then
-        run install -Dm644 "$desk_src" "$HOME/.local/share/applications/io.clarity.Files.desktop"
+        if [[ "$DRY_RUN" == "true" ]]; then
+            printf '  [dry-run] install %s (Exec=%s %%U) -> %s\n' "$desk_src" "$bin_dst" "$desk_dst"
+        else
+            # Write the absolute Exec/TryExec path so callers with a sanitized
+            # PATH (portals, Chrome, Electron, systemd services) always find it.
+            awk -v bin="$bin_dst" '
+                /^Exec=/ { print "Exec=" bin " %U"; print "TryExec=" bin; next }
+                /^TryExec=/ { next }
+                { print }
+            ' "$desk_src" > "$TMP_DIR/io.clarity.Files.desktop"
+            install -Dm644 "$TMP_DIR/io.clarity.Files.desktop" "$desk_dst"
+            rm -f "$TMP_DIR/io.clarity.Files.desktop"
+        fi
         if command -v update-desktop-database >/dev/null 2>&1; then
             run update-desktop-database "$HOME/.local/share/applications" >/dev/null 2>&1 || true
-        fi
-        if command -v xdg-mime >/dev/null 2>&1; then
-            run xdg-mime default io.clarity.Files.desktop inode/directory >/dev/null 2>&1 || true
         fi
     fi
     if [[ -f "$icon_src" ]]; then
@@ -915,22 +924,116 @@ deploy_clarity_files() {
             run gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" >/dev/null 2>&1 || true
         fi
     fi
-    # Register user-level org.freedesktop.FileManager1 D-Bus activation service
-    # so "Show in Folder" from browsers/Electron/IDEs/portals opens Clarity Files
-    # instead of Thunar.
+}
+
+upsert_mimeapps_default() {
+    # Set KEY=VAL under [Default Applications] in a mimeapps.list file without
+    # disturbing any other MIME associations or sections.
+    local file="$1" key="$2" val="$3"
+    if [[ "$DRY_RUN" == "true" ]]; then
+        printf '  [dry-run] set %s=%s in %s\n' "$key" "$val" "$file"
+        return 0
+    fi
+    mkdir -p "$(dirname "$file")"
+    local tmp="$TMP_DIR/mimeapps.$$"
+    if [[ -f "$file" ]]; then
+        awk -v k="$key" -v v="$val" '
+            BEGIN { in_def = 0; seen_def = 0; wrote = 0 }
+            /^[[:space:]]*\[/ {
+                if (in_def && !wrote) { print k "=" v; wrote = 1 }
+                in_def = ($0 ~ /^[[:space:]]*\[Default Applications\][[:space:]]*$/)
+                if (in_def) seen_def = 1
+                print
+                next
+            }
+            in_def && index($0, k "=") == 1 {
+                if (!wrote) { print k "=" v; wrote = 1 }
+                next
+            }
+            { print }
+            END {
+                if (in_def && !wrote) { print k "=" v; wrote = 1 }
+                else if (!seen_def) { print ""; print "[Default Applications]"; print k "=" v }
+            }
+        ' "$file" > "$tmp"
+    else
+        printf '[Default Applications]\n%s=%s\n' "$key" "$val" > "$tmp"
+    fi
+    mv -f "$tmp" "$file"
+}
+
+configure_default_file_manager() {
+    local desktop_id="io.clarity.Files.desktop"
+    local bin_dst="$HOME/.local/bin/clarity-files"
+    local cfg_home="${XDG_CONFIG_HOME:-$HOME/.config}"
+    local mimeapps="${CLARITY_MIMEAPPS_FILE:-$cfg_home/mimeapps.list}"
+    local legacy_mimeapps="$HOME/.local/share/applications/mimeapps.list"
+    local dbus_dir="${CLARITY_DBUS_SERVICES_DIR:-$HOME/.local/share/dbus-1/services}"
+    local dbus_svc="$dbus_dir/org.freedesktop.FileManager1.service"
+
+    log "Setting Clarity Files ($desktop_id) as the default file manager"
+
+    # 1. XDG MIME associations (xdg-mime + gio + direct mimeapps.list)
+    if [[ -z "${CLARITY_MIMEAPPS_FILE:-}" ]]; then
+        if command -v xdg-mime >/dev/null 2>&1; then
+            run xdg-mime default "$desktop_id" inode/directory >/dev/null 2>&1 || true
+        fi
+        if command -v gio >/dev/null 2>&1; then
+            run gio mime inode/directory "$desktop_id" >/dev/null 2>&1 || true
+        fi
+    fi
+    upsert_mimeapps_default "$mimeapps" "inode/directory" "$desktop_id"
+    upsert_mimeapps_default "$mimeapps" "x-scheme-handler/file" "$desktop_id"
+    if [[ -z "${CLARITY_MIMEAPPS_FILE:-}" && -f "$legacy_mimeapps" ]]; then
+        upsert_mimeapps_default "$legacy_mimeapps" "inode/directory" "$desktop_id"
+        upsert_mimeapps_default "$legacy_mimeapps" "x-scheme-handler/file" "$desktop_id"
+    fi
+
+    # 2. User-level org.freedesktop.FileManager1 D-Bus service so "Show in
+    #    Folder" from browsers, Electron apps, IDEs, and portals opens Clarity
+    #    Files instead of Thunar.
     if [[ "$DRY_RUN" == "true" ]]; then
         printf '  [dry-run] write %s\n' "$dbus_svc"
     else
+        mkdir -p "$dbus_dir"
         cat > "$dbus_svc" <<EOF
 [D-BUS Service]
 Name=org.freedesktop.FileManager1
-Exec=$HOME/.local/bin/clarity-files --dbus-service
+Exec=$bin_dst --dbus-service
 EOF
-        if command -v systemctl >/dev/null 2>&1; then
-            systemctl --user stop thunar.service >/dev/null 2>&1 || true
+    fi
+
+    if [[ -z "${CLARITY_MIMEAPPS_FILE:-}" ]]; then
+        if command -v systemctl >/dev/null 2>&1 && systemctl --user list-units >/dev/null 2>&1; then
+            if systemctl --user list-unit-files thunar.service 2>/dev/null | grep -q '^thunar\.service[[:space:]]'; then
+                log "Masking legacy thunar.service so it cannot hijack org.freedesktop.FileManager1"
+                try systemctl --user mask --now thunar.service
+            else
+                systemctl --user stop thunar.service >/dev/null 2>&1 || true
+            fi
         fi
         if command -v busctl >/dev/null 2>&1; then
             busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig >/dev/null 2>&1 || true
+        fi
+
+        # 3. XFCE helper config (when exo-open / xfce4 helpers are present)
+        local xfce_helpers="$cfg_home/xfce4/helpers.rc"
+        if [[ -f "$xfce_helpers" ]] || command -v exo-open >/dev/null 2>&1; then
+            if [[ "$DRY_RUN" == "true" ]]; then
+                printf '  [dry-run] set FileManager=clarity-files in %s\n' "$xfce_helpers"
+            else
+                mkdir -p "$(dirname "$xfce_helpers")"
+                if [[ -f "$xfce_helpers" ]] && grep -Eq '^[[:space:]]*FileManager=' "$xfce_helpers"; then
+                    sed 's/^[[:space:]]*FileManager=.*/FileManager=clarity-files/' "$xfce_helpers" > "$TMP_DIR/helpers.rc"
+                    mv -f "$TMP_DIR/helpers.rc" "$xfce_helpers"
+                else
+                    printf 'FileManager=clarity-files\n' >> "$xfce_helpers"
+                fi
+            fi
+        fi
+
+        if command -v update-desktop-database >/dev/null 2>&1 && [[ -d "$HOME/.local/share/applications" ]]; then
+            run update-desktop-database "$HOME/.local/share/applications" >/dev/null 2>&1 || true
         fi
     fi
 }
@@ -1764,6 +1867,7 @@ main() {
     deploy_clarity_term
     deploy_clarity_monitor
     deploy_clarity_files
+    configure_default_file_manager
     deploy_clarity_network
     deploy_desktop_helper
     if [[ "$USER_ONLY" != "true" ]]; then

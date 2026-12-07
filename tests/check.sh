@@ -473,6 +473,33 @@ else
     fail "clarity-desktop-helper: carves ELF PNG logo, copies binary, creates and removes .desktop"
 fi
 
+# 6j. configure_default_file_manager: sets inode/directory + FileManager1 while preserving other MIME defaults
+cat > "$UT_DIR/mimeapps.list" <<'EOF'
+[Default Applications]
+text/html=google-chrome.desktop
+inode/directory=thunar.desktop
+
+[Added Associations]
+text/html=google-chrome.desktop;
+EOF
+if (
+    export CLARITY_MIMEAPPS_FILE="$UT_DIR/mimeapps.list"
+    export CLARITY_DBUS_SERVICES_DIR="$UT_DIR/dbus-services"
+    # shellcheck disable=SC1091
+    source "$ROOT/install.sh"
+    configure_default_file_manager >/dev/null 2>&1
+    grep -Fxq 'inode/directory=io.clarity.Files.desktop' "$UT_DIR/mimeapps.list" \
+        && grep -Fxq 'x-scheme-handler/file=io.clarity.Files.desktop' "$UT_DIR/mimeapps.list" \
+        && grep -Fxq 'text/html=google-chrome.desktop' "$UT_DIR/mimeapps.list" \
+        && ! grep -Fxq 'inode/directory=thunar.desktop' "$UT_DIR/mimeapps.list" \
+        && grep -Fxq 'Name=org.freedesktop.FileManager1' "$UT_DIR/dbus-services/org.freedesktop.FileManager1.service" \
+        && grep -Fq 'clarity-files --dbus-service' "$UT_DIR/dbus-services/org.freedesktop.FileManager1.service"
+); then
+    pass "configure_default_file_manager: updates mimeapps.list and FileManager1 D-Bus service"
+else
+    fail "configure_default_file_manager: updates mimeapps.list and FileManager1 D-Bus service"
+fi
+
 echo
 if (( FAIL )); then
     echo "Some checks failed."
