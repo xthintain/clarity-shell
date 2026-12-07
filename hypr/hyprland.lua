@@ -39,7 +39,7 @@ hl.monitor({
 hl.on("hyprland.start", function()
     local bg = {
         "gsettings set org.gnome.desktop.wm.preferences button-layout 'appmenu:minimize,maximize,close' >/dev/null 2>&1 || true",
-        "hyprpm reload -n >/dev/null 2>&1 || true",
+        "if command -v hyprpm >/dev/null 2>&1 && hyprpm list 2>/dev/null | grep -q 'enabled:.*true'; then hyprpm reload -n >/dev/null 2>&1 || true; fi",
     }
     if home ~= "" then
         bg[#bg + 1] = "if [ -x " .. shell_quote(home .. "/.local/bin/clarity-wm-ensure.sh") .. " ]; then "
