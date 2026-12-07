@@ -19,42 +19,6 @@ Item {
         width: parent.width
         spacing: Theme.spaceMd
 
-        // ---- feedback banner ------------------------------------------------
-        Rectangle {
-            Layout.fillWidth: true
-            visible: DesktopAppConfig.error !== "" || DesktopAppConfig.notice !== ""
-            implicitHeight: bannerRow.implicitHeight + 16
-            radius: Theme.radiusCard
-            color: DesktopAppConfig.error !== "" ? "#26FF6B63" : Theme.overlay0A
-            border.width: 1
-            border.color: DesktopAppConfig.error !== "" ? "#66FF6B63" : Theme.border
-
-            RowLayout {
-                id: bannerRow
-                anchors { fill: parent; leftMargin: 12; rightMargin: 12; topMargin: 8; bottomMargin: 8 }
-                spacing: 8
-
-                Text {
-                    Layout.fillWidth: true
-                    text: DesktopAppConfig.error !== "" ? DesktopAppConfig.error : DesktopAppConfig.notice
-                    color: DesktopAppConfig.error !== "" ? "#FF6B63" : Theme.textPrimary
-                    font.family: Theme.fontFamily
-                    font.pixelSize: Theme.fontSm
-                    wrapMode: Text.WordWrap
-                }
-
-                SettingsButton {
-                    text: "关闭"
-                    implicitWidth: 52
-                    implicitHeight: 24
-                    onClicked: {
-                        DesktopAppConfig.error = "";
-                        DesktopAppConfig.notice = "";
-                    }
-                }
-            }
-        }
-
         // ---- inline file / directory browser (renders inside Settings) ------
         SettingsGroup {
             visible: DesktopAppConfig.browserOpen
@@ -762,27 +726,111 @@ Item {
             }
         }
 
-        // ---- action bar -----------------------------------------------------
-        RowLayout {
+        // ---- action bar + fixed-height inline feedback (zero layout shift) --
+        Rectangle {
             Layout.fillWidth: true
-            spacing: 10
+            Layout.preferredHeight: 48
+            radius: Theme.radiusCard
+            color: DesktopAppConfig.error !== ""
+                   ? "#22FF6B63"
+                   : (DesktopAppConfig.statusKind === "success" ? "#1E34C759" : Theme.glassRaised)
+            border.width: 1
+            border.color: DesktopAppConfig.error !== ""
+                          ? "#66FF6B63"
+                          : (DesktopAppConfig.statusKind === "success" ? "#6634C759" : Theme.border)
+            Behavior on color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
+            Behavior on border.color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
 
-            Item { Layout.fillWidth: true }
+            RowLayout {
+                anchors { fill: parent; leftMargin: 14; rightMargin: 12 }
+                spacing: 8
 
-            SettingsButton {
-                text: "重置"
-                enabled: !DesktopAppConfig.installing
-                onClicked: DesktopAppConfig.resetForm()
-            }
+                // Status indicator dot
+                Rectangle {
+                    Layout.preferredWidth: 8
+                    Layout.preferredHeight: 8
+                    radius: 4
+                    opacity: (DesktopAppConfig.error !== "" || DesktopAppConfig.notice !== "") ? 1.0 : 0.0
+                    color: DesktopAppConfig.error !== ""
+                           ? "#FF6B63"
+                           : (DesktopAppConfig.statusKind === "success" ? "#34C759" : Theme.accent)
+                    Behavior on opacity { NumberAnimation { duration: Motion.animFast } }
+                    Behavior on color { ColorAnimation { duration: Motion.animFast } }
+                }
 
-            SettingsButton {
-                text: DesktopAppConfig.installing ? "正在安装…" : "复制并创建 Desktop"
-                primary: true
-                enabled: !DesktopAppConfig.installing
-                         && DesktopAppConfig.sourcePath !== ""
-                         && DesktopAppConfig.targetDir !== ""
-                         && DesktopAppConfig.appName !== ""
-                onClicked: DesktopAppConfig.installApp()
+                Text {
+                    Layout.fillWidth: true
+                    text: DesktopAppConfig.error !== ""
+                          ? DesktopAppConfig.error
+                          : (DesktopAppConfig.notice !== ""
+                             ? DesktopAppConfig.notice
+                             : "将复制二进制到目标目录并写入 ~/.local/share/applications/")
+                    color: DesktopAppConfig.error !== ""
+                           ? "#FF6B63"
+                           : (DesktopAppConfig.statusKind === "success" ? "#34C759" : Theme.textMuted)
+                    font.family: Theme.fontFamily
+                    font.pixelSize: Theme.fontSm
+                    font.weight: (DesktopAppConfig.error !== "" || DesktopAppConfig.statusKind === "success")
+                                 ? Font.Medium : Font.Normal
+                    elide: Text.ElideMiddle
+                }
+
+                SettingsButton {
+                    visible: DesktopAppConfig.statusKind === "success"
+                             && DesktopAppConfig.error === ""
+                             && DesktopAppConfig.lastInstalledEntry !== null
+                    text: "立即启动"
+                    implicitWidth: 74
+                    implicitHeight: 28
+                    onClicked: DesktopAppConfig.launchManaged(DesktopAppConfig.lastInstalledEntry)
+                }
+
+                SettingsButton {
+                    text: "重置"
+                    implicitWidth: 56
+                    implicitHeight: 28
+                    enabled: !DesktopAppConfig.installing
+                    onClicked: DesktopAppConfig.resetForm()
+                }
+
+                // Primary install button with inline success confirmation
+                Rectangle {
+                    id: createBtn
+                    readonly property bool canRun: !DesktopAppConfig.installing
+                                                   && DesktopAppConfig.sourcePath !== ""
+                                                   && DesktopAppConfig.targetDir !== ""
+                                                   && DesktopAppConfig.appName !== ""
+                    implicitWidth: Math.max(138, createLbl.implicitWidth + 24)
+                    implicitHeight: 30
+                    radius: Theme.radiusChip
+                    opacity: canRun || DesktopAppConfig.justCreated ? 1.0 : 0.45
+                    color: DesktopAppConfig.justCreated
+                           ? "#34C759"
+                           : (canRun ? (createHover.hovered ? Theme.accentHi : Theme.accent) : Theme.overlay10)
+                    Behavior on color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
+                    Behavior on opacity { NumberAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
+
+                    HoverHandler { id: createHover }
+
+                    Text {
+                        id: createLbl
+                        anchors.centerIn: parent
+                        text: DesktopAppConfig.installing
+                              ? "正在安装…"
+                              : (DesktopAppConfig.justCreated ? "✓ 创建成功" : "复制并创建 Desktop")
+                        color: Theme.white
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fontSm
+                        font.weight: Font.Medium
+                    }
+
+                    MouseArea {
+                        anchors.fill: parent
+                        enabled: createBtn.canRun
+                        cursorShape: createBtn.canRun ? Qt.PointingHandCursor : Qt.ArrowCursor
+                        onClicked: DesktopAppConfig.installApp()
+                    }
+                }
             }
         }
 

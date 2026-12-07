@@ -50,8 +50,18 @@ Item {
     property bool removing: false
     property string error: ""
     property string notice: ""
+    property string statusKind: ""            // "" | "info" | "success" | "error"
+    property bool justCreated: false
+    property var lastInstalledEntry: null
     property string _pickKind: "binary"
     property bool _activatedOnce: false
+
+    Timer {
+        id: createdResetTimer
+        interval: 2600
+        repeat: false
+        onTriggered: root.justCreated = false
+    }
 
     // ---- inline file/directory browser (zero portal/layer-shell conflict) ---
     property bool browserOpen: false
@@ -137,6 +147,10 @@ Item {
         root.iconCandidates = [];
         root.error = "";
         root.notice = "";
+        root.statusKind = "";
+        root.justCreated = false;
+        root.lastInstalledEntry = null;
+        createdResetTimer.stop();
     }
 
     function chooseCandidate(cand) {
@@ -233,9 +247,11 @@ Item {
                 root.selectedIconPath = String(d.selectedIcon || "");
                 root.selectedIconLabel = String(d.selectedIconLabel || "");
                 root.iconCandidates = d.candidates || [];
-                root.notice = "已识别：" + root.binaryKindLabel
+                root.statusKind = "info";
+                root.notice = "已识别 " + root.binaryKindLabel
                     + (root.selectedIconLabel !== "" ? (" · " + root.selectedIconLabel) : "");
             } catch (e) {
+                root.statusKind = "error";
                 root.error = String(inspectErr.text || "").trim() || ("无法解析二进制信息 (exit " + code + ")");
             }
         }
@@ -400,8 +416,11 @@ Item {
         stderr: StdioCollector { id: installErr }
         onStarted: {
             root.installing = true;
+            root.justCreated = false;
+            createdResetTimer.stop();
             root.error = "";
-            root.notice = "";
+            root.statusKind = "info";
+            root.notice = "正在复制二进制并生成 .desktop…";
         }
         onExited: function (code) {
             root.installing = false;
@@ -409,17 +428,22 @@ Item {
             try {
                 var d = JSON.parse(txt || "{}");
                 if (!d.ok) {
+                    root.statusKind = "error";
                     root.error = String(d.error || "创建快捷方式失败");
                     return;
                 }
                 var entry = d.entry || {};
-                root.notice = "已复制二进制至 " + (entry.binaryPath || root.targetDir)
-                    + "，并创建 " + (entry.desktopId || "") + ".desktop";
+                root.lastInstalledEntry = entry;
                 if (root.pinToDock && entry.desktopId) {
                     root.pinManaged(entry);
                 }
+                root.statusKind = "success";
+                root.notice = "已创建「" + (entry.name || root.appName) + "」→ " + (entry.binaryPath || root.targetDir);
+                root.justCreated = true;
+                createdResetTimer.restart();
                 root.refreshManaged();
             } catch (e) {
+                root.statusKind = "error";
                 root.error = String(installErr.text || "").trim() || ("创建失败 (exit " + code + ")");
             }
         }
@@ -484,9 +508,11 @@ Item {
             try {
                 var d = JSON.parse(txt || "{}");
                 if (!d.ok) {
+                    root.statusKind = "error";
                     root.error = String(d.error || "删除失败");
                     return;
                 }
+                root.statusKind = "success";
                 root.notice = d.removedBinary ? "已删除快捷方式及复制的二进制文件" : "已删除快捷方式";
                 root.refreshManaged();
             } catch (e) {
@@ -537,7 +563,9 @@ Item {
             iconSource: iconPath !== "" ? root.fileUrl(iconPath) : "",
             match: entry.wmClass ? [String(entry.wmClass), id] : [id]
         });
-        if (ok)
+        if (ok) {
+            root.statusKind = "success";
             root.notice = "已将「" + (entry.name || id) + "」固定到底栏";
+        }
     }
 }
