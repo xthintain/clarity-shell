@@ -1590,6 +1590,35 @@ retire_legacy_wm_and_watchdog() {
     fi
 }
 
+# Validate (or auto-discover) the live Hyprland socket so running install.sh
+# from SSH or a stale shell never restarts quickshell with a dead signature.
+resolve_live_hyprland_env() {
+    local rt="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+    [[ -d "$rt" ]] || return 0
+
+    if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" && ! -S "$rt/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket.sock" ]]; then
+        warn "HYPRLAND_INSTANCE_SIGNATURE ($HYPRLAND_INSTANCE_SIGNATURE) has no live socket; searching for active session."
+        unset HYPRLAND_INSTANCE_SIGNATURE
+    fi
+
+    if [[ -z "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
+        local sock
+        sock="$(ls -t "$rt"/hypr/*/.socket.sock 2>/dev/null | head -n 1 || true)"
+        if [[ -n "$sock" && -S "$sock" ]]; then
+            export XDG_RUNTIME_DIR="$rt"
+            export HYPRLAND_INSTANCE_SIGNATURE="$(basename "$(dirname "$sock")")"
+        fi
+    fi
+
+    if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" && -z "${WAYLAND_DISPLAY:-}" ]]; then
+        local wd
+        wd="$(ls -t "$rt"/wayland-[0-9]* 2>/dev/null | grep -v '\.lock$' | head -n 1 || true)"
+        if [[ -n "$wd" && -S "$wd" ]]; then
+            export WAYLAND_DISPLAY="$(basename "$wd")"
+        fi
+    fi
+}
+
 # Load (or hot-reload) clarity-wm.so into the running Hyprland session when the
 # on-disk binary ABI matches the running compositor.
 ensure_wm_plugin_loaded() {
@@ -1729,6 +1758,7 @@ main() {
     deploy_clarity_files
     deploy_clarity_network
     if [[ "$USER_ONLY" != "true" ]]; then
+        resolve_live_hyprland_env
         deploy_keyd
         deploy_udev_rule
         configure_nmcli_sudo
