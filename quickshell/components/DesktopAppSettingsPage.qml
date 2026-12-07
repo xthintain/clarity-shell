@@ -55,6 +55,215 @@ Item {
             }
         }
 
+        // ---- inline file / directory browser (renders inside Settings) ------
+        SettingsGroup {
+            visible: DesktopAppConfig.browserOpen
+
+            ColumnLayout {
+                Layout.fillWidth: true
+                Layout.leftMargin: 12
+                Layout.rightMargin: 12
+                Layout.topMargin: 10
+                Layout.bottomMargin: 10
+                spacing: 8
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+
+                    Text {
+                        Layout.fillWidth: true
+                        text: DesktopAppConfig.browserTitle || "选择文件"
+                        color: Theme.textPrimary
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fontLg
+                        font.weight: Font.DemiBold
+                        elide: Text.ElideRight
+                    }
+
+                    SettingsButton {
+                        visible: DesktopAppConfig.browserKind === "dir"
+                        text: "选择当前目录"
+                        primary: true
+                        implicitHeight: 26
+                        enabled: DesktopAppConfig.browserDir !== ""
+                        onClicked: DesktopAppConfig.confirmBrowserDir()
+                    }
+
+                    SettingsButton {
+                        text: "取消"
+                        implicitWidth: 56
+                        implicitHeight: 26
+                        onClicked: DesktopAppConfig.closeBrowser()
+                    }
+                }
+
+                // Quick-jump directory pills
+                Flow {
+                    Layout.fillWidth: true
+                    spacing: 6
+
+                    Repeater {
+                        model: DesktopAppConfig.browserShortcuts
+                        delegate: Rectangle {
+                            required property var modelData
+                            readonly property bool cur: DesktopAppConfig.browserDir === modelData.path
+                            implicitWidth: scTxt.implicitWidth + 14
+                            height: 24
+                            radius: Theme.radiusPill
+                            color: cur ? Theme.accent : (scHover.hovered ? Theme.overlay14 : Theme.overlay0A)
+                            border.width: 1
+                            border.color: cur ? Theme.accent : Theme.border
+                            HoverHandler { id: scHover }
+                            Text {
+                                id: scTxt
+                                anchors.centerIn: parent
+                                text: modelData.label
+                                color: cur ? Theme.white : Theme.textSecondary
+                                font.family: Theme.fontFamily
+                                font.pixelSize: Theme.fontXs
+                            }
+                            MouseArea {
+                                anchors.fill: parent
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: DesktopAppConfig.browseTo(modelData.path)
+                            }
+                        }
+                    }
+                }
+
+                // Current path + up + filter toggles
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 6
+
+                    SettingsButton {
+                        text: "上级"
+                        implicitWidth: 52
+                        implicitHeight: 24
+                        enabled: DesktopAppConfig.browserParent !== ""
+                        onClicked: DesktopAppConfig.browseTo(DesktopAppConfig.browserParent)
+                    }
+
+                    Text {
+                        Layout.fillWidth: true
+                        text: DesktopAppConfig.browserDir || "…"
+                        color: Theme.textMuted
+                        font.family: Theme.monoFamily
+                        font.pixelSize: Theme.fontXs
+                        elide: Text.ElideMiddle
+                    }
+
+                    SettingsButton {
+                        visible: DesktopAppConfig.browserKind === "binary"
+                        text: DesktopAppConfig.browserShowAll ? "仅二进制" : "显示全部文件"
+                        implicitHeight: 24
+                        onClicked: DesktopAppConfig.toggleBrowserShowAll()
+                    }
+
+                    SettingsButton {
+                        text: DesktopAppConfig.browserShowHidden ? "隐藏点文件" : "显示点文件"
+                        implicitHeight: 24
+                        onClicked: DesktopAppConfig.toggleBrowserShowHidden()
+                    }
+                }
+
+                // Scrollable entry list
+                Rectangle {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 340
+                    radius: Theme.radiusChip
+                    color: Theme.overlay0A
+                    border.width: 1
+                    border.color: Theme.border
+                    clip: true
+
+                    Text {
+                        anchors.centerIn: parent
+                        visible: DesktopAppConfig.browserLoading || DesktopAppConfig.browserEntries.length === 0
+                        text: DesktopAppConfig.browserLoading
+                              ? "正在读取目录…"
+                              : (DesktopAppConfig.browserKind === "dir"
+                                 ? "当前目录下没有子文件夹（可直接点上方「选择当前目录」）"
+                                 : "当前目录下没有匹配文件（可点「显示全部文件」查看）")
+                        color: Theme.textMuted
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fontSm
+                    }
+
+                    ListView {
+                        id: browserList
+                        anchors { fill: parent; margins: 4 }
+                        visible: !DesktopAppConfig.browserLoading && DesktopAppConfig.browserEntries.length > 0
+                        model: DesktopAppConfig.browserEntries
+                        spacing: 2
+                        clip: true
+                        boundsBehavior: Flickable.StopAtBounds
+
+                        delegate: Rectangle {
+                            required property var modelData
+                            width: browserList.width
+                            height: 32
+                            radius: 6
+                            color: rowHover.hovered ? Theme.overlay14 : "transparent"
+
+                            HoverHandler { id: rowHover }
+
+                            RowLayout {
+                                anchors { fill: parent; leftMargin: 8; rightMargin: 8 }
+                                spacing: 8
+
+                                Image {
+                                    Layout.preferredWidth: 18
+                                    Layout.preferredHeight: 18
+                                    sourceSize.width: 36
+                                    sourceSize.height: 36
+                                    fillMode: Image.PreserveAspectFit
+                                    smooth: true
+                                    source: modelData.isDir
+                                            ? Theme.themedIcon("folder-symbolic", "/usr/share/icons/Adwaita/symbolic/places/folder-symbolic.svg")
+                                            : (modelData.kind === "icon"
+                                               ? DesktopAppConfig.fileUrl(modelData.path)
+                                               : Theme.themedIcon("application-x-executable-symbolic", "/usr/share/icons/Adwaita/symbolic/mimetypes/application-x-executable-symbolic.svg"))
+                                }
+
+                                Text {
+                                    Layout.fillWidth: true
+                                    text: modelData.name
+                                    color: Theme.textPrimary
+                                    font.family: modelData.isDir ? Theme.fontFamily : Theme.monoFamily
+                                    font.pixelSize: Theme.fontSm
+                                    elide: Text.ElideMiddle
+                                }
+
+                                Text {
+                                    text: modelData.isDir
+                                          ? "›"
+                                          : (modelData.kindLabel
+                                             + (modelData.sizeBytes > 0 ? (" · " + DesktopAppConfig.formatSize(modelData.sizeBytes)) : ""))
+                                    color: Theme.textMuted
+                                    font.family: Theme.monoFamily
+                                    font.pixelSize: Theme.fontXs
+                                }
+                            }
+
+                            MouseArea {
+                                anchors.fill: parent
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: DesktopAppConfig.pickBrowserEntry(modelData)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---- main form (hidden cleanly while inline browser is open) --------
+        ColumnLayout {
+            Layout.fillWidth: true
+            visible: !DesktopAppConfig.browserOpen
+            spacing: Theme.spaceMd
+
         // ---- 1. Source binary picker + recent downloads ---------------------
         SectionHeader {
             Layout.leftMargin: 4
@@ -684,6 +893,7 @@ Item {
                     }
                 }
             }
+        }
         }
     }
 }

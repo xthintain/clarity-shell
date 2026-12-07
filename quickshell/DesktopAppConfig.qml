@@ -53,6 +53,26 @@ Item {
     property string _pickKind: "binary"
     property bool _activatedOnce: false
 
+    // ---- inline file/directory browser (zero portal/layer-shell conflict) ---
+    property bool browserOpen: false
+    property string browserKind: "binary"     // "binary" | "icon" | "dir"
+    property string browserTitle: ""
+    property string browserDir: ""
+    property string browserParent: ""
+    property var browserEntries: []           // [{ name, path, isDir, kind, kindLabel, sizeBytes }]
+    property bool browserLoading: false
+    property bool browserShowAll: false
+    property bool browserShowHidden: false
+
+    readonly property var browserShortcuts: [
+        { label: "下载", path: root.homeDir !== "" ? (root.homeDir + "/Downloads") : "~" },
+        { label: "主目录", path: root.homeDir !== "" ? root.homeDir : "~" },
+        { label: "~/.local/bin", path: root.homeDir !== "" ? (root.homeDir + "/.local/bin") : "~/.local/bin" },
+        { label: "~/Applications", path: root.homeDir !== "" ? (root.homeDir + "/Applications") : "~/Applications" },
+        { label: "图片", path: root.homeDir !== "" ? (root.homeDir + "/Pictures") : "~" },
+        { label: "/", path: "/" }
+    ]
+
     readonly property var categoryOptions: [
         { key: "Utility",     label: "实用工具" },
         { key: "Development", label: "开发工具" },
@@ -268,18 +288,109 @@ Item {
         }
     }
 
-    function pickFile(kind, title, startDir) {
-        if (pickProc.running)
-            return;
-        root._pickKind = kind;
+    Process {
+        id: browseProc
+        command: ["sh", "-c", "true"]
+        stdout: StdioCollector { id: browseOut }
+        stderr: StdioCollector { id: browseErr }
+        onStarted: root.browserLoading = true
+        onExited: function (code) {
+            root.browserLoading = false;
+            var txt = String(browseOut.text || "").trim();
+            try {
+                var d = JSON.parse(txt || "{}");
+                if (!d.ok) {
+                    root.error = String(d.error || "无法读取目录");
+                    return;
+                }
+                root.browserDir = String(d.dir || root.browserDir);
+                root.browserParent = String(d.parent || "");
+                root.browserEntries = d.entries || [];
+            } catch (e) {
+                if (code !== 0)
+                    root.error = String(browseErr.text || "").trim() || "读取目录失败";
+            }
+        }
+    }
+
+    function openBrowser(kind, title, startDir) {
+        root.browserKind = kind || "binary";
+        root.browserTitle = title || (kind === "dir" ? "选择目标目录" : (kind === "icon" ? "选择自定义图标" : "选择下载的二进制文件"));
+        root.browserShowAll = false;
+        root.browserShowHidden = (kind === "dir" && String(startDir || "").indexOf("/.") >= 0);
+        root.browserOpen = true;
         root.error = "";
-        var cmd = ["python3", root.helperPath, "pick-file", "--kind", kind];
-        if (title && title !== "")
-            cmd.push("--title", title);
-        if (startDir && startDir !== "")
-            cmd.push("--start-dir", startDir);
-        pickProc.command = cmd;
-        pickProc.running = true;
+        var initial = String(startDir || "").trim();
+        if (initial === "") {
+            if (kind === "icon")
+                initial = root.homeDir !== "" ? (root.homeDir + "/Pictures") : "~";
+            else if (kind === "dir")
+                initial = root.targetDir || root.homeDir || "~";
+            else
+                initial = root.homeDir !== "" ? (root.homeDir + "/Downloads") : "~";
+        }
+        root.browseTo(initial);
+    }
+
+    function closeBrowser() {
+        root.browserOpen = false;
+    }
+
+    function browseTo(dirPath) {
+        var target = String(dirPath || "").trim() || root.homeDir || "/";
+        if (browseProc.running)
+            browseProc.running = false;
+        var cmd = [
+            "python3", root.helperPath, "list-dir",
+            "--path", target,
+            "--kind", root.browserKind || "binary"
+        ];
+        if (root.browserShowAll)
+            cmd.push("--all");
+        if (root.browserShowHidden)
+            cmd.push("--hidden");
+        browseProc.command = cmd;
+        browseProc.running = true;
+    }
+
+    function toggleBrowserShowAll() {
+        root.browserShowAll = !root.browserShowAll;
+        root.browseTo(root.browserDir);
+    }
+
+    function toggleBrowserShowHidden() {
+        root.browserShowHidden = !root.browserShowHidden;
+        root.browseTo(root.browserDir);
+    }
+
+    function pickBrowserEntry(entry) {
+        if (!entry || !entry.path)
+            return;
+        if (entry.isDir) {
+            root.browseTo(entry.path);
+            return;
+        }
+        if (root.browserKind === "binary") {
+            root.browserOpen = false;
+            root.selectBinary(entry.path);
+        } else if (root.browserKind === "icon") {
+            root.browserOpen = false;
+            root.selectedIconPath = String(entry.path);
+            root.selectedIconLabel = "自定义图标";
+            root.error = "";
+        }
+    }
+
+    function confirmBrowserDir() {
+        if (root.browserDir === "")
+            return;
+        root.targetDir = root.browserDir;
+        root.browserOpen = false;
+        root.error = "";
+    }
+
+    function pickFile(kind, title, startDir) {
+        root.openBrowser(kind, title, startDir);
     }
 
     Process {

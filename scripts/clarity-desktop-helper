@@ -772,14 +772,91 @@ def cmd_scan_downloads() -> None:
     jprint({"ok": True, "items": items})
 
 
+def cmd_list_dir(path_str: str, kind: str, show_all: bool, show_hidden: bool) -> None:
+    target = Path(os.path.expanduser(path_str or "~")).resolve()
+    if not target.is_dir():
+        target = Path.home().resolve()
+    parent = str(target.parent) if target.parent != target else ""
+    icon_exts = {".svg", ".png", ".ico", ".webp", ".jpg", ".jpeg"}
+
+    dirs: list[dict[str, Any]] = []
+    files: list[dict[str, Any]] = []
+    try:
+        with os.scandir(target) as it:
+            for de in it:
+                name = de.name
+                if not show_hidden and name.startswith("."):
+                    continue
+                try:
+                    is_dir = de.is_dir(follow_symlinks=True)
+                except OSError:
+                    continue
+                p = Path(de.path)
+                if is_dir:
+                    dirs.append({
+                        "name": name,
+                        "path": str(p),
+                        "isDir": True,
+                        "kind": "dir",
+                        "kindLabel": "文件夹",
+                        "sizeBytes": 0,
+                    })
+                    continue
+                if kind == "dir":
+                    continue
+                try:
+                    st = de.stat(follow_symlinks=True)
+                    sz = st.st_size
+                except OSError:
+                    sz = 0
+                if kind == "icon":
+                    if p.suffix.lower() not in icon_exts:
+                        continue
+                    files.append({
+                        "name": name,
+                        "path": str(p),
+                        "isDir": False,
+                        "kind": "icon",
+                        "kindLabel": p.suffix.lstrip(".").upper(),
+                        "sizeBytes": sz,
+                    })
+                else:
+                    likely = is_likely_binary(p)
+                    if not show_all and not likely:
+                        continue
+                    bkind, blabel = detect_binary_kind(p)
+                    files.append({
+                        "name": name,
+                        "path": str(p),
+                        "isDir": False,
+                        "kind": bkind,
+                        "kindLabel": blabel,
+                        "likelyBinary": likely,
+                        "sizeBytes": sz,
+                    })
+    except OSError as exc:
+        jprint({"ok": False, "error": f"无法读取目录 {target}：{exc}"}, 1)
+
+    dirs.sort(key=lambda x: x["name"].lower())
+    files.sort(key=lambda x: (not x.get("likelyBinary", False), x["name"].lower()))
+    jprint({
+        "ok": True,
+        "dir": str(target),
+        "parent": parent,
+        "entries": (dirs + files)[:200],
+    })
+
+
 def cmd_pick_file(kind: str, title: str, start_dir: str) -> None:
     initial = Path(os.path.expanduser(start_dir)) if start_dir else (Path.home() / "Downloads")
     if not initial.is_dir():
         initial = Path.home()
 
-    # Prefer GTK4 native file dialog (matches Clarity native apps, works on Wayland)
+    # Disable xdg-desktop-portal probing to avoid 25s D-Bus deadlocks on Hyprland.
     try:
         os.environ.setdefault("GSK_RENDERER", "cairo")
+        os.environ.setdefault("ADW_DISABLE_PORTAL", "1")
+        os.environ.setdefault("GDK_DEBUG", "no-portals")
         import gi
         gi.require_version("Gtk", "4.0")
         from gi.repository import Gio, GLib, Gtk
@@ -791,9 +868,7 @@ def cmd_pick_file(kind: str, title: str, start_dir: str) -> None:
                 super().__init__(application_id=f"io.clarity.FilePicker.p{os.getpid()}")
 
             def do_activate(self) -> None:
-                win = Gtk.Window(application=self)
-                win.set_default_size(1, 1)
-                win.set_decorated(False)
+                self.hold()
                 dialog = Gtk.FileDialog()
                 dialog.set_title(title or ("选择目标目录" if kind == "dir" else "选择文件"))
                 dialog.set_initial_folder(Gio.File.new_for_path(str(initial)))
@@ -820,13 +895,13 @@ def cmd_pick_file(kind: str, title: str, start_dir: str) -> None:
                     except GLib.Error:
                         result["cancelled"] = True
                     finally:
-                        win.close()
+                        self.release()
                         self.quit()
 
                 if kind == "dir":
-                    dialog.select_folder(win, None, on_done)
+                    dialog.select_folder(None, None, on_done)
                 else:
-                    dialog.open(win, None, on_done)
+                    dialog.open(None, None, on_done)
 
         app = PickerApp()
         app.run([])
@@ -1094,6 +1169,12 @@ def main() -> None:
 
     sub.add_parser("scan-downloads")
 
+    p_ls = sub.add_parser("list-dir")
+    p_ls.add_argument("--path", default="~")
+    p_ls.add_argument("--kind", choices=["binary", "icon", "dir"], default="binary")
+    p_ls.add_argument("--all", dest="show_all", action="store_true")
+    p_ls.add_argument("--hidden", dest="show_hidden", action="store_true")
+
     p_pick = sub.add_parser("pick-file")
     p_pick.add_argument("--kind", choices=["binary", "icon", "dir"], default="binary")
     p_pick.add_argument("--title", default="")
@@ -1124,6 +1205,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.cmd == "scan-downloads":
         cmd_scan_downloads()
+    elif args.cmd == "list-dir":
+        cmd_list_dir(args.path, args.kind, args.show_all, args.show_hidden)
     elif args.cmd == "pick-file":
         cmd_pick_file(args.kind, args.title, args.start_dir)
     elif args.cmd == "inspect":
