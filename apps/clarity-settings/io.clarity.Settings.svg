@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="setBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#64748b"/>
+      <stop offset="100%" stop-color="#334155"/>
+    </linearGradient>
+    <linearGradient id="gearFg" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#cbd5e1"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="56" height="56" rx="14" fill="url(#setBg)"/>
+  <rect x="4.6" y="4.6" width="54.8" height="54.8" rx="13.4" fill="none" stroke="#ffffff" stroke-opacity="0.22" stroke-width="1.2"/>
+  <g transform="translate(32 32)" fill="url(#gearFg)">
+    <path d="M-3.4-19.5h6.8l1.2 4.3a14.8 14.8 0 0 1 3.7 1.5l3.9-2.2 4.8 4.8-2.2 3.9a14.8 14.8 0 0 1 1.5 3.7l4.3 1.2v6.8l-4.3 1.2a14.8 14.8 0 0 1-1.5 3.7l2.2 3.9-4.8 4.8-3.9-2.2a14.8 14.8 0 0 1-3.7 1.5l-1.2 4.3h-6.8l-1.2-4.3a14.8 14.8 0 0 1-3.7-1.5l-3.9 2.2-4.8-4.8 2.2-3.9a14.8 14.8 0 0 1-1.5-3.7l-4.3-1.2v-6.8l4.3-1.2a14.8 14.8 0 0 1 1.5-3.7l-2.2-3.9 4.8-4.8 3.9 2.2a14.8 14.8 0 0 1 3.7-1.5z"/>
+    <circle r="7.2" fill="#334155"/>
+    <circle r="3.6" fill="#38bdf8"/>
+  </g>
+</svg>

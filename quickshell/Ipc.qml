@@ -140,22 +140,121 @@ Item {
         }
     }
 
-    // ---- settings --------------------------------------------------------
+    // ---- settings (native clarity-settings independent window + pref bridge)
     IpcHandler {
         target: "settings"
 
+        function _settingsBin(): string {
+            var h = String(Quickshell.env("HOME") || "");
+            return h !== "" ? (h + "/.local/bin/clarity-settings") : "clarity-settings";
+        }
+
+        function _launchNative(page: string): void {
+            ShellState.closeAll();
+            var argv = [_settingsBin()];
+            if (page && String(page).trim() !== "")
+                argv.push("--page", String(page).trim());
+            Quickshell.execDetached(argv);
+        }
+
         function toggle(): void {
-            // toggleOnly keeps mutual exclusion: opening settings closes the
-            // Control Center / network panel instead of stacking on top.
-            ShellState.toggleOnly("settings");
+            _launchNative("");
         }
 
         function open(): void {
-            ShellState.openOnly("settings");
+            _launchNative("");
+        }
+
+        function openPage(page: string): void {
+            _launchNative(page);
         }
 
         function close(): void {
             ShellState.settingsOpen = false;
+            Quickshell.execDetached(["hyprctl", "dispatch", "hl.dsp.window.close({window=\"class:^io\\\\.clarity\\\\.Settings$\"})"]);
+        }
+
+        // Live preference bridge used by clarity-settings so ShellState / Theme
+        // update instantaneously and persist atomically to settings.json.
+        function applyPref(key: string, rawVal: string): string {
+            var k = String(key || "").trim();
+            var v = String(rawVal || "");
+            if (k === "themeVariant") {
+                var tv = v.toLowerCase();
+                if (Theme.palettes[tv] === undefined)
+                    return "invalid-theme";
+                Theme.variant = tv;
+                return "ok";
+            }
+            if (k === "dndEnabled") {
+                ShellState.dndEnabled = (v === "true" || v === "1");
+                return "ok";
+            }
+            if (k === "use24h") {
+                ShellState.use24h = (v === "true" || v === "1");
+                return "ok";
+            }
+            if (k === "dockIconSize") {
+                var ds = Number(v);
+                if (!isFinite(ds)) return "invalid";
+                ShellState.dockIconSize = Math.max(20, Math.min(48, Math.round(ds)));
+                return "ok";
+            }
+            if (k === "toastCount") {
+                var tc = Number(v);
+                if (!isFinite(tc)) return "invalid";
+                ShellState.toastCount = Math.max(1, Math.min(10, Math.round(tc)));
+                return "ok";
+            }
+            if (k === "uiFont" && v !== "") {
+                ShellState.uiFont = v;
+                return "ok";
+            }
+            if (k === "monoFont" && v !== "") {
+                ShellState.monoFont = v;
+                return "ok";
+            }
+            if (k === "wallpaperPath") {
+                ShellState.wallpaperPath = v;
+                return "ok";
+            }
+            if (k === "keyRepeatRate") {
+                var rr = Number(v);
+                if (!isFinite(rr)) return "invalid";
+                ShellState.keyRepeatRate = Math.max(10, Math.min(80, Math.round(rr)));
+                ShellState.hasCustomKeyRepeat = true;
+                return "ok";
+            }
+            if (k === "keyRepeatDelay") {
+                var rd = Number(v);
+                if (!isFinite(rd)) return "invalid";
+                ShellState.keyRepeatDelay = Math.max(100, Math.min(1000, Math.round(rd)));
+                ShellState.hasCustomKeyRepeat = true;
+                return "ok";
+            }
+            return "unknown-key:" + k;
+        }
+
+        function pinApp(name: string, desktopId: string, binaryPath: string, iconPath: string, wmClass: string): bool {
+            var id = String(desktopId || "").trim();
+            if (id === "")
+                return false;
+            var iconSrc = "";
+            var ip = String(iconPath || "").trim();
+            if (ip !== "") {
+                var parts = ip.split("/");
+                for (var i = 0; i < parts.length; i++)
+                    parts[i] = encodeURIComponent(parts[i]);
+                iconSrc = "file://" + parts.join("/");
+            }
+            return DockState.pinApp({
+                name: String(name || id),
+                appId: id,
+                cmd: String(binaryPath || id),
+                icon: id,
+                iconSource: iconSrc,
+                match: wmClass && String(wmClass).trim() !== "" ? [String(wmClass).trim(), id] : [id]
+            });
         }
     }
 

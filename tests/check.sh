@@ -73,6 +73,7 @@ if python3 -m py_compile "$ROOT/apps/clarity-term/clarity-term" 2>/dev/null; the
 if python3 -m py_compile "$ROOT/apps/clarity-monitor/clarity-monitor" 2>/dev/null; then pass "clarity-monitor (python3 py_compile)"; else fail "clarity-monitor syntax"; fi
 if python3 -m py_compile "$ROOT/apps/clarity-files/clarity-files" 2>/dev/null; then pass "clarity-files (python3 py_compile)"; else fail "clarity-files syntax"; fi
 if python3 -m py_compile "$ROOT/apps/clarity-network/clarity-network" 2>/dev/null; then pass "clarity-network (python3 py_compile)"; else fail "clarity-network syntax"; fi
+if python3 -m py_compile "$ROOT/apps/clarity-settings/clarity-settings" 2>/dev/null; then pass "clarity-settings (python3 py_compile)"; else fail "clarity-settings syntax"; fi
 if python3 -m py_compile "$ROOT/scripts/clarity-desktop-helper" 2>/dev/null; then pass "clarity-desktop-helper (python3 py_compile)"; else fail "clarity-desktop-helper syntax"; fi
 if [[ -f "$ROOT/hyprpm.toml" && -f "$ROOT/plugins/clarity-wm/Makefile" ]]; then
     pass "clarity-wm hyprpm manifest & plugin Makefile present"

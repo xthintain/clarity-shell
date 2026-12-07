@@ -1072,6 +1072,41 @@ deploy_desktop_helper() {
     run install -Dm755 "$bin_src" "$HOME/.local/bin/clarity-desktop-helper"
 }
 
+deploy_clarity_settings() {
+    local bin_src="$SCRIPT_DIR/apps/clarity-settings/clarity-settings"
+    local desk_src="$SCRIPT_DIR/apps/clarity-settings/io.clarity.Settings.desktop"
+    local icon_src="$SCRIPT_DIR/apps/clarity-settings/io.clarity.Settings.svg"
+    local bin_dst="$HOME/.local/bin/clarity-settings"
+    local desk_dst="$HOME/.local/share/applications/io.clarity.Settings.desktop"
+    [[ -f "$bin_src" ]] || return
+    log "Installing Clarity Settings to $bin_dst"
+    run mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications" \
+        "$HOME/.local/share/icons/hicolor/scalable/apps"
+    run install -Dm755 "$bin_src" "$bin_dst"
+    if [[ -f "$desk_src" ]]; then
+        if [[ "$DRY_RUN" == "true" ]]; then
+            printf '  [dry-run] install %s (Exec=%s) -> %s\n' "$desk_src" "$bin_dst" "$desk_dst"
+        else
+            awk -v bin="$bin_dst" '
+                /^Exec=/ { print "Exec=" bin; print "TryExec=" bin; next }
+                /^TryExec=/ { next }
+                { print }
+            ' "$desk_src" > "$TMP_DIR/io.clarity.Settings.desktop"
+            install -Dm644 "$TMP_DIR/io.clarity.Settings.desktop" "$desk_dst"
+            rm -f "$TMP_DIR/io.clarity.Settings.desktop"
+        fi
+        if command -v update-desktop-database >/dev/null 2>&1; then
+            run update-desktop-database "$HOME/.local/share/applications" >/dev/null 2>&1 || true
+        fi
+    fi
+    if [[ -f "$icon_src" ]]; then
+        run install -Dm644 "$icon_src" "$HOME/.local/share/icons/hicolor/scalable/apps/io.clarity.Settings.svg"
+        if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+            run gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" >/dev/null 2>&1 || true
+        fi
+    fi
+}
+
 deploy_hypr() {
     log "Deploying Hyprland configuration to $HYPR_DIR"
     run mkdir -p "$HYPR_DIR/scripts"
@@ -1870,6 +1905,7 @@ main() {
     configure_default_file_manager
     deploy_clarity_network
     deploy_desktop_helper
+    deploy_clarity_settings
     if [[ "$USER_ONLY" != "true" ]]; then
         resolve_live_hyprland_env
         deploy_keyd

@@ -1,0 +1,2227 @@
+#!/usr/bin/env python3
+"""clarity-settings — Native Wayland CSD System Settings for Clarity Shell.
+
+Replaces the legacy Quickshell WlrLayer.Top SettingsPanel with a true
+draggable, resizable GTK4 + Libadwaita Wayland CSD window matching
+clarity-files / clarity-monitor / clarity-network:
+  - macOS traffic-light CSD headerbar (close / minimize / maximize) + drag & double-click
+  - Real-time 3-theme sync (Dark / Light / Warm Liquid Obsidian via settings.json)
+  - Full Settings suite: About, Network, Bluetooth, Appearance, Wallpaper, Dock,
+    Desktop App Creator (auto binary icon extraction + copy to target dir),
+    Displays, Notifications, Sound, Keyboard, Touchpad, Fonts, Language & Region
+  - Single-instance Adw.Application (`io.clarity.Settings`), optional `--page <key>`
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import threading
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+os.environ.setdefault("GSK_RENDERER", "cairo")
+os.environ.setdefault("ADW_DISABLE_PORTAL", "1")
+os.environ.setdefault("GDK_DEBUG", "no-portals")
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+gi.require_version("Gdk", "4.0")
+
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
+
+APP_ID = "io.clarity.Settings"
+APP_VERSION = "v4.3"
+CONFIG_BASE = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+CACHE_BASE = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
+SETTINGS_FILE = CONFIG_BASE / "clarity-shell" / "settings.json"
+WALLPAPER_DIR = CONFIG_BASE / "hypr" / "wallpapers"
+TOUCHPAD_SCRIPT = CONFIG_BASE / "hypr" / "scripts" / "touchpad-toggle.sh"
+TOUCHPAD_STATE = CACHE_BASE / "hypr_touchpad_state"
+DESKTOP_HELPER = Path.home() / ".local" / "bin" / "clarity-desktop-helper"
+NETWORK_APP = Path.home() / ".local" / "bin" / "clarity-network"
+
+CLARITY_THEMES: Dict[str, Dict[str, str]] = {
+    "dark": {
+        "bg": "#11151e",
+        "sidebar": "#151a25",
+        "surface": "#181d28",
+        "surface_alt": "#1f2634",
+        "bar_bg": "#181d28",
+        "bar_border": "rgba(255, 255, 255, 0.08)",
+        "card_bg": "rgba(255, 255, 255, 0.045)",
+        "card_border": "rgba(255, 255, 255, 0.09)",
+        "hover": "rgba(255, 255, 255, 0.07)",
+        "sel": "rgba(91, 155, 248, 0.22)",
+        "sel_border": "rgba(91, 155, 248, 0.55)",
+        "text": "#f1f5f9",
+        "text_sec": "#cbd5e1",
+        "text_muted": "#94a3b8",
+        "accent": "#5b9bf8",
+        "accent_soft": "rgba(91, 155, 248, 0.20)",
+        "success": "#34d399",
+        "success_soft": "rgba(52, 211, 153, 0.16)",
+        "danger": "#f87171",
+        "danger_soft": "rgba(248, 113, 113, 0.18)",
+        "dark_scheme": "1",
+    },
+    "light": {
+        "bg": "#f7f9fc",
+        "sidebar": "#eef2f7",
+        "surface": "#ffffff",
+        "surface_alt": "#f1f5f9",
+        "bar_bg": "#f4f6fa",
+        "bar_border": "rgba(16, 24, 40, 0.10)",
+        "card_bg": "rgba(16, 24, 40, 0.03)",
+        "card_border": "rgba(16, 24, 40, 0.09)",
+        "hover": "rgba(16, 24, 40, 0.055)",
+        "sel": "rgba(47, 111, 235, 0.14)",
+        "sel_border": "rgba(47, 111, 235, 0.45)",
+        "text": "#101828",
+        "text_sec": "#344054",
+        "text_muted": "#667085",
+        "accent": "#2f6feb",
+        "accent_soft": "rgba(47, 111, 235, 0.14)",
+        "success": "#0e9f6e",
+        "success_soft": "rgba(14, 159, 110, 0.14)",
+        "danger": "#dc2626",
+        "danger_soft": "rgba(220, 38, 38, 0.12)",
+        "dark_scheme": "0",
+    },
+    "warm": {
+        "bg": "#f7f0e4",
+        "sidebar": "#f1e7d6",
+        "surface": "#fbf5ea",
+        "surface_alt": "#efe4d2",
+        "bar_bg": "#faf3e6",
+        "bar_border": "rgba(42, 26, 8, 0.12)",
+        "card_bg": "rgba(42, 26, 8, 0.035)",
+        "card_border": "rgba(42, 26, 8, 0.10)",
+        "hover": "rgba(42, 26, 8, 0.06)",
+        "sel": "rgba(192, 86, 33, 0.16)",
+        "sel_border": "rgba(192, 86, 33, 0.45)",
+        "text": "#2a2118",
+        "text_sec": "#514236",
+        "text_muted": "#7e6c59",
+        "accent": "#c05621",
+        "accent_soft": "rgba(192, 86, 33, 0.16)",
+        "success": "#4a7c36",
+        "success_soft": "rgba(74, 124, 54, 0.15)",
+        "danger": "#b91c1c",
+        "danger_soft": "rgba(185, 28, 28, 0.13)",
+        "dark_scheme": "0",
+    },
+}
+
+NAV_GROUPS: List[List[Tuple[str, str, str, str]]] = [
+    [
+        ("about", "关于本机", "help-about-symbolic", "#0A84FF"),
+    ],
+    [
+        ("network", "网络", "network-wireless-symbolic", "#0A84FF"),
+        ("bluetooth", "蓝牙", "bluetooth-symbolic", "#0A84FF"),
+    ],
+    [
+        ("appearance", "外观", "video-display-symbolic", "#1C1C1E"),
+        ("wallpaper", "墙纸", "preferences-desktop-wallpaper-symbolic", "#5E5CE6"),
+        ("dock", "桌面与程序坞", "user-desktop-symbolic", "#30B0C7"),
+        ("apps", "应用快捷方式", "view-app-grid-symbolic", "#34C759"),
+        ("displays", "显示器", "preferences-desktop-display-symbolic", "#5856D6"),
+    ],
+    [
+        ("notifications", "通知", "preferences-system-notifications-symbolic", "#FF3B30"),
+        ("sound", "声音", "audio-volume-high-symbolic", "#FF2D55"),
+    ],
+    [
+        ("keyboard", "键盘", "preferences-desktop-keyboard-symbolic", "#8E8E93"),
+        ("touchpad", "触摸板", "input-touchpad-symbolic", "#48484A"),
+        ("fonts", "字体", "font-x-generic-symbolic", "#AF52DE"),
+    ],
+    [
+        ("language", "语言与地区", "preferences-desktop-locale-symbolic", "#636366"),
+    ],
+]
+
+APP_CATEGORIES = [
+    ("Utility", "实用工具"),
+    ("Development", "开发工具"),
+    ("Network", "网络应用"),
+    ("Graphics", "图形图像"),
+    ("AudioVideo", "影音娱乐"),
+    ("Office", "办公文档"),
+    ("Game", "游戏"),
+    ("System", "系统工具"),
+]
+
+
+# ---------------------------------------------------------------------------
+# Shell / system helpers
+# ---------------------------------------------------------------------------
+
+def read_settings() -> Dict[str, Any]:
+    try:
+        data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return data
+    except Exception:
+        pass
+    return {}
+
+
+def write_setting_disk(key: str, value: Any) -> None:
+    data = read_settings()
+    data[key] = value
+    try:
+        SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = SETTINGS_FILE.with_suffix(f".tmp.{os.getpid()}")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, SETTINGS_FILE)
+    except Exception:
+        pass
+
+
+def push_shell_pref(key: str, value: Any) -> None:
+    """Update live Quickshell state via IPC and fall back to disk persistence."""
+    if isinstance(value, bool):
+        raw = "true" if value else "false"
+    else:
+        raw = str(value)
+
+    def _worker() -> None:
+        qs = shutil.which("qs")
+        ok = False
+        if qs:
+            try:
+                r = subprocess.run(
+                    [qs, "-c", "clarity-shell", "ipc", "call", "settings", "applyPref", key, raw],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                    check=False,
+                )
+                ok = (r.returncode == 0)
+            except Exception:
+                ok = False
+        if not ok:
+            write_setting_disk(key, value)
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def run_cmd(argv: List[str], timeout: int = 8) -> Tuple[int, str, str]:
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
+        return r.returncode, r.stdout or "", r.stderr or ""
+    except FileNotFoundError:
+        return 127, "", f"command not found: {argv[0]}"
+    except subprocess.TimeoutExpired:
+        return 124, "", "timeout"
+    except Exception as exc:
+        return 1, "", str(exc)
+
+
+def run_helper_json(args: List[str], timeout: int = 25) -> Dict[str, Any]:
+    helper = str(DESKTOP_HELPER) if DESKTOP_HELPER.is_file() else (shutil.which("clarity-desktop-helper") or "")
+    if not helper:
+        return {"ok": False, "error": "未找到 clarity-desktop-helper（请重新运行 install.sh）"}
+    rc, out, err = run_cmd([sys.executable, helper, *args], timeout=timeout)
+    try:
+        return json.loads(out.strip() or "{}")
+    except Exception:
+        return {"ok": False, "error": err.strip() or f"helper exited with code {rc}"}
+
+
+def format_size(size_bytes: int) -> str:
+    b = int(size_bytes or 0)
+    if b <= 0:
+        return ""
+    if b < 1024:
+        return f"{b} B"
+    if b < 1024 * 1024:
+        return f"{b / 1024:.1f} KiB"
+    return f"{b / (1024 * 1024):.1f} MiB"
+
+
+# ---------------------------------------------------------------------------
+# Reusable card / row widgets matching Clarity native design
+# ---------------------------------------------------------------------------
+
+def make_section_label(text: str) -> Gtk.Label:
+    lbl = Gtk.Label(label=text)
+    lbl.set_xalign(0.0)
+    lbl.add_css_class("cs-section-hdr")
+    return lbl
+
+
+def make_card() -> Gtk.Box:
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+    box.add_css_class("cs-card")
+    return box
+
+
+def add_divider(card: Gtk.Box) -> None:
+    sep = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
+    sep.add_css_class("cs-sep")
+    card.append(sep)
+
+
+def make_row(
+    title: str,
+    subtitle: str = "",
+    right_widget: Optional[Gtk.Widget] = None,
+    mono_title: bool = False,
+) -> Gtk.Box:
+    row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+    row.add_css_class("cs-row")
+
+    left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+    left.set_hexpand(True)
+    left.set_valign(Gtk.Align.CENTER)
+
+    t_lbl = Gtk.Label(label=title)
+    t_lbl.set_xalign(0.0)
+    t_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+    t_lbl.add_css_class("cs-mono" if mono_title else "cs-row-title")
+    left.append(t_lbl)
+
+    if subtitle:
+        s_lbl = Gtk.Label(label=subtitle)
+        s_lbl.set_xalign(0.0)
+        s_lbl.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+        s_lbl.add_css_class("cs-muted")
+        left.append(s_lbl)
+
+    row.append(left)
+    if right_widget is not None:
+        right_widget.set_valign(Gtk.Align.CENTER)
+        row.append(right_widget)
+    return row
+
+
+def make_field_row(
+    label_text: str,
+    placeholder: str = "",
+    mono: bool = False,
+    on_changed: Optional[Callable[[str], None]] = None,
+    extra_widget: Optional[Gtk.Widget] = None,
+) -> Tuple[Gtk.Box, Gtk.Entry]:
+    row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+    row.add_css_class("cs-row")
+
+    lbl = Gtk.Label(label=label_text)
+    lbl.set_xalign(0.0)
+    lbl.set_size_request(126, -1)
+    lbl.add_css_class("cs-row-title")
+    row.append(lbl)
+
+    entry = Gtk.Entry()
+    entry.set_hexpand(True)
+    entry.set_placeholder_text(placeholder)
+    if mono:
+        entry.add_css_class("cs-mono")
+    if on_changed is not None:
+        entry.connect("changed", lambda e: on_changed(e.get_text()))
+    row.append(entry)
+
+    if extra_widget is not None:
+        extra_widget.set_valign(Gtk.Align.CENTER)
+        row.append(extra_widget)
+
+    return row, entry
+
+
+# ---------------------------------------------------------------------------
+# Main Settings Window
+# ---------------------------------------------------------------------------
+
+class ClaritySettingsWindow(Adw.ApplicationWindow):
+    def __init__(self, app: Adw.Application, initial_page: str = "appearance") -> None:
+        super().__init__(application=app, title="系统设置")
+        self.add_css_class("clarity-settings-win")
+        self.set_default_size(960, 680)
+        self.set_size_request(760, 520)
+
+        self._css = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(),
+            self._css,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+        )
+
+        self._settings = read_settings()
+        self._theme_name = str(self._settings.get("themeVariant", "dark")).lower()
+        if self._theme_name not in CLARITY_THEMES:
+            self._theme_name = "dark"
+
+        self._current_page = initial_page
+        self._nav_buttons: Dict[str, Gtk.Button] = {}
+        self._nav_items: List[Tuple[str, str, Gtk.Button]] = []
+        self._page_builders: Dict[str, Callable[[], Gtk.Widget]] = {}
+        self._built_pages: set[str] = set()
+        self._page_refreshers: Dict[str, Callable[[], None]] = {}
+        self._syncing_controls = False
+
+        # Desktop app creator state
+        self._app_selected_icon = ""
+        self._app_selected_icon_label = ""
+        self._app_copy_mode = "file"
+        self._app_category = "Utility"
+        self._app_last_entry: Optional[Dict[str, Any]] = None
+        self._app_created_timer = 0
+        self._app_cat_buttons: Dict[str, Gtk.Button] = {}
+        self._app_mode_buttons: Dict[str, Gtk.Button] = {}
+        self._app_preset_buttons: List[Tuple[str, Gtk.Button]] = []
+
+        self._build_ui()
+        self._apply_theme(self._theme_name)
+        self._watch_settings()
+        self._install_shortcuts()
+        self.select_page(initial_page)
+
+    # ---- Theme sync ---------------------------------------------------------
+    def _watch_settings(self) -> None:
+        self._settings_mon = None
+        try:
+            gfile = Gio.File.new_for_path(str(SETTINGS_FILE))
+            mon = gfile.monitor_file(Gio.FileMonitorFlags.NONE, None)
+            mon.connect("changed", self._on_settings_file_changed)
+            self._settings_mon = mon
+        except Exception:
+            pass
+
+    def _on_settings_file_changed(self, *_args) -> None:
+        self._settings = read_settings()
+        nxt = str(self._settings.get("themeVariant", "dark")).lower()
+        if nxt in CLARITY_THEMES and nxt != self._theme_name:
+            self._apply_theme(nxt)
+
+    def _apply_theme(self, name: str) -> None:
+        if name not in CLARITY_THEMES:
+            name = "dark"
+        self._theme_name = name
+        t = CLARITY_THEMES[name]
+        sm = Adw.StyleManager.get_default()
+        sm.set_color_scheme(
+            Adw.ColorScheme.FORCE_DARK if t["dark_scheme"] == "1" else Adw.ColorScheme.FORCE_LIGHT
+        )
+        css = f"""
+        window.clarity-settings-win {{
+            background-color: {t["bg"]};
+            color: {t["text"]};
+        }}
+        .cs-header {{
+            background-color: {t["bar_bg"]};
+            border-bottom: 1px solid {t["bar_border"]};
+            padding: 8px 14px;
+        }}
+        .cs-dot {{
+            min-width: 12px; min-height: 12px;
+            padding: 0; margin: 0;
+            border-radius: 999px;
+            border: 1px solid rgba(0, 0, 0, 0.18);
+        }}
+        .cs-dot-close {{ background-color: #ff5f57; }}
+        .cs-dot-min   {{ background-color: #febc2e; }}
+        .cs-dot-max   {{ background-color: #28c840; }}
+        .cs-win-title {{
+            font-weight: 600;
+            font-size: 13px;
+            color: {t["text"]};
+        }}
+        .cs-sidebar {{
+            background-color: {t["sidebar"]};
+        }}
+        .cs-paned > separator {{
+            background-color: {t["bar_border"]};
+            min-width: 1px;
+        }}
+        .cs-nav-btn {{
+            background: transparent;
+            border: 1px solid transparent;
+            border-radius: 9px;
+            padding: 6px 10px;
+            margin: 1px 8px;
+            color: {t["text"]};
+        }}
+        .cs-nav-btn:hover {{
+            background-color: {t["hover"]};
+        }}
+        .cs-nav-btn.active {{
+            background-color: {t["accent"]};
+            color: #ffffff;
+        }}
+        .cs-nav-btn.active label {{
+            color: #ffffff;
+            font-weight: 600;
+        }}
+        .cs-nav-badge {{
+            min-width: 24px; min-height: 24px;
+            border-radius: 6px;
+        }}
+        .cs-page-title {{
+            font-size: 20px;
+            font-weight: 700;
+            color: {t["text"]};
+        }}
+        .cs-section-hdr {{
+            font-size: 11.5px;
+            font-weight: 700;
+            color: {t["text_muted"]};
+            margin-top: 4px;
+            margin-bottom: 2px;
+            margin-left: 4px;
+        }}
+        .cs-card {{
+            background-color: {t["surface"]};
+            border: 1px solid {t["card_border"]};
+            border-radius: 12px;
+        }}
+        .cs-row {{
+            padding: 10px 14px;
+            min-height: 26px;
+        }}
+        .cs-row-title {{
+            font-size: 13px;
+            color: {t["text"]};
+        }}
+        .cs-muted {{
+            font-size: 11.5px;
+            color: {t["text_muted"]};
+        }}
+        .cs-mono {{
+            font-family: "JetBrains Mono", monospace;
+            font-size: 12px;
+            color: {t["text"]};
+        }}
+        .cs-sep {{
+            background-color: {t["bar_border"]};
+            min-height: 1px;
+            margin-left: 14px;
+        }}
+        .cs-btn {{
+            background-color: {t["card_bg"]};
+            border: 1px solid {t["card_border"]};
+            border-radius: 8px;
+            padding: 5px 12px;
+            color: {t["text"]};
+            font-size: 12px;
+        }}
+        .cs-btn:hover {{
+            background-color: {t["hover"]};
+        }}
+        .cs-btn.active {{
+            background-color: {t["accent_soft"]};
+            border-color: {t["sel_border"]};
+            color: {t["accent"]};
+            font-weight: 600;
+        }}
+        .cs-btn-primary {{
+            background-color: {t["accent"]};
+            border: 1px solid {t["accent"]};
+            border-radius: 8px;
+            padding: 6px 15px;
+            color: #ffffff;
+            font-weight: 600;
+            font-size: 12.5px;
+        }}
+        .cs-btn-success {{
+            background-color: {t["success"]};
+            border: 1px solid {t["success"]};
+            border-radius: 8px;
+            padding: 6px 15px;
+            color: #ffffff;
+            font-weight: 600;
+            font-size: 12.5px;
+        }}
+        .cs-btn-danger {{
+            background-color: {t["danger_soft"]};
+            border: 1px solid {t["danger"]};
+            border-radius: 8px;
+            padding: 5px 11px;
+            color: {t["danger"]};
+            font-weight: 600;
+            font-size: 12px;
+        }}
+        .cs-chip {{
+            background-color: {t["card_bg"]};
+            border: 1px solid {t["card_border"]};
+            border-radius: 999px;
+            padding: 3px 11px;
+            font-size: 11.5px;
+            color: {t["text_sec"]};
+        }}
+        .cs-chip:hover {{
+            background-color: {t["hover"]};
+        }}
+        .cs-chip.active {{
+            background-color: {t["accent"]};
+            border-color: {t["accent"]};
+            color: #ffffff;
+            font-weight: 600;
+        }}
+        .cs-theme-tile {{
+            background-color: {t["surface_alt"]};
+            border: 2px solid {t["card_border"]};
+            border-radius: 12px;
+            padding: 12px;
+        }}
+        .cs-theme-tile.active {{
+            border-color: {t["accent"]};
+        }}
+        .cs-icon-box {{
+            background-color: {t["surface_alt"]};
+            border: 1px solid {t["card_border"]};
+            border-radius: 14px;
+        }}
+        .cs-cand-btn {{
+            background-color: {t["surface_alt"]};
+            border: 1px solid {t["card_border"]};
+            border-radius: 9px;
+            padding: 4px;
+        }}
+        .cs-cand-btn.active {{
+            border: 2px solid {t["accent"]};
+            background-color: {t["accent_soft"]};
+        }}
+        .cs-action-bar {{
+            background-color: {t["surface"]};
+            border: 1px solid {t["card_border"]};
+            border-radius: 12px;
+            padding: 10px 14px;
+            min-height: 36px;
+        }}
+        .cs-action-bar.success {{
+            background-color: {t["success_soft"]};
+            border-color: {t["success"]};
+        }}
+        .cs-action-bar.error {{
+            background-color: {t["danger_soft"]};
+            border-color: {t["danger"]};
+        }}
+        .cs-ok-text {{
+            color: {t["success"]};
+            font-size: 12.5px;
+            font-weight: 600;
+        }}
+        .cs-err-text {{
+            color: {t["danger"]};
+            font-size: 12.5px;
+            font-weight: 600;
+        }}
+        entry {{
+            background-color: {t["surface_alt"]};
+            color: {t["text"]};
+            border: 1px solid {t["card_border"]};
+            border-radius: 8px;
+            min-height: 30px;
+        }}
+        """
+        self._css.load_from_string(css)
+
+    # ---- Window chrome & layout ---------------------------------------------
+    def _toggle_maximize(self) -> None:
+        # Prefer clarity-wm resizable geometry maximize keeping the bottom Dock visible.
+        if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and shutil.which("hyprctl"):
+            rc, _, _ = run_cmd(["hyprctl", "clarity", "maximize"], timeout=2)
+            if rc == 0:
+                return
+        if self.is_maximized():
+            self.unmaximize()
+        else:
+            self.maximize()
+
+    def _on_header_click(self, _gesture: Gtk.GestureClick, n_press: int, _x: float, _y: float) -> None:
+        if n_press == 2:
+            self._toggle_maximize()
+
+    def _install_shortcuts(self) -> None:
+        ctrl = Gtk.EventControllerKey()
+        ctrl.connect("key-pressed", self._on_key_pressed)
+        self.add_controller(ctrl)
+
+    def _on_key_pressed(self, _ctrl: Gtk.EventControllerKey, keyval: int, _keycode: int, state: Gdk.ModifierType) -> bool:
+        if keyval == Gdk.KEY_Escape:
+            self.close()
+            return True
+        if (state & Gdk.ModifierType.CONTROL_MASK) and keyval in (Gdk.KEY_w, Gdk.KEY_q):
+            self.close()
+            return True
+        if (state & Gdk.ModifierType.CONTROL_MASK) and keyval == Gdk.KEY_f:
+            self._search_entry.grab_focus()
+            return True
+        return False
+
+    def _build_ui(self) -> None:
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+
+        # ---- Draggable CSD HeaderBar with macOS traffic lights ----
+        handle = Gtk.WindowHandle()
+        hbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        hbar.add_css_class("cs-header")
+
+        lights = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=7)
+        lights.set_valign(Gtk.Align.CENTER)
+        for cls, tip, cb in (
+            ("cs-dot-close", "关闭", lambda _b: self.close()),
+            ("cs-dot-min", "最小化", lambda _b: self.minimize()),
+            ("cs-dot-max", "最大化 / 还原", lambda _b: self._toggle_maximize()),
+        ):
+            btn = Gtk.Button()
+            btn.add_css_class("cs-dot")
+            btn.add_css_class(cls)
+            btn.set_tooltip_text(tip)
+            btn.set_focusable(False)
+            btn.connect("clicked", cb)
+            lights.append(btn)
+        hbar.append(lights)
+
+        self._header_title = Gtk.Label(label="系统设置")
+        self._header_title.add_css_class("cs-win-title")
+        self._header_title.set_margin_start(6)
+        hbar.append(self._header_title)
+
+        spacer = Gtk.Box()
+        spacer.set_hexpand(True)
+        hbar.append(spacer)
+
+        self._search_entry = Gtk.SearchEntry()
+        self._search_entry.set_placeholder_text("搜索设置项…")
+        self._search_entry.set_size_request(210, -1)
+        self._search_entry.connect("search-changed", self._on_search_changed)
+        hbar.append(self._search_entry)
+
+        dbl = Gtk.GestureClick()
+        dbl.set_button(1)
+        dbl.connect("pressed", self._on_header_click)
+        hbar.add_controller(dbl)
+
+        handle.set_child(hbar)
+        root.append(handle)
+
+        # ---- Main Paned Split ----
+        paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
+        paned.add_css_class("cs-paned")
+        paned.set_vexpand(True)
+        paned.set_position(236)
+        paned.set_shrink_start_child(False)
+        paned.set_shrink_end_child(False)
+
+        # Left sidebar
+        side_scroll = Gtk.ScrolledWindow()
+        side_scroll.add_css_class("cs-sidebar")
+        side_scroll.set_size_request(210, -1)
+        side_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+
+        side_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        side_box.set_margin_top(10)
+        side_box.set_margin_bottom(12)
+
+        for gi_idx, group in enumerate(NAV_GROUPS):
+            if gi_idx > 0:
+                sep = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
+                sep.set_margin_top(5)
+                sep.set_margin_bottom(5)
+                sep.set_margin_start(14)
+                sep.set_margin_end(14)
+                side_box.append(sep)
+            for key, label, icon_name, badge_hex in group:
+                btn = self._make_nav_button(key, label, icon_name, badge_hex)
+                self._nav_buttons[key] = btn
+                self._nav_items.append((key, label, btn))
+                side_box.append(btn)
+
+        side_scroll.set_child(side_box)
+        paned.set_start_child(side_scroll)
+
+        # Right content stack
+        self._stack = Gtk.Stack()
+        self._stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self._stack.set_transition_duration(120)
+        self._stack.set_hexpand(True)
+        self._stack.set_vexpand(True)
+
+        self._page_builders = {
+            "about": self._build_about_page,
+            "network": self._build_network_page,
+            "bluetooth": self._build_bluetooth_page,
+            "appearance": self._build_appearance_page,
+            "wallpaper": self._build_wallpaper_page,
+            "dock": self._build_dock_page,
+            "apps": self._build_apps_page,
+            "displays": self._build_displays_page,
+            "notifications": self._build_notifications_page,
+            "sound": self._build_sound_page,
+            "keyboard": self._build_keyboard_page,
+            "touchpad": self._build_touchpad_page,
+            "fonts": self._build_fonts_page,
+            "language": self._build_language_page,
+        }
+
+        paned.set_end_child(self._stack)
+        root.append(paned)
+        self.set_content(root)
+
+    def _make_nav_button(self, key: str, label: str, icon_name: str, badge_hex: str) -> Gtk.Button:
+        btn = Gtk.Button()
+        btn.add_css_class("cs-nav-btn")
+        btn.set_has_frame(False)
+
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        badge = Gtk.Box()
+        badge.add_css_class("cs-nav-badge")
+        badge.set_valign(Gtk.Align.CENTER)
+        badge.set_halign(Gtk.Align.CENTER)
+        css_p = Gtk.CssProvider()
+        css_p.load_from_string(f".badge-{key} {{ background-color: {badge_hex}; }}")
+        badge.get_style_context().add_provider(css_p, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        badge.add_css_class(f"badge-{key}")
+
+        ic = Gtk.Image.new_from_icon_name(icon_name)
+        ic.set_pixel_size(14)
+        ic.set_margin_start(5)
+        ic.set_margin_end(5)
+        ic.set_margin_top(5)
+        ic.set_margin_bottom(5)
+        ic_css = Gtk.CssProvider()
+        ic_css.load_from_string("image { color: #ffffff; }")
+        ic.get_style_context().add_provider(ic_css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        badge.append(ic)
+        row.append(badge)
+
+        lbl = Gtk.Label(label=label)
+        lbl.set_xalign(0.0)
+        lbl.set_hexpand(True)
+        row.append(lbl)
+
+        btn.set_child(row)
+        btn.connect("clicked", lambda _b, k=key: self.select_page(k))
+        return btn
+
+    def _on_search_changed(self, entry: Gtk.SearchEntry) -> None:
+        q = entry.get_text().strip().lower()
+        for key, label, btn in self._nav_items:
+            btn.set_visible(q == "" or q in label.lower() or q in key.lower())
+
+    def select_page(self, key: str) -> None:
+        if key not in self._page_builders:
+            key = "appearance"
+        self._current_page = key
+        for k, b in self._nav_buttons.items():
+            if k == key:
+                b.add_css_class("active")
+            else:
+                b.remove_css_class("active")
+
+        title_map = {k: lbl for grp in NAV_GROUPS for k, lbl, _, _ in grp}
+        self._header_title.set_text(f"系统设置 — {title_map.get(key, '')}")
+
+        if key not in self._built_pages:
+            inner = self._page_builders[key]()
+            scroll = Gtk.ScrolledWindow()
+            scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            scroll.set_hexpand(True)
+            scroll.set_vexpand(True)
+
+            wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+            wrap.set_margin_top(20)
+            wrap.set_margin_bottom(24)
+            wrap.set_margin_start(28)
+            wrap.set_margin_end(28)
+
+            hdr = Gtk.Label(label=title_map.get(key, key))
+            hdr.set_xalign(0.0)
+            hdr.add_css_class("cs-page-title")
+            wrap.append(hdr)
+            wrap.append(inner)
+
+            scroll.set_child(wrap)
+            self._stack.add_named(scroll, key)
+            self._built_pages.add(key)
+
+        self._stack.set_visible_child_name(key)
+        refresher = self._page_refreshers.get(key)
+        if refresher is not None:
+            refresher()
+
+    # =========================================================================
+    # Page 1: About
+    # =========================================================================
+    def _build_about_page(self) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+
+        card1 = make_card()
+        card1.append(make_row("Clarity Shell", "桌面外壳 · Quickshell + 原生 GTK4 套件", Gtk.Label(label=APP_VERSION)))
+        add_divider(card1)
+        self._about_hypr = Gtk.Label(label="检测中…")
+        self._about_hypr.add_css_class("cs-muted")
+        card1.append(make_row("窗口管理", "自由重叠窗口 · 点击聚焦 · clarity-wm 原生引擎", self._about_hypr))
+        add_divider(card1)
+        self._about_wm = Gtk.Label(label="检测中…")
+        self._about_wm.add_css_class("cs-muted")
+        card1.append(make_row("clarity-wm 插件", "原生标题栏 · 最小化 · Aero Snap", self._about_wm))
+        box.append(card1)
+
+        card2 = make_card()
+        os_name = platform.system()
+        try:
+            for line in Path("/etc/os-release").read_text("utf-8", errors="ignore").splitlines():
+                if line.startswith("PRETTY_NAME="):
+                    os_name = line.split("=", 1)[1].strip().strip('"')
+                    break
+        except OSError:
+            pass
+        card2.append(make_row("操作系统", os_name, Gtk.Label(label=platform.machine())))
+        add_divider(card2)
+        card2.append(make_row("内核版本", platform.release()))
+        add_divider(card2)
+        card2.append(make_row("配置路径", str(SETTINGS_FILE)))
+        box.append(card2)
+
+        def _refresh() -> None:
+            def _bg() -> None:
+                rc1, out1, _ = run_cmd(["hyprctl", "version", "-j"], timeout=3)
+                hv = "Hyprland"
+                if rc1 == 0:
+                    try:
+                        hv = f"Hyprland {json.loads(out1).get('version', '')}"
+                    except Exception:
+                        pass
+                rc2, out2, _ = run_cmd(["hyprctl", "clarity", "ping"], timeout=3)
+                wm = out2.strip() if rc2 == 0 and out2.strip() else "未加载"
+                GLib.idle_add(self._about_hypr.set_text, hv)
+                GLib.idle_add(self._about_wm.set_text, wm)
+            threading.Thread(target=_bg, daemon=True).start()
+
+        self._page_refreshers["about"] = _refresh
+        return box
+
+    # =========================================================================
+    # Page 2: Network (quick status + Clarity Network native app)
+    # =========================================================================
+    def _build_network_page(self) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+
+        card = make_card()
+        open_btn = Gtk.Button(label="打开网络连接管理器")
+        open_btn.add_css_class("cs-btn-primary")
+        open_btn.connect("clicked", lambda _b: self._launch_detached([str(NETWORK_APP) if NETWORK_APP.is_file() else "clarity-network"]))
+        card.append(make_row("Clarity Network", "管理以太网、Wi-Fi、PPPoE 拨号、VPN 与静态 IP/DNS", open_btn))
+        add_divider(card)
+
+        self._net_wifi_sw = Gtk.Switch()
+        self._net_wifi_sw.connect("state-set", self._on_wifi_switch)
+        card.append(make_row("Wi-Fi 开关", "通过 NetworkManager 开启或关闭无线网卡", self._net_wifi_sw))
+        box.append(card)
+
+        box.append(make_section_label("活跃连接"))
+        self._net_list_card = make_card()
+        box.append(self._net_list_card)
+
+        def _refresh() -> None:
+            def _bg() -> None:
+                _, w_out, _ = run_cmd(["nmcli", "radio", "wifi"], timeout=4)
+                wifi_on = w_out.strip().lower() == "enabled"
+                _, c_out, _ = run_cmd(["nmcli", "-t", "-f", "NAME,TYPE,DEVICE", "connection", "show", "--active"], timeout=4)
+                rows = [line.split(":") for line in c_out.splitlines() if line.strip()]
+                def _apply() -> None:
+                    self._syncing_controls = True
+                    self._net_wifi_sw.set_active(wifi_on)
+                    self._syncing_controls = False
+                    self._clear_box(self._net_list_card)
+                    if not rows:
+                        self._net_list_card.append(make_row("暂无活跃连接", "请点击上方「打开网络连接管理器」配置网络"))
+                    else:
+                        for i, parts in enumerate(rows):
+                            if i > 0:
+                                add_divider(self._net_list_card)
+                            cname = parts[0] if len(parts) > 0 else ""
+                            ctype = parts[1] if len(parts) > 1 else ""
+                            cdev = parts[2] if len(parts) > 2 else ""
+                            lbl = Gtk.Label(label=cdev)
+                            lbl.add_css_class("cs-mono")
+                            self._net_list_card.append(make_row(cname, ctype, lbl))
+                GLib.idle_add(_apply)
+            threading.Thread(target=_bg, daemon=True).start()
+
+        self._page_refreshers["network"] = _refresh
+        return box
+
+    def _on_wifi_switch(self, _sw: Gtk.Switch, state: bool) -> bool:
+        if self._syncing_controls:
+            return False
+        threading.Thread(target=lambda: run_cmd(["nmcli", "radio", "wifi", "on" if state else "off"]), daemon=True).start()
+        return False
+
+    # =========================================================================
+    # Page 3: Bluetooth
+    # =========================================================================
+    def _build_bluetooth_page(self) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+
+        card = make_card()
+        self._bt_sw = Gtk.Switch()
+        self._bt_sw.connect("state-set", self._on_bt_switch)
+        card.append(make_row("蓝牙开关", "开启后可连接音频、键鼠等蓝牙设备", self._bt_sw))
+        add_divider(card)
+        scan_btn = Gtk.Button(label="刷新设备列表")
+        scan_btn.add_css_class("cs-btn")
+        scan_btn.connect("clicked", lambda _b: self._page_refreshers["bluetooth"]())
+        card.append(make_row("已配对 / 已知设备", "使用 bluetoothctl 管理连接状态", scan_btn))
+        box.append(card)
+
+        self._bt_list_card = make_card()
+        box.append(self._bt_list_card)
+
+        def _refresh() -> None:
+            def _bg() -> None:
+                _, s_out, _ = run_cmd(["bluetoothctl", "show"], timeout=4)
+                powered = "Powered: yes" in s_out
+                _, d_out, _ = run_cmd(["bluetoothctl", "devices"], timeout=4)
+                devs: List[Tuple[str, str, bool]] = []
+                for line in d_out.splitlines():
+                    m = re.match(r"Device\s+([0-9A-Fa-f:]{17})\s+(.+)", line.strip())
+                    if m:
+                        mac, name = m.group(1), m.group(2)
+                        _, info, _ = run_cmd(["bluetoothctl", "info", mac], timeout=3)
+                        devs.append((mac, name, "Connected: yes" in info))
+                def _apply() -> None:
+                    self._syncing_controls = True
+                    self._bt_sw.set_active(powered)
+                    self._syncing_controls = False
+                    self._clear_box(self._bt_list_card)
+                    if not devs:
+                        self._bt_list_card.append(make_row("暂无蓝牙设备", "请开启蓝牙或通过控制中心蓝牙面板配对"))
+                        return
+                    for i, (mac, name, conn) in enumerate(devs):
+                        if i > 0:
+                            add_divider(self._bt_list_card)
+                        btn = Gtk.Button(label="断开" if conn else "连接")
+                        btn.add_css_class("cs-btn-danger" if conn else "cs-btn-primary")
+                        btn.connect("clicked", lambda _b, m=mac, c=conn: self._bt_toggle_dev(m, c))
+                        self._bt_list_card.append(make_row(name, f"{mac} · {'已连接' if conn else '未连接'}", btn))
+                GLib.idle_add(_apply)
+            threading.Thread(target=_bg, daemon=True).start()
+
+        self._page_refreshers["bluetooth"] = _refresh
+        return box
+
+    def _on_bt_switch(self, _sw: Gtk.Switch, state: bool) -> bool:
+        if self._syncing_controls:
+            return False
+        def _bg() -> None:
+            if state:
+                run_cmd(["rfkill", "unblock", "bluetooth"], timeout=3)
+            run_cmd(["bluetoothctl", "power", "on" if state else "off"], timeout=4)
+            GLib.idle_add(self._page_refreshers["bluetooth"])
+        threading.Thread(target=_bg, daemon=True).start()
+        return False
+
+    def _bt_toggle_dev(self, mac: str, connected: bool) -> None:
+        def _bg() -> None:
+            run_cmd(["bluetoothctl", "disconnect" if connected else "connect", mac], timeout=10)
+            GLib.idle_add(self._page_refreshers["bluetooth"])
+        threading.Thread(target=_bg, daemon=True).start()
+
+    # =========================================================================
+    # Page 4: Appearance
+    # =========================================================================
+    def _build_appearance_page(self) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+
+        box.append(make_section_label("Liquid Obsidian 主题"))
+        grid = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        grid.set_homogeneous(True)
+
+        self._theme_tiles: Dict[str, Gtk.Button] = {}
+        for key, label, desc, bg_hex, accent_hex in (
+            ("dark", "深色 Dark", "暗夜黑曜石质感", "#11151e", "#5b9bf8"),
+            ("light", "浅色 Light", "清爽通透日间风格", "#f7f9fc", "#2f6feb"),
+            ("warm", "暖色 Warm", "羊皮纸护眼暖调", "#f7f0e4", "#c05621"),
+        ):
+            btn = Gtk.Button()
+            btn.add_css_class("cs-theme-tile")
+            if key == self._theme_name:
+                btn.add_css_class("active")
+
+            col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            swatch = Gtk.Box()
+            swatch.set_size_request(-1, 68)
+            sw_css = Gtk.CssProvider()
+            sw_css.load_from_string(
+                f".sw-{key} {{ background: linear-gradient(135deg, {bg_hex} 65%, {accent_hex} 100%); border-radius: 8px; border: 1px solid rgba(128,128,128,0.25); }}"
+            )
+            swatch.get_style_context().add_provider(sw_css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+            swatch.add_css_class(f"sw-{key}")
+            col.append(swatch)
+
+            l1 = Gtk.Label(label=label)
+            l1.set_xalign(0.0)
+            l1.add_css_class("cs-row-title")
+            col.append(l1)
+
+            l2 = Gtk.Label(label=desc)
+            l2.set_xalign(0.0)
+            l2.add_css_class("cs-muted")
+            col.append(l2)
+
+            btn.set_child(col)
+            btn.connect("clicked", lambda _b, k=key: self._set_theme(k))
+            self._theme_tiles[key] = btn
+            grid.append(btn)
+
+        box.append(grid)
+
+        note = Gtk.Label(label="切换主题会实时同步到 Dock、通知、clarity-wm 原生标题栏与所有 Clarity 独立应用，并持久化到 settings.json。")
+        note.set_xalign(0.0)
+        note.set_wrap(True)
+        note.add_css_class("cs-muted")
+        box.append(note)
+        return box
+
+    def _set_theme(self, key: str) -> None:
+        for k, b in self._theme_tiles.items():
+            if k == key:
+                b.add_css_class("active")
+            else:
+                b.remove_css_class("active")
+        self._apply_theme(key)
+        push_shell_pref("themeVariant", key)
+
+    # =========================================================================
+    # Page 5: Wallpaper
+    # =========================================================================
+    def _build_wallpaper_page(self) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+
+        top = make_card()
+        add_btn = Gtk.Button(label="导入墙纸图片…")
+        add_btn.add_css_class("cs-btn-primary")
+        add_btn.connect("clicked", self._on_import_wallpaper)
+        top.append(make_row("墙纸目录", str(WALLPAPER_DIR), add_btn))
+        box.append(top)
+
+        self._wp_flow = Gtk.FlowBox()
+        self._wp_flow.set_selection_mode(Gtk.SelectionMode.NONE)
+        self._wp_flow.set_max_children_per_line(3)
+        self._wp_flow.set_column_spacing(10)
+        self._wp_flow.set_row_spacing(10)
+        box.append(self._wp_flow)
+
+        def _refresh() -> None:
+            child = self._wp_flow.get_first_child()
+            while child is not None:
+                nxt = child.get_next_sibling()
+                self._wp_flow.remove(child)
+                child = nxt
+            WALLPAPER_DIR.mkdir(parents=True, exist_ok=True)
+            imgs = sorted(
+                p for p in WALLPAPER_DIR.iterdir()
+                if p.is_file() and p.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp")
+            )
+            cur = str(read_settings().get("wallpaperPath", ""))
+            if not imgs:
+                empty = Gtk.Label(label="暂无墙纸，点击上方「导入墙纸图片…」添加到 ~/.config/hypr/wallpapers/")
+                empty.add_css_class("cs-muted")
+                self._wp_flow.append(empty)
+                return
+            for p in imgs:
+                btn = Gtk.Button()
+                btn.add_css_class("cs-theme-tile")
+                if str(p) == cur:
+                    btn.add_css_class("active")
+                col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+                pic = Gtk.Picture.new_for_filename(str(p))
+                pic.set_size_request(180, 108)
+                pic.set_content_fit(Gtk.ContentFit.COVER)
+                col.append(pic)
+                lbl = Gtk.Label(label=p.name)
+                lbl.set_ellipsize(Pango.EllipsizeMode.END)
+                lbl.set_max_width_chars(22)
+                lbl.add_css_class("cs-muted")
+                col.append(lbl)
+                btn.set_child(col)
+                btn.connect("clicked", lambda _b, path=str(p): self._apply_wallpaper(path))
+                self._wp_flow.append(btn)
+
+        self._page_refreshers["wallpaper"] = _refresh
+        return box
+
+    def _on_import_wallpaper(self, _btn: Gtk.Button) -> None:
+        dialog = Gtk.FileDialog()
+        dialog.set_title("选择墙纸图片")
+        flt = Gtk.FileFilter()
+        flt.set_name("图片文件 (PNG, JPG, WebP)")
+        for pat in ("*.png", "*.jpg", "*.jpeg", "*.webp"):
+            flt.add_pattern(pat)
+        store = Gio.ListStore.new(Gtk.FileFilter)
+        store.append(flt)
+        dialog.set_filters(store)
+
+        def _done(d: Gtk.FileDialog, res: Gio.AsyncResult) -> None:
+            try:
+                gf = d.open_finish(res)
+                if gf and gf.get_path():
+                    src = Path(gf.get_path())
+                    WALLPAPER_DIR.mkdir(parents=True, exist_ok=True)
+                    dst = WALLPAPER_DIR / src.name
+                    if dst.resolve() != src.resolve():
+                        shutil.copy2(src, dst)
+                    self._apply_wallpaper(str(dst))
+            except GLib.Error:
+                pass
+
+        dialog.open(self, None, _done)
+
+    def _apply_wallpaper(self, path: str) -> None:
+        push_shell_pref("wallpaperPath", path)
+        def _bg() -> None:
+            rc, out, _ = run_cmd(["hyprctl", "monitors", "-j"], timeout=3)
+            if rc == 0:
+                try:
+                    for m in json.loads(out):
+                        name = m.get("name", "")
+                        if name:
+                            run_cmd(["hyprctl", "hyprpaper", "wallpaper", f"{name},{path}"], timeout=3)
+                except Exception:
+                    pass
+            GLib.idle_add(self._page_refreshers["wallpaper"])
+        threading.Thread(target=_bg, daemon=True).start()
+
+    # =========================================================================
+    # Page 6: Desktop & Dock
+    # =========================================================================
+    def _build_dock_page(self) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+
+        card = make_card()
+        cur_sz = int(read_settings().get("dockIconSize", 34))
+        self._dock_sz_lbl = Gtk.Label(label=f"{cur_sz} px")
+        self._dock_sz_lbl.add_css_class("cs-mono")
+
+        scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 24, 44, 1)
+        scale.set_value(cur_sz)
+        scale.set_size_request(210, -1)
+        scale.set_draw_value(False)
+        scale.connect("value-changed", self._on_dock_size_changed)
+
+        ctrl = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        ctrl.append(scale)
+        ctrl.append(self._dock_sz_lbl)
+        card.append(make_row("程序坞图标大小", "实时调整底栏应用图标尺寸（24–44 px）", ctrl))
+        add_divider(card)
+
+        self._fm_lbl = Gtk.Label(label="检测中…")
+        self._fm_lbl.add_css_class("cs-mono")
+        card.append(make_row("默认文档管理器", "inode/directory 默认应用", self._fm_lbl))
+        box.append(card)
+
+        def _refresh() -> None:
+            def _bg() -> None:
+                _, out, _ = run_cmd(["xdg-mime", "query", "default", "inode/directory"], timeout=3)
+                GLib.idle_add(self._fm_lbl.set_text, out.strip() or "未设置")
+            threading.Thread(target=_bg, daemon=True).start()
+
+        self._page_refreshers["dock"] = _refresh
+        return box
+
+    def _on_dock_size_changed(self, scale: Gtk.Scale) -> None:
+        v = int(round(scale.get_value()))
+        self._dock_sz_lbl.set_text(f"{v} px")
+        push_shell_pref("dockIconSize", v)
+
+    # =========================================================================
+    # Page 7: Desktop App Creator (Native GTK4 + Async Binary Icon Extraction)
+    # =========================================================================
+    def _build_apps_page(self) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+
+        # 1. Source binary
+        box.append(make_section_label("1. 选择下载的二进制文件"))
+        c1 = make_card()
+
+        browse_bin_btn = Gtk.Button(label="浏览文件…")
+        browse_bin_btn.add_css_class("cs-btn")
+        browse_bin_btn.connect("clicked", lambda _b: self._pick_native_file("binary"))
+        r_src, self._app_src_entry = make_field_row(
+            "二进制文件路径",
+            "/path/to/downloaded.AppImage 或 ELF 可执行文件",
+            mono=True,
+            extra_widget=browse_bin_btn,
+        )
+        c1.append(r_src)
+
+        inspect_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        inspect_row.add_css_class("cs-row")
+        self._app_inspect_btn = Gtk.Button(label="解析并提取 Logo")
+        self._app_inspect_btn.add_css_class("cs-btn-primary")
+        self._app_inspect_btn.connect("clicked", lambda _b: self._apps_inspect(self._app_src_entry.get_text()))
+        inspect_row.append(self._app_inspect_btn)
+
+        self._app_kind_lbl = Gtk.Label(label="")
+        self._app_kind_lbl.add_css_class("cs-muted")
+        self._app_kind_lbl.set_hexpand(True)
+        self._app_kind_lbl.set_xalign(1.0)
+        inspect_row.append(self._app_kind_lbl)
+        c1.append(inspect_row)
+
+        add_divider(c1)
+        dl_wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        dl_wrap.add_css_class("cs-row")
+        dl_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        dl_t = Gtk.Label(label="最近下载的可执行文件（点击自动填入并提取图标）")
+        dl_t.set_xalign(0.0)
+        dl_t.set_hexpand(True)
+        dl_t.add_css_class("cs-muted")
+        dl_hdr.append(dl_t)
+        dl_ref = Gtk.Button(label="刷新")
+        dl_ref.add_css_class("cs-btn")
+        dl_ref.connect("clicked", lambda _b: self._apps_scan_downloads())
+        dl_hdr.append(dl_ref)
+        dl_wrap.append(dl_hdr)
+
+        self._app_dl_flow = Gtk.FlowBox()
+        self._app_dl_flow.set_selection_mode(Gtk.SelectionMode.NONE)
+        self._app_dl_flow.set_column_spacing(6)
+        self._app_dl_flow.set_row_spacing(6)
+        dl_wrap.append(self._app_dl_flow)
+        c1.append(dl_wrap)
+        box.append(c1)
+
+        # 2. Logo preview & candidates
+        box.append(make_section_label("2. 自动提取的 Logo 图标"))
+        c2 = make_card()
+        icon_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+        icon_row.add_css_class("cs-row")
+
+        icon_frame = Gtk.Box()
+        icon_frame.add_css_class("cs-icon-box")
+        icon_frame.set_size_request(62, 62)
+        icon_frame.set_halign(Gtk.Align.CENTER)
+        icon_frame.set_valign(Gtk.Align.CENTER)
+        self._app_icon_preview = Gtk.Image.new_from_icon_name("application-x-executable-symbolic")
+        self._app_icon_preview.set_pixel_size(46)
+        self._app_icon_preview.set_margin_start(8)
+        self._app_icon_preview.set_margin_end(8)
+        self._app_icon_preview.set_margin_top(8)
+        self._app_icon_preview.set_margin_bottom(8)
+        icon_frame.append(self._app_icon_preview)
+        icon_row.append(icon_frame)
+
+        icon_info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        icon_info.set_hexpand(True)
+        icon_info.set_valign(Gtk.Align.CENTER)
+        self._app_icon_title = Gtk.Label(label="选择二进制文件后自动从 AppImage / ELF / 同目录提取 Logo")
+        self._app_icon_title.set_xalign(0.0)
+        self._app_icon_title.set_ellipsize(Pango.EllipsizeMode.END)
+        self._app_icon_title.add_css_class("cs-row-title")
+        icon_info.append(self._app_icon_title)
+
+        self._app_icon_path_lbl = Gtk.Label(label="")
+        self._app_icon_path_lbl.set_xalign(0.0)
+        self._app_icon_path_lbl.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+        self._app_icon_path_lbl.add_css_class("cs-muted")
+        icon_info.append(self._app_icon_path_lbl)
+
+        self._app_cand_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self._app_cand_box.set_margin_top(2)
+        icon_info.append(self._app_cand_box)
+        icon_row.append(icon_info)
+
+        custom_ic_btn = Gtk.Button(label="自定义图标…")
+        custom_ic_btn.add_css_class("cs-btn")
+        custom_ic_btn.set_valign(Gtk.Align.CENTER)
+        custom_ic_btn.connect("clicked", lambda _b: self._pick_native_file("icon"))
+        icon_row.append(custom_ic_btn)
+        c2.append(icon_row)
+        box.append(c2)
+
+        # 3. Target directory & copy mode
+        box.append(make_section_label("3. 复制二进制到指定目录"))
+        c3 = make_card()
+        browse_dir_btn = Gtk.Button(label="选择目录…")
+        browse_dir_btn.add_css_class("cs-btn")
+        browse_dir_btn.connect("clicked", lambda _b: self._pick_native_file("dir"))
+        r_dst, self._app_dst_entry = make_field_row(
+            "目标目录",
+            "~/.local/bin",
+            mono=True,
+            extra_widget=browse_dir_btn,
+        )
+        default_dst = str(Path.home() / ".local" / "bin")
+        self._app_dst_entry.set_text(default_dst)
+        c3.append(r_dst)
+
+        preset_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        preset_row.add_css_class("cs-row")
+        self._app_preset_buttons.clear()
+        for plabel, ppath in (
+            ("~/.local/bin", str(Path.home() / ".local" / "bin")),
+            ("~/Applications", str(Path.home() / "Applications")),
+            ("~/.local/opt", str(Path.home() / ".local" / "opt")),
+        ):
+            pb = Gtk.Button(label=plabel)
+            pb.add_css_class("cs-chip")
+            if ppath == default_dst:
+                pb.add_css_class("active")
+            pb.connect("clicked", lambda _b, p=ppath: self._set_app_target_dir(p))
+            self._app_preset_buttons.append((ppath, pb))
+            preset_row.append(pb)
+        c3.append(preset_row)
+
+        add_divider(c3)
+        mode_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self._app_mode_buttons.clear()
+        for mkey, mlabel in (("file", "单文件"), ("dir", "整个应用目录")):
+            mb = Gtk.Button(label=mlabel)
+            mb.add_css_class("cs-btn")
+            if mkey == self._app_copy_mode:
+                mb.add_css_class("active")
+            mb.connect("clicked", lambda _b, k=mkey: self._set_app_copy_mode(k))
+            self._app_mode_buttons[mkey] = mb
+            mode_box.append(mb)
+        self._app_mode_desc_row = make_row("复制方式", "仅复制该二进制文件并赋予可执行权限（适合 AppImage / 单文件）", mode_box)
+        c3.append(self._app_mode_desc_row)
+        box.append(c3)
+
+        # 4. Desktop metadata
+        box.append(make_section_label("4. Desktop 快捷方式信息"))
+        c4 = make_card()
+        r_name, self._app_name_entry = make_field_row("应用名称", "例如：Magpie / Cursor")
+        c4.append(r_name)
+        r_slug, self._app_slug_entry = make_field_row("快捷方式 ID", "自动生成（英文/数字/短横线）", mono=True)
+        c4.append(r_slug)
+        r_cmt, self._app_cmt_entry = make_field_row("应用简介", "可选描述")
+        c4.append(r_cmt)
+        r_args, self._app_args_entry = make_field_row("启动参数", "可选，例如：--ozone-platform=wayland", mono=True)
+        c4.append(r_args)
+        r_wm, self._app_wm_entry = make_field_row("窗口类 (WMClass)", "用于底栏图标匹配（可选）", mono=True)
+        c4.append(r_wm)
+
+        add_divider(c4)
+        cat_wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        cat_wrap.add_css_class("cs-row")
+        cat_lbl = Gtk.Label(label="应用分类")
+        cat_lbl.set_xalign(0.0)
+        cat_lbl.add_css_class("cs-row-title")
+        cat_wrap.append(cat_lbl)
+        cat_flow = Gtk.FlowBox()
+        cat_flow.set_selection_mode(Gtk.SelectionMode.NONE)
+        cat_flow.set_column_spacing(6)
+        cat_flow.set_row_spacing(6)
+        self._app_cat_buttons.clear()
+        for ck, cl in APP_CATEGORIES:
+            cb = Gtk.Button(label=cl)
+            cb.add_css_class("cs-chip")
+            if ck == self._app_category:
+                cb.add_css_class("active")
+            cb.connect("clicked", lambda _b, k=ck: self._set_app_category(k))
+            self._app_cat_buttons[ck] = cb
+            cat_flow.append(cb)
+        cat_wrap.append(cat_flow)
+        c4.append(cat_wrap)
+
+        add_divider(c4)
+        self._app_term_sw = Gtk.Switch()
+        c4.append(make_row("在终端中运行", "命令行工具开启此项，图形界面程序保持关闭", self._app_term_sw))
+        add_divider(c4)
+        self._app_pin_sw = Gtk.Switch()
+        self._app_pin_sw.set_active(True)
+        c4.append(make_row("创建后自动固定到底栏 (Dock)", "写入 ~/.local/share/applications/ 后立即固定到程序坞", self._app_pin_sw))
+        box.append(c4)
+
+        # Fixed-height inline feedback & action bar right next to the primary button (zero jitter!)
+        self._app_action_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self._app_action_bar.add_css_class("cs-action-bar")
+
+        self._app_status_lbl = Gtk.Label(label="将复制二进制到目标目录并写入 ~/.local/share/applications/")
+        self._app_status_lbl.set_xalign(0.0)
+        self._app_status_lbl.set_hexpand(True)
+        self._app_status_lbl.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+        self._app_status_lbl.add_css_class("cs-muted")
+        self._app_action_bar.append(self._app_status_lbl)
+
+        self._app_launch_new_btn = Gtk.Button(label="立即启动")
+        self._app_launch_new_btn.add_css_class("cs-btn")
+        self._app_launch_new_btn.set_visible(False)
+        self._app_launch_new_btn.connect("clicked", lambda _b: self._apps_launch_entry(self._app_last_entry))
+        self._app_action_bar.append(self._app_launch_new_btn)
+
+        reset_btn = Gtk.Button(label="重置")
+        reset_btn.add_css_class("cs-btn")
+        reset_btn.connect("clicked", lambda _b: self._apps_reset_form())
+        self._app_action_bar.append(reset_btn)
+
+        self._app_create_btn = Gtk.Button(label="复制并创建 Desktop")
+        self._app_create_btn.add_css_class("cs-btn-primary")
+        self._app_create_btn.connect("clicked", lambda _b: self._apps_install())
+        self._app_action_bar.append(self._app_create_btn)
+        box.append(self._app_action_bar)
+
+        # 5. Managed apps list
+        self._app_managed_hdr = make_section_label("已创建的自定义应用")
+        box.append(self._app_managed_hdr)
+        self._app_managed_card = make_card()
+        box.append(self._app_managed_card)
+
+        def _refresh() -> None:
+            self._apps_scan_downloads()
+            self._apps_refresh_managed()
+
+        self._page_refreshers["apps"] = _refresh
+        return box
+
+    def _set_app_status(self, kind: str, text: str) -> None:
+        self._app_action_bar.remove_css_class("success")
+        self._app_action_bar.remove_css_class("error")
+        self._app_status_lbl.remove_css_class("cs-muted")
+        self._app_status_lbl.remove_css_class("cs-ok-text")
+        self._app_status_lbl.remove_css_class("cs-err-text")
+        if kind == "success":
+            self._app_action_bar.add_css_class("success")
+            self._app_status_lbl.add_css_class("cs-ok-text")
+        elif kind == "error":
+            self._app_action_bar.add_css_class("error")
+            self._app_status_lbl.add_css_class("cs-err-text")
+        else:
+            self._app_status_lbl.add_css_class("cs-muted")
+        self._app_status_lbl.set_text(text)
+
+    def _set_app_target_dir(self, path: str) -> None:
+        self._app_dst_entry.set_text(path)
+        for p, b in self._app_preset_buttons:
+            if p == path:
+                b.add_css_class("active")
+            else:
+                b.remove_css_class("active")
+
+    def _set_app_copy_mode(self, mode: str) -> None:
+        self._app_copy_mode = mode
+        for k, b in self._app_mode_buttons.items():
+            if k == mode:
+                b.add_css_class("active")
+            else:
+                b.remove_css_class("active")
+
+    def _set_app_category(self, cat: str) -> None:
+        self._app_category = cat
+        for k, b in self._app_cat_buttons.items():
+            if k == cat:
+                b.add_css_class("active")
+            else:
+                b.remove_css_class("active")
+
+    def _pick_native_file(self, kind: str) -> None:
+        dialog = Gtk.FileDialog()
+        if kind == "dir":
+            dialog.set_title("选择二进制复制目标目录")
+            start = Path(os.path.expanduser(self._app_dst_entry.get_text() or "~"))
+            if not start.is_dir():
+                start = Path.home()
+            dialog.set_initial_folder(Gio.File.new_for_path(str(start)))
+
+            def _done_dir(d: Gtk.FileDialog, res: Gio.AsyncResult) -> None:
+                try:
+                    gf = d.select_folder_finish(res)
+                    if gf and gf.get_path():
+                        self._set_app_target_dir(gf.get_path())
+                except GLib.Error:
+                    pass
+
+            dialog.select_folder(self, None, _done_dir)
+            return
+
+        if kind == "icon":
+            dialog.set_title("选择自定义应用图标")
+            start = Path.home() / "Pictures"
+            if not start.is_dir():
+                start = Path.home()
+            dialog.set_initial_folder(Gio.File.new_for_path(str(start)))
+            flt = Gtk.FileFilter()
+            flt.set_name("图标文件 (SVG, PNG, ICO, WebP)")
+            for pat in ("*.svg", "*.png", "*.ico", "*.webp", "*.jpg", "*.jpeg"):
+                flt.add_pattern(pat)
+            store = Gio.ListStore.new(Gtk.FileFilter)
+            store.append(flt)
+            dialog.set_filters(store)
+
+            def _done_icon(d: Gtk.FileDialog, res: Gio.AsyncResult) -> None:
+                try:
+                    gf = d.open_finish(res)
+                    if gf and gf.get_path():
+                        self._set_app_icon_preview(gf.get_path(), "自定义图标")
+                except GLib.Error:
+                    pass
+
+            dialog.open(self, None, _done_icon)
+            return
+
+        dialog.set_title("选择下载的二进制文件")
+        start = Path.home() / "Downloads"
+        if not start.is_dir():
+            start = Path.home()
+        dialog.set_initial_folder(Gio.File.new_for_path(str(start)))
+
+        def _done_bin(d: Gtk.FileDialog, res: Gio.AsyncResult) -> None:
+            try:
+                gf = d.open_finish(res)
+                if gf and gf.get_path():
+                    self._app_src_entry.set_text(gf.get_path())
+                    self._apps_inspect(gf.get_path())
+            except GLib.Error:
+                pass
+
+        dialog.open(self, None, _done_bin)
+
+    def _set_app_icon_preview(self, path: str, label: str) -> None:
+        self._app_selected_icon = path
+        self._app_selected_icon_label = label
+        self._app_icon_title.set_text(label or "已提取图标")
+        self._app_icon_path_lbl.set_text(path)
+        if path and Path(path).is_file():
+            self._app_icon_preview.set_from_file(path)
+        else:
+            self._app_icon_preview.set_from_icon_name("application-x-executable-symbolic")
+
+    def _apps_reset_form(self) -> None:
+        self._app_src_entry.set_text("")
+        self._set_app_target_dir(str(Path.home() / ".local" / "bin"))
+        self._set_app_copy_mode("file")
+        self._app_name_entry.set_text("")
+        self._app_slug_entry.set_text("")
+        self._app_cmt_entry.set_text("")
+        self._app_args_entry.set_text("")
+        self._app_wm_entry.set_text("")
+        self._set_app_category("Utility")
+        self._app_term_sw.set_active(False)
+        self._app_kind_lbl.set_text("")
+        self._app_selected_icon = ""
+        self._app_icon_title.set_text("选择二进制文件后自动从 AppImage / ELF / 同目录提取 Logo")
+        self._app_icon_path_lbl.set_text("")
+        self._app_icon_preview.set_from_icon_name("application-x-executable-symbolic")
+        self._clear_box(self._app_cand_box)
+        self._app_launch_new_btn.set_visible(False)
+        self._set_app_status("info", "将复制二进制到目标目录并写入 ~/.local/share/applications/")
+
+    def _apps_scan_downloads(self) -> None:
+        def _bg() -> None:
+            res = run_helper_json(["scan-downloads"], timeout=10)
+            items = res.get("items", []) if res.get("ok") else []
+
+            def _apply() -> None:
+                child = self._app_dl_flow.get_first_child()
+                while child is not None:
+                    nxt = child.get_next_sibling()
+                    self._app_dl_flow.remove(child)
+                    child = nxt
+                if not items:
+                    lbl = Gtk.Label(label="~/Downloads 中暂未发现可执行二进制文件")
+                    lbl.add_css_class("cs-muted")
+                    self._app_dl_flow.append(lbl)
+                    return
+                for it in items:
+                    b = Gtk.Button(label=it.get("name", ""))
+                    b.add_css_class("cs-chip")
+                    p = it.get("path", "")
+                    b.connect("clicked", lambda _btn, path=p: (self._app_src_entry.set_text(path), self._apps_inspect(path)))
+                    self._app_dl_flow.append(b)
+
+            GLib.idle_add(_apply)
+
+        threading.Thread(target=_bg, daemon=True).start()
+
+    def _apps_inspect(self, path: str) -> None:
+        p = path.strip()
+        if not p:
+            self._set_app_status("error", "请先选择或输入二进制文件路径")
+            return
+        self._app_inspect_btn.set_sensitive(False)
+        self._app_inspect_btn.set_label("提取中…")
+        self._set_app_status("info", "正在分析二进制文件并提取内嵌 Logo…")
+
+        def _bg() -> None:
+            res = run_helper_json(["inspect", p], timeout=30)
+
+            def _apply() -> None:
+                self._app_inspect_btn.set_sensitive(True)
+                self._app_inspect_btn.set_label("解析并提取 Logo")
+                if not res.get("ok"):
+                    self._set_app_status("error", str(res.get("error", "解析失败")))
+                    return
+                self._app_src_entry.set_text(str(res.get("sourcePath", p)))
+                self._app_name_entry.set_text(str(res.get("name", "")))
+                self._app_slug_entry.set_text(str(res.get("slug", "")))
+                self._app_cmt_entry.set_text(str(res.get("comment", "")))
+                self._app_wm_entry.set_text(str(res.get("wmClass", "")))
+                self._app_term_sw.set_active(bool(res.get("terminal", False)))
+                self._set_app_category(str(res.get("category", "Utility")))
+                sz = format_size(int(res.get("sizeBytes", 0)))
+                self._app_kind_lbl.set_text(f"{res.get('binaryKindLabel', '')}{(' · ' + sz) if sz else ''}")
+
+                sel_icon = str(res.get("selectedIcon", ""))
+                sel_lbl = str(res.get("selectedIconLabel", ""))
+                self._set_app_icon_preview(sel_icon, sel_lbl)
+
+                self._clear_box(self._app_cand_box)
+                cands = res.get("candidates", [])
+                cand_btns: List[Tuple[str, Gtk.Button]] = []
+                for c in cands[:6]:
+                    cp = str(c.get("path", ""))
+                    cl = str(c.get("label", ""))
+                    if not cp or not Path(cp).is_file():
+                        continue
+                    cb = Gtk.Button()
+                    cb.add_css_class("cs-cand-btn")
+                    if cp == sel_icon:
+                        cb.add_css_class("active")
+                    cb.set_tooltip_text(cl)
+                    im = Gtk.Image.new_from_file(cp)
+                    im.set_pixel_size(26)
+                    cb.set_child(im)
+
+                    def _pick_c(_btn: Gtk.Button, ip: str = cp, il: str = cl) -> None:
+                        self._set_app_icon_preview(ip, il)
+                        for p0, b0 in cand_btns:
+                            if p0 == ip:
+                                b0.add_css_class("active")
+                            else:
+                                b0.remove_css_class("active")
+
+                    cb.connect("clicked", _pick_c)
+                    cand_btns.append((cp, cb))
+                    self._app_cand_box.append(cb)
+
+                self._set_app_status("info", f"已识别 {res.get('name', '')} · {sel_lbl}")
+
+            GLib.idle_add(_apply)
+
+        threading.Thread(target=_bg, daemon=True).start()
+
+    def _apps_install(self) -> None:
+        src = self._app_src_entry.get_text().strip()
+        dst = self._app_dst_entry.get_text().strip()
+        name = self._app_name_entry.get_text().strip()
+        if not src:
+            self._set_app_status("error", "请先选择要安装的二进制文件")
+            return
+        if not dst:
+            self._set_app_status("error", "请指定二进制复制的目标目录")
+            return
+        if not name:
+            self._set_app_status("error", "请填写应用名称")
+            return
+
+        cmd = [
+            "install",
+            "--source", src,
+            "--target-dir", dst,
+            "--copy-mode", self._app_copy_mode,
+            "--name", name,
+            "--category", self._app_category,
+        ]
+        if self._app_slug_entry.get_text().strip():
+            cmd += ["--slug", self._app_slug_entry.get_text().strip()]
+        if self._app_cmt_entry.get_text().strip():
+            cmd += ["--comment", self._app_cmt_entry.get_text().strip()]
+        if self._app_args_entry.get_text().strip():
+            cmd += ["--args", self._app_args_entry.get_text().strip()]
+        if self._app_wm_entry.get_text().strip():
+            cmd += ["--wm-class", self._app_wm_entry.get_text().strip()]
+        if self._app_term_sw.get_active():
+            cmd.append("--terminal")
+        if self._app_selected_icon:
+            cmd += ["--icon-path", self._app_selected_icon]
+
+        pin_now = self._app_pin_sw.get_active()
+        self._app_create_btn.set_sensitive(False)
+        self._app_create_btn.set_label("正在安装…")
+        self._set_app_status("info", "正在复制二进制并生成 .desktop…")
+
+        def _bg() -> None:
+            res = run_helper_json(cmd, timeout=60)
+            if res.get("ok") and pin_now:
+                entry = res.get("entry", {})
+                self._pin_entry_to_dock(entry)
+
+            def _apply() -> None:
+                self._app_create_btn.set_sensitive(True)
+                if not res.get("ok"):
+                    self._app_create_btn.set_label("复制并创建 Desktop")
+                    self._set_app_status("error", str(res.get("error", "创建失败")))
+                    return
+                entry = res.get("entry", {})
+                self._app_last_entry = entry
+                self._app_launch_new_btn.set_visible(True)
+                self._set_app_status(
+                    "success",
+                    f"已创建「{entry.get('name', name)}」→ {entry.get('binaryPath', dst)}",
+                )
+                self._app_create_btn.remove_css_class("cs-btn-primary")
+                self._app_create_btn.add_css_class("cs-btn-success")
+                self._app_create_btn.set_label("✓ 创建成功")
+                if self._app_created_timer:
+                    GLib.source_remove(self._app_created_timer)
+                self._app_created_timer = GLib.timeout_add(2500, self._reset_create_btn)
+                self._apps_refresh_managed()
+
+            GLib.idle_add(_apply)
+
+        threading.Thread(target=_bg, daemon=True).start()
+
+    def _reset_create_btn(self) -> bool:
+        self._app_created_timer = 0
+        self._app_create_btn.remove_css_class("cs-btn-success")
+        self._app_create_btn.add_css_class("cs-btn-primary")
+        self._app_create_btn.set_label("复制并创建 Desktop")
+        return False
+
+    def _pin_entry_to_dock(self, entry: Dict[str, Any]) -> None:
+        qs = shutil.which("qs")
+        if not qs or not entry:
+            return
+        run_cmd([
+            qs, "-c", "clarity-shell", "ipc", "call", "settings", "pinApp",
+            str(entry.get("name", "")),
+            str(entry.get("desktopId", "")),
+            str(entry.get("binaryPath", "")),
+            str(entry.get("iconPath", "")),
+            str(entry.get("wmClass", "")),
+        ], timeout=4)
+
+    def _apps_launch_entry(self, entry: Optional[Dict[str, Any]]) -> None:
+        if not entry:
+            return
+        did = str(entry.get("desktopId", "")).strip()
+        bpath = str(entry.get("binaryPath", "")).strip()
+        if did and shutil.which("gtk-launch"):
+            self._launch_detached(["gtk-launch", did])
+        elif bpath:
+            self._launch_detached([bpath])
+
+    def _apps_refresh_managed(self) -> None:
+        def _bg() -> None:
+            res = run_helper_json(["list"], timeout=8)
+            entries = res.get("entries", []) if res.get("ok") else []
+
+            def _apply() -> None:
+                self._app_managed_hdr.set_text(f"已创建的自定义应用（{len(entries)}）")
+                self._clear_box(self._app_managed_card)
+                if not entries:
+                    self._app_managed_card.append(make_row("尚未创建自定义应用", "在上方选择下载好的二进制文件即可一键复制并生成 .desktop 快捷方式"))
+                    return
+                for i, ent in enumerate(entries):
+                    if i > 0:
+                        add_divider(self._app_managed_card)
+                    row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+                    row.add_css_class("cs-row")
+
+                    ip = str(ent.get("iconPath", ""))
+                    im = Gtk.Image.new_from_file(ip) if (ip and Path(ip).is_file()) else Gtk.Image.new_from_icon_name("application-x-executable-symbolic")
+                    im.set_pixel_size(30)
+                    row.append(im)
+
+                    info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                    info.set_hexpand(True)
+                    t = Gtk.Label(label=str(ent.get("name", "")))
+                    t.set_xalign(0.0)
+                    t.add_css_class("cs-row-title")
+                    info.append(t)
+                    sub = Gtk.Label(label=str(ent.get("binaryPath") or ent.get("desktopPath", "")))
+                    sub.set_xalign(0.0)
+                    sub.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+                    sub.add_css_class("cs-mono")
+                    info.append(sub)
+                    row.append(info)
+
+                    b_run = Gtk.Button(label="启动")
+                    b_run.add_css_class("cs-btn")
+                    b_run.connect("clicked", lambda _b, e=ent: self._apps_launch_entry(e))
+                    row.append(b_run)
+
+                    b_pin = Gtk.Button(label="固定")
+                    b_pin.add_css_class("cs-btn")
+                    b_pin.connect("clicked", lambda _b, e=ent: (threading.Thread(target=self._pin_entry_to_dock, args=(e,), daemon=True).start(), self._set_app_status("success", f"已将「{e.get('name', '')}」固定到底栏")))
+                    row.append(b_pin)
+
+                    b_del = Gtk.Button(label="删除")
+                    b_del.add_css_class("cs-btn-danger")
+                    b_del.connect("clicked", lambda _b, e=ent: self._apps_remove_entry(e))
+                    row.append(b_del)
+
+                    self._app_managed_card.append(row)
+
+            GLib.idle_add(_apply)
+
+        threading.Thread(target=_bg, daemon=True).start()
+
+    def _apps_remove_entry(self, entry: Dict[str, Any]) -> None:
+        dp = str(entry.get("desktopPath", ""))
+        if not dp:
+            return
+        def _bg() -> None:
+            res = run_helper_json(["remove", "--desktop-path", dp, "--delete-binary"], timeout=10)
+            def _apply() -> None:
+                if res.get("ok"):
+                    self._set_app_status("success", f"已删除「{entry.get('name', '')}」快捷方式及二进制副本")
+                    self._apps_refresh_managed()
+                else:
+                    self._set_app_status("error", str(res.get("error", "删除失败")))
+            GLib.idle_add(_apply)
+        threading.Thread(target=_bg, daemon=True).start()
+
+    # =========================================================================
+    # Page 8: Displays
+    # =========================================================================
+    def _build_displays_page(self) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        self._disp_card = make_card()
+        box.append(self._disp_card)
+
+        def _refresh() -> None:
+            def _bg() -> None:
+                rc, out, _ = run_cmd(["hyprctl", "monitors", "-j"], timeout=3)
+                mons = json.loads(out) if rc == 0 else []
+                def _apply() -> None:
+                    self._clear_box(self._disp_card)
+                    if not mons:
+                        self._disp_card.append(make_row("未检测到显示器", "无法读取 hyprctl monitors"))
+                        return
+                    for i, m in enumerate(mons):
+                        if i > 0:
+                            add_divider(self._disp_card)
+                        name = m.get("name", "unknown")
+                        w, h = m.get("width", 0), m.get("height", 0)
+                        hz = float(m.get("refreshRate", 60))
+                        sc = float(m.get("scale", 1.0))
+                        scale_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+                        for s_val in (1.0, 1.25, 1.5, 2.0):
+                            sb = Gtk.Button(label=f"{s_val:g}x")
+                            sb.add_css_class("cs-chip")
+                            if abs(sc - s_val) < 0.05:
+                                sb.add_css_class("active")
+                            sb.connect("clicked", lambda _b, mn=name, sv=s_val: self._set_monitor_scale(mn, sv))
+                            scale_box.append(sb)
+                        self._disp_card.append(make_row(f"{name}", f"{w}×{h} @ {hz:.1f} Hz · 当前缩放 {sc:g}x", scale_box))
+                GLib.idle_add(_apply)
+            threading.Thread(target=_bg, daemon=True).start()
+
+        self._page_refreshers["displays"] = _refresh
+        return box
+
+    def _set_monitor_scale(self, mon: str, scale: float) -> None:
+        def _bg() -> None:
+            run_cmd(["hyprctl", "keyword", "monitor", f"{mon},preferred,auto,{scale:g}"], timeout=3)
+            GLib.idle_add(self._page_refreshers["displays"])
+        threading.Thread(target=_bg, daemon=True).start()
+
+    # =========================================================================
+    # Page 9: Notifications
+    # =========================================================================
+    def _build_notifications_page(self) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        s = read_settings()
+        card = make_card()
+
+        dnd_sw = Gtk.Switch()
+        dnd_sw.set_active(bool(s.get("dndEnabled", False)))
+        dnd_sw.connect("state-set", lambda _sw, st: (push_shell_pref("dndEnabled", st), False)[1])
+        card.append(make_row("勿扰模式", "隐藏所有桌面弹窗通知（仍可在通知中心查看）", dnd_sw))
+        add_divider(card)
+
+        cur_tc = int(s.get("toastCount", 3))
+        tc_lbl = Gtk.Label(label=f"{cur_tc} 条")
+        tc_lbl.add_css_class("cs-mono")
+        tc_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 1, 6, 1)
+        tc_scale.set_value(cur_tc)
+        tc_scale.set_size_request(180, -1)
+        tc_scale.set_draw_value(False)
+        tc_scale.connect("value-changed", lambda sc: (tc_lbl.set_text(f"{int(round(sc.get_value()))} 条"), push_shell_pref("toastCount", int(round(sc.get_value())))))
+        ctrl = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        ctrl.append(tc_scale)
+        ctrl.append(tc_lbl)
+        card.append(make_row("最大同时显示通知数", "桌面右上角弹窗堆叠上限", ctrl))
+        box.append(card)
+        return box
+
+    # =========================================================================
+    # Page 10: Sound
+    # =========================================================================
+    def _build_sound_page(self) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+
+        card = make_card()
+        self._vol_lbl = Gtk.Label(label="—")
+        self._vol_lbl.add_css_class("cs-mono")
+        self._vol_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
+        self._vol_scale.set_size_request(200, -1)
+        self._vol_scale.set_draw_value(False)
+        self._vol_scale.connect("value-changed", self._on_sink_vol_changed)
+        self._vol_mute_btn = Gtk.Button(label="静音")
+        self._vol_mute_btn.add_css_class("cs-btn")
+        self._vol_mute_btn.connect("clicked", lambda _b: self._toggle_audio_mute("@DEFAULT_AUDIO_SINK@"))
+        vctrl = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        vctrl.append(self._vol_scale)
+        vctrl.append(self._vol_lbl)
+        vctrl.append(self._vol_mute_btn)
+        card.append(make_row("输出音量", "默认音频输出设备", vctrl))
+        add_divider(card)
+
+        self._mic_lbl = Gtk.Label(label="—")
+        self._mic_lbl.add_css_class("cs-mono")
+        self._mic_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
+        self._mic_scale.set_size_request(200, -1)
+        self._mic_scale.set_draw_value(False)
+        self._mic_scale.connect("value-changed", self._on_src_vol_changed)
+        self._mic_mute_btn = Gtk.Button(label="静音")
+        self._mic_mute_btn.add_css_class("cs-btn")
+        self._mic_mute_btn.connect("clicked", lambda _b: self._toggle_audio_mute("@DEFAULT_AUDIO_SOURCE@"))
+        mctrl = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        mctrl.append(self._mic_scale)
+        mctrl.append(self._mic_lbl)
+        mctrl.append(self._mic_mute_btn)
+        card.append(make_row("输入音量", "默认麦克风设备", mctrl))
+        box.append(card)
+
+        def _refresh() -> None:
+            def _bg() -> None:
+                def _parse(target: str) -> Tuple[int, bool]:
+                    rc, out, _ = run_cmd(["wpctl", "get-volume", target], timeout=3)
+                    if rc != 0:
+                        return (0, False)
+                    m = re.search(r"Volume:\s*([0-9.]+)", out)
+                    pct = int(round(float(m.group(1)) * 100)) if m else 0
+                    return (min(100, pct), "[MUTED]" in out)
+                sv, sm = _parse("@DEFAULT_AUDIO_SINK@")
+                mv, mm = _parse("@DEFAULT_AUDIO_SOURCE@")
+                def _apply() -> None:
+                    self._syncing_controls = True
+                    self._vol_scale.set_value(sv)
+                    self._vol_lbl.set_text(f"{sv}%")
+                    self._vol_mute_btn.set_label("取消静音" if sm else "静音")
+                    self._mic_scale.set_value(mv)
+                    self._mic_lbl.set_text(f"{mv}%")
+                    self._mic_mute_btn.set_label("取消静音" if mm else "静音")
+                    self._syncing_controls = False
+                GLib.idle_add(_apply)
+            threading.Thread(target=_bg, daemon=True).start()
+
+        self._page_refreshers["sound"] = _refresh
+        return box
+
+    def _on_sink_vol_changed(self, sc: Gtk.Scale) -> None:
+        if self._syncing_controls:
+            return
+        v = int(round(sc.get_value()))
+        self._vol_lbl.set_text(f"{v}%")
+        threading.Thread(target=lambda: run_cmd(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{v}%"]), daemon=True).start()
+
+    def _on_src_vol_changed(self, sc: Gtk.Scale) -> None:
+        if self._syncing_controls:
+            return
+        v = int(round(sc.get_value()))
+        self._mic_lbl.set_text(f"{v}%")
+        threading.Thread(target=lambda: run_cmd(["wpctl", "set-volume", "@DEFAULT_AUDIO_SOURCE@", f"{v}%"]), daemon=True).start()
+
+    def _toggle_audio_mute(self, target: str) -> None:
+        def _bg() -> None:
+            run_cmd(["wpctl", "set-mute", target, "toggle"], timeout=3)
+            GLib.idle_add(self._page_refreshers["sound"])
+        threading.Thread(target=_bg, daemon=True).start()
+
+    # =========================================================================
+    # Page 11: Keyboard
+    # =========================================================================
+    def _build_keyboard_page(self) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        s = read_settings()
+        card = make_card()
+
+        rate = int(s.get("keyRepeatRate", 30))
+        rate_lbl = Gtk.Label(label=f"{rate} 次/秒")
+        rate_lbl.add_css_class("cs-mono")
+        rate_sc = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 15, 60, 1)
+        rate_sc.set_value(rate)
+        rate_sc.set_size_request(190, -1)
+        rate_sc.set_draw_value(False)
+        rate_sc.connect("value-changed", lambda sc: (
+            rate_lbl.set_text(f"{int(round(sc.get_value()))} 次/秒"),
+            push_shell_pref("keyRepeatRate", int(round(sc.get_value()))),
+        ))
+        rc1 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        rc1.append(rate_sc)
+        rc1.append(rate_lbl)
+        card.append(make_row("按键重复速率", "长按按键时的字符重复频率", rc1))
+        add_divider(card)
+
+        delay = int(s.get("keyRepeatDelay", 300))
+        delay_lbl = Gtk.Label(label=f"{delay} ms")
+        delay_lbl.add_css_class("cs-mono")
+        delay_sc = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 150, 600, 10)
+        delay_sc.set_value(delay)
+        delay_sc.set_size_request(190, -1)
+        delay_sc.set_draw_value(False)
+        delay_sc.connect("value-changed", lambda sc: (
+            delay_lbl.set_text(f"{int(round(sc.get_value()))} ms"),
+            push_shell_pref("keyRepeatDelay", int(round(sc.get_value()))),
+        ))
+        rc2 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        rc2.append(delay_sc)
+        rc2.append(delay_lbl)
+        card.append(make_row("重复前延迟", "长按多久后开始连续重复输入", rc2))
+        box.append(card)
+        return box
+
+    # =========================================================================
+    # Page 12: Touchpad
+    # =========================================================================
+    def _build_touchpad_page(self) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        card = make_card()
+        self._tp_sw = Gtk.Switch()
+        self._tp_sw.connect("state-set", self._on_tp_switch)
+        card.append(make_row("启用触摸板", "与硬件 Fn+F8 快捷键保持同步", self._tp_sw))
+        box.append(card)
+
+        def _refresh() -> None:
+            on = True
+            try:
+                if TOUCHPAD_STATE.is_file() and TOUCHPAD_STATE.read_text("utf-8").strip() == "off":
+                    on = False
+            except OSError:
+                pass
+            self._syncing_controls = True
+            self._tp_sw.set_active(on)
+            self._syncing_controls = False
+
+        self._page_refreshers["touchpad"] = _refresh
+        return box
+
+    def _on_tp_switch(self, _sw: Gtk.Switch, state: bool) -> bool:
+        if self._syncing_controls or not TOUCHPAD_SCRIPT.is_file():
+            return False
+        flag = "--on" if state else "--off"
+        threading.Thread(target=lambda: run_cmd(["sh", str(TOUCHPAD_SCRIPT), flag], timeout=4), daemon=True).start()
+        return False
+
+    # =========================================================================
+    # Page 13: Fonts
+    # =========================================================================
+    def _build_fonts_page(self) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        s = read_settings()
+        card = make_card()
+
+        ui_apply = Gtk.Button(label="应用")
+        ui_apply.add_css_class("cs-btn-primary")
+        r_ui, ui_entry = make_field_row("界面字体", "Inter", extra_widget=ui_apply)
+        ui_entry.set_text(str(s.get("uiFont", "Inter")))
+        ui_apply.connect("clicked", lambda _b: push_shell_pref("uiFont", ui_entry.get_text().strip() or "Inter"))
+        card.append(r_ui)
+        add_divider(card)
+
+        mono_apply = Gtk.Button(label="应用")
+        mono_apply.add_css_class("cs-btn-primary")
+        r_mo, mo_entry = make_field_row("等宽字体", "JetBrains Mono", mono=True, extra_widget=mono_apply)
+        mo_entry.set_text(str(s.get("monoFont", "JetBrains Mono")))
+        mono_apply.connect("clicked", lambda _b: push_shell_pref("monoFont", mo_entry.get_text().strip() or "JetBrains Mono"))
+        card.append(r_mo)
+        box.append(card)
+        return box
+
+    # =========================================================================
+    # Page 14: Language & Region
+    # =========================================================================
+    def _build_language_page(self) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        s = read_settings()
+        card = make_card()
+        self._lang_lbl = Gtk.Label(label=os.environ.get("LANG", "en_US.UTF-8"))
+        self._lang_lbl.add_css_class("cs-mono")
+        card.append(make_row("系统语言", "中文渲染由 Noto Sans CJK 字体负责", self._lang_lbl))
+        add_divider(card)
+
+        self._tz_lbl = Gtk.Label(label="读取中…")
+        self._tz_lbl.add_css_class("cs-mono")
+        card.append(make_row("时区", "由 systemd-timedated 管理", self._tz_lbl))
+        add_divider(card)
+
+        sw24 = Gtk.Switch()
+        sw24.set_active(bool(s.get("use24h", True)))
+        sw24.connect("state-set", lambda _sw, st: (push_shell_pref("use24h", st), False)[1])
+        card.append(make_row("24 小时制", "Dock 与锁屏时钟的显示格式", sw24))
+        box.append(card)
+
+        def _refresh() -> None:
+            def _bg() -> None:
+                rc, out, _ = run_cmd(["timedatectl", "show", "-p", "Timezone", "--value"], timeout=3)
+                GLib.idle_add(self._tz_lbl.set_text, out.strip() if rc == 0 else "—")
+            threading.Thread(target=_bg, daemon=True).start()
+
+        self._page_refreshers["language"] = _refresh
+        return box
+
+    # ---- Misc helpers -------------------------------------------------------
+    @staticmethod
+    def _clear_box(box: Gtk.Box) -> None:
+        child = box.get_first_child()
+        while child is not None:
+            nxt = child.get_next_sibling()
+            box.remove(child)
+            child = nxt
+
+    @staticmethod
+    def _launch_detached(argv: List[str]) -> None:
+        try:
+            subprocess.Popen(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except OSError:
+            pass
+
+
+class ClaritySettingsApp(Adw.Application):
+    def __init__(self) -> None:
+        super().__init__(
+            application_id=APP_ID,
+            flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE,
+        )
+        self._win: Optional[ClaritySettingsWindow] = None
+
+    def do_command_line(self, command_line: Gio.ApplicationCommandLine) -> int:
+        argv = command_line.get_arguments()[1:]
+        page = ""
+        for i, arg in enumerate(argv):
+            if arg == "--page" and i + 1 < len(argv):
+                page = argv[i + 1]
+            elif arg.startswith("--page="):
+                page = arg.split("=", 1)[1]
+        if self._win is None:
+            self._win = ClaritySettingsWindow(self, initial_page=page or "appearance")
+        elif page:
+            self._win.select_page(page)
+        self._win.present()
+        return 0
+
+    def do_activate(self) -> None:
+        if self._win is None:
+            self._win = ClaritySettingsWindow(self)
+        self._win.present()
+
+
+def main() -> None:
+    app = ClaritySettingsApp()
+    sys.exit(app.run(sys.argv))
+
+
+if __name__ == "__main__":
+    main()

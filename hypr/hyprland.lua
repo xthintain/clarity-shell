@@ -10,6 +10,7 @@ local terminal = (home ~= "") and (home .. "/.local/bin/clarity-term") or "clari
 local monitor  = (home ~= "") and (home .. "/.local/bin/clarity-monitor") or "clarity-monitor"
 local launcher = "vicinae toggle"
 local files    = (home ~= "") and (home .. "/.local/bin/clarity-files") or "clarity-files"
+local settings = (home ~= "") and (home .. "/.local/bin/clarity-settings") or "clarity-settings"
 
 local function shell_quote(s)
     return "'" .. tostring(s):gsub("'", "'\\''") .. "'"
@@ -310,6 +311,17 @@ hl.window_rule({
     persistent_size = false,
 })
 
+-- 2d. Clarity Settings (native GTK4+Adw Wayland CSD system settings)
+hl.window_rule({
+    name = "clarity-settings-default",
+    match = { class = "^io\\.clarity\\.Settings$" },
+    float = true,
+    size = { "monitor_w * 0.62", "monitor_h * 0.72" },
+    center = true,
+    fullscreen_state = "0 0",
+    persistent_size = false,
+})
+
 -- 2b. Legacy/external terminals (kitty / ghostty / foot / Alacritty):
 --    Fixes kitty always opening maximized by forcing fullscreen_state = "0 0",
 --    disabling persistent_size, and assigning a crisp centered 54% x 58% default size.
@@ -412,8 +424,8 @@ hl.bind("CTRL + SHIFT + Escape", hl.dsp.exec_cmd(monitor), { description = "Clar
 hl.bind(cmd .. " + Escape",      hl.dsp.exec_cmd(monitor), { description = "Clarity Task Manager" })
 hl.bind(cmd .. " + E",      hl.dsp.exec_cmd(files), { description = "Clarity Files" })
 
--- ⌘ , : Clarity settings window (macOS System Settings placement).
-hl.bind(cmd .. " + comma", hl.dsp.exec_cmd("qs -c clarity-shell ipc call settings toggle"), { description = "Clarity settings" })
+-- ⌘ , : Clarity settings native independent window (macOS System Settings shortcut).
+hl.bind(cmd .. " + comma", hl.dsp.exec_cmd(settings), { description = "Clarity Settings" })
 
 -- ⌘ + N : Notification history center (Clarity Shell v4)
 hl.bind(cmd .. " + N", hl.dsp.exec_cmd("qs -c clarity-shell ipc call nc toggle"), { description = "Notification history" })
@@ -597,7 +609,7 @@ hl.bind("XF86WebCam", hl.dsp.exec_cmd("qs -c clarity-shell ipc call osd cameraSt
 
 -- Lock, Settings, Control Center, Power, Search, Files, Calculator
 hl.bind("XF86ScreenSaver", hl.dsp.exec_cmd("qs -c clarity-shell ipc call lock lock"),     { locked = true, description = "Lock screen" })
-hl.bind("XF86Tools",       hl.dsp.exec_cmd("qs -c clarity-shell ipc call settings toggle"), { description = "Clarity settings" })
+hl.bind("XF86Tools",       hl.dsp.exec_cmd(settings),                                       { description = "Clarity Settings" })
 hl.bind("XF86Launch1",     hl.dsp.exec_cmd("qs -c clarity-shell ipc call cc toggle"),       { description = "Control Center" })
 hl.bind("XF86Launch2",     hl.dsp.exec_cmd("qs -c clarity-shell ipc call power toggle"),    { description = "Power panel" })
 hl.bind("XF86Launch3",     hl.dsp.exec_cmd("qs -c clarity-shell ipc call power toggle"),    { description = "Power panel" })

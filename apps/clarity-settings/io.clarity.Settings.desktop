@@ -1,0 +1,15 @@
+[Desktop Entry]
+Name=Clarity Settings
+Name[zh_CN]=系统设置
+GenericName=System Settings
+GenericName[zh_CN]=系统设置
+Comment=Native Wayland system settings for Clarity Shell
+Comment[zh_CN]=Clarity Shell 原生系统设置
+Exec=clarity-settings
+Icon=io.clarity.Settings
+Terminal=false
+Type=Application
+Categories=Settings;System;DesktopSettings;
+Keywords=settings;preferences;theme;wallpaper;dock;desktop;apps;audio;bluetooth;network;设置;主题;壁纸;应用快捷方式;
+StartupNotify=true
+StartupWMClass=io.clarity.Settings

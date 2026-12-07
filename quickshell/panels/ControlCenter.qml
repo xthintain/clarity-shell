@@ -81,7 +81,11 @@ PanelWindow {
                     MouseArea {
                         anchors.fill: parent
                         cursorShape: Qt.PointingHandCursor
-                        onClicked: ShellState.openOnly("settings")
+                        onClicked: {
+                            ShellState.closeAll();
+                            var h = String(Quickshell.env("HOME") || "");
+                            Quickshell.execDetached([h !== "" ? (h + "/.local/bin/clarity-settings") : "clarity-settings"]);
+                        }
                     }
                 }
 
