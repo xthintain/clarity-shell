@@ -52,8 +52,8 @@ def sanitize_slug(raw: str) -> str:
         if s.endswith(suffix) and len(s) > len(suffix):
             s = s[: -len(suffix)]
             break
-    # Strip trailing version / arch decorations like -1.2.3-x86_64
-    s = re.sub(r"[-_](?:v?\d+(?:\.\d+)+|x86_64|amd64|arm64|aarch64|linux|gnu|musl)+$", "", s)
+    # Strip trailing version / OS / arch decorations like -1.2.3-linux-amd64
+    s = re.sub(r"(?:[-_](?:v?\d+(?:\.\d+)+|x86_64|amd64|arm64|aarch64|linux|gnu|musl))+$", "", s)
     s = re.sub(r"[^a-z0-9._-]+", "-", s).strip("-._")
     return s or "custom-app"
 
@@ -64,7 +64,7 @@ def pretty_name_from_filename(path: Path) -> str:
         if stem.endswith(suffix) and len(stem) > len(suffix):
             stem = stem[: -len(suffix)]
             break
-    stem = re.sub(r"[-_](?:v?\d+(?:\.\d+)+|x86_64|amd64|arm64|aarch64|linux|gnu|musl)+$", "", stem, flags=re.I)
+    stem = re.sub(r"(?:[-_](?:v?\d+(?:\.\d+)+|x86_64|amd64|arm64|aarch64|linux|gnu|musl))+$", "", stem, flags=re.I)
     parts = [p for p in re.split(r"[-_.\s]+", stem) if p]
     if not parts:
         return path.name
@@ -116,7 +116,7 @@ def is_likely_binary(path: Path) -> bool:
 def score_icon(width: int, height: int, kind: str, source_bonus: int = 0) -> int:
     score = source_bonus
     if kind == "svg":
-        score += 900
+        score += 420
     if width > 0 and height > 0:
         ratio = max(width, height) / max(1, min(width, height))
         if ratio <= 1.15:
@@ -126,16 +126,14 @@ def score_icon(width: int, height: int, kind: str, source_bonus: int = 0) -> int
         else:
             score -= 400
         dim = min(width, height)
-        if 128 <= dim <= 512:
-            score += 450 + min(dim, 512) // 4
+        if 128 <= dim <= 1024:
+            score += 520 + min(dim, 512) // 4
         elif 64 <= dim < 128:
-            score += 300 + dim
-        elif 512 < dim <= 1024:
-            score += 320
+            score += 320 + dim
         elif 32 <= dim < 64:
             score += 140 + dim
         else:
-            score -= 300
+            score -= 350
     return score
 
 
@@ -183,12 +181,12 @@ def parse_png_at(buf: bytes, start: int) -> tuple[bytes, int, int] | None:
     return None
 
 
-def carve_pngs(buf: bytes, out_dir: Path, limit: int = 12) -> list[dict[str, Any]]:
-    found: list[dict[str, Any]] = []
+def carve_pngs(buf: bytes, out_dir: Path, limit: int = 8) -> list[dict[str, Any]]:
+    raw_hits: list[tuple[int, int, int, bytes, str]] = []
     seen_hashes: set[str] = set()
     pos = 0
     scanned = 0
-    while len(found) < limit and scanned < 400:
+    while scanned < 800:
         idx = buf.find(PNG_SIG, pos)
         if idx < 0:
             break
@@ -203,7 +201,13 @@ def carve_pngs(buf: bytes, out_dir: Path, limit: int = 12) -> list[dict[str, Any
         if digest in seen_hashes:
             continue
         seen_hashes.add(digest)
-        out_path = out_dir / f"carved-png-{len(found)}-{w}x{h}-{digest}.png"
+        sc = score_icon(w, h, "png", source_bonus=260)
+        raw_hits.append((sc, w, h, raw, digest))
+
+    raw_hits.sort(key=lambda item: (item[0], item[1], len(item[3])), reverse=True)
+    found: list[dict[str, Any]] = []
+    for idx_out, (sc, w, h, raw, digest) in enumerate(raw_hits[:limit]):
+        out_path = out_dir / f"carved-png-{idx_out}-{w}x{h}-{digest}.png"
         out_path.write_bytes(raw)
         found.append({
             "path": str(out_path),
@@ -212,7 +216,7 @@ def carve_pngs(buf: bytes, out_dir: Path, limit: int = 12) -> list[dict[str, Any
             "height": h,
             "source": "embedded-png",
             "label": f"二进制内嵌 PNG ({w}×{h})",
-            "score": score_icon(w, h, "png", source_bonus=220),
+            "score": sc,
         })
     return found
 
@@ -235,11 +239,11 @@ def parse_svg_dims(text: str) -> tuple[int, int]:
 
 
 def carve_svgs(buf: bytes, out_dir: Path, limit: int = 6) -> list[dict[str, Any]]:
-    found: list[dict[str, Any]] = []
+    raw_hits: list[tuple[int, int, int, bytes, str]] = []
     seen_hashes: set[str] = set()
     pos = 0
     scanned = 0
-    while len(found) < limit and scanned < 200:
+    while scanned < 500:
         idx = buf.find(b"<svg", pos)
         if idx < 0:
             break
@@ -254,15 +258,20 @@ def carve_svgs(buf: bytes, out_dir: Path, limit: int = 6) -> list[dict[str, Any]
             continue
         raw = buf[idx : end + 6]
         pos = end + 6
-        if b"\x00" in raw or len(raw) < 60:
+        if b"\x00" in raw or len(raw) < 80:
             continue
         try:
             text = raw.decode("utf-8")
         except UnicodeDecodeError:
             continue
+        # Reject unrendered code templates (printf/Go/JS/Mustache placeholders)
+        if re.search(r"%[sdvf%]|\$\{|\{\{", text):
+            continue
         if "xmlns" not in text and "viewBox" not in text and "<path" not in text:
             continue
         w, h = parse_svg_dims(text)
+        if w < 32 or h < 32:
+            continue
         ratio = max(w, h) / max(1, min(w, h))
         if ratio > 1.5:
             continue
@@ -270,7 +279,13 @@ def carve_svgs(buf: bytes, out_dir: Path, limit: int = 6) -> list[dict[str, Any]
         if digest in seen_hashes:
             continue
         seen_hashes.add(digest)
-        out_path = out_dir / f"carved-svg-{len(found)}-{digest}.svg"
+        sc = score_icon(w, h, "svg", source_bonus=200)
+        raw_hits.append((sc, w, h, raw, digest))
+
+    raw_hits.sort(key=lambda item: (item[0], item[1], len(item[3])), reverse=True)
+    found: list[dict[str, Any]] = []
+    for idx_out, (sc, w, h, raw, digest) in enumerate(raw_hits[:limit]):
+        out_path = out_dir / f"carved-svg-{idx_out}-{digest}.svg"
         out_path.write_bytes(raw)
         found.append({
             "path": str(out_path),
@@ -278,8 +293,8 @@ def carve_svgs(buf: bytes, out_dir: Path, limit: int = 6) -> list[dict[str, Any]
             "width": w,
             "height": h,
             "source": "embedded-svg",
-            "label": "二进制内嵌 SVG",
-            "score": score_icon(w, h, "svg", source_bonus=200),
+            "label": f"二进制内嵌 SVG ({w}×{h})",
+            "score": sc,
         })
     return found
 
