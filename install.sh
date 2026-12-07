@@ -1107,6 +1107,42 @@ deploy_clarity_settings() {
     fi
 }
 
+deploy_autostart_manager() {
+    local helper_src="$SCRIPT_DIR/scripts/clarity-autostart-helper"
+    local target_src="$SCRIPT_DIR/system/clarity-session.target"
+    local cfg_home="${XDG_CONFIG_HOME:-$HOME/.config}"
+    local unit_dir="$cfg_home/systemd/user"
+    if [[ -f "$helper_src" ]]; then
+        log "Installing Clarity Autostart helper to $HOME/.local/bin/clarity-autostart-helper"
+        run mkdir -p "$HOME/.local/bin"
+        run install -Dm755 "$helper_src" "$HOME/.local/bin/clarity-autostart-helper"
+    fi
+    if [[ -f "$target_src" ]]; then
+        log "Installing clarity-session.target to $unit_dir/clarity-session.target"
+        run mkdir -p "$unit_dir"
+        run install -Dm644 "$target_src" "$unit_dir/clarity-session.target"
+    fi
+}
+
+activate_autostart_session() {
+    command -v systemctl >/dev/null 2>&1 || return 0
+    if ! systemctl --user list-units >/dev/null 2>&1; then
+        warn "systemctl --user is unreachable; clarity-session.target will start at next login."
+        return 0
+    fi
+    try systemctl --user daemon-reload
+    if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" && -n "${WAYLAND_DISPLAY:-}" ]]; then
+        export XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-Hyprland}"
+        export XDG_SESSION_TYPE="${XDG_SESSION_TYPE:-wayland}"
+        if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+            try dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE HYPRLAND_INSTANCE_SIGNATURE PATH
+        fi
+        try systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE HYPRLAND_INSTANCE_SIGNATURE DISPLAY PATH
+        log "Starting clarity-session.target and xdg-desktop-autostart.target"
+        try systemctl --user start --no-block clarity-session.target xdg-desktop-autostart.target
+    fi
+}
+
 deploy_hypr() {
     log "Deploying Hyprland configuration to $HYPR_DIR"
     run mkdir -p "$HYPR_DIR/scripts"
@@ -1906,6 +1942,7 @@ main() {
     deploy_clarity_network
     deploy_desktop_helper
     deploy_clarity_settings
+    deploy_autostart_manager
     if [[ "$USER_ONLY" != "true" ]]; then
         resolve_live_hyprland_env
         deploy_keyd
@@ -1919,6 +1956,7 @@ main() {
     if [[ "$USER_ONLY" != "true" ]]; then
         enable_services
         retire_legacy_services
+        activate_autostart_session
         install_wm_rebuild_hooks
         ensure_wm_plugin_loaded
         start_shell

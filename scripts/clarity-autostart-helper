@@ -1,0 +1,704 @@
+#!/usr/bin/env python3
+"""clarity-autostart-helper — Unified systemd user session & autostart manager
+for Clarity Shell on Hyprland.
+
+Manages:
+  1. Clarity-managed systemd user autostart services (`clarity-autostart-*.service`
+     bound to `clarity-session.target`, supporting startup delay & Restart=on-failure)
+  2. Standard XDG autostart entries (`~/.config/autostart/*.desktop` and
+     `/etc/xdg/autostart/*.desktop`, mapped to systemd-xdg-autostart-generator
+     `app-*@autostart.service` units)
+  3. General user systemd services (`~/.config/systemd/user/*.service`, `.timer`, `.path`)
+
+Subcommands (JSON on stdout):
+  status
+  start-session
+  daemon-reload
+  list
+  list-apps
+  add --name NAME --exec CMD [--slug SLUG] [--icon ICON] [--comment TEXT]
+      [--delay SEC] [--restart] [--start-now]
+  toggle --kind managed|xdg|systemd --id ID --enabled true|false
+  action --unit UNIT --op start|stop|restart
+  logs --unit UNIT [--lines 50]
+  remove --kind managed|xdg --id ID
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+
+CONFIG_HOME = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+DATA_HOME = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
+USER_AUTOSTART_DIR = CONFIG_HOME / "autostart"
+SYS_AUTOSTART_DIR = Path("/etc/xdg/autostart")
+USER_SYSTEMD_DIR = CONFIG_HOME / "systemd" / "user"
+USER_APPS_DIR = DATA_HOME / "applications"
+SYS_APPS_DIR = Path("/usr/share/applications")
+
+SESSION_TARGET = "clarity-session.target"
+XDG_TARGET = "xdg-desktop-autostart.target"
+MANAGED_PREFIX = "clarity-autostart-"
+
+
+def jprint(obj: dict[str, Any], code: int = 0) -> None:
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+    if code != 0:
+        sys.exit(code)
+
+
+def sanitize_slug(raw: str) -> str:
+    s = re.sub(r"[^a-z0-9._-]+", "-", raw.strip().lower()).strip("-._")
+    return s or "app"
+
+
+def run_cmd(argv: list[str], timeout: int = 10) -> tuple[int, str, str]:
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
+        return r.returncode, r.stdout or "", r.stderr or ""
+    except FileNotFoundError:
+        return 127, "", f"command not found: {argv[0]}"
+    except subprocess.TimeoutExpired:
+        return 124, "", "command timed out"
+    except Exception as exc:
+        return 1, "", str(exc)
+
+
+def systemd_escape_unit_part(name: str) -> str:
+    """Match systemd-xdg-autostart-generator's escaping for app-<name>@autostart.service."""
+    if shutil.which("systemd-escape"):
+        rc, out, _ = run_cmd(["systemd-escape", name], timeout=3)
+        if rc == 0 and out.strip():
+            return out.strip()
+    out_chars: list[str] = []
+    for ch in name:
+        if ch.isalnum() or ch in (":", "_", "."):
+            out_chars.append(ch)
+        else:
+            for b in ch.encode("utf-8"):
+                out_chars.append(f"\\x{b:02x}")
+    return "".join(out_chars)
+
+
+def parse_desktop_file(path: Path) -> dict[str, str]:
+    meta: dict[str, str] = {}
+    in_entry = False
+    try:
+        for line in path.read_text("utf-8", errors="ignore").splitlines():
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            if s.startswith("["):
+                in_entry = (s == "[Desktop Entry]")
+                continue
+            if not in_entry or "=" not in s:
+                continue
+            k, v = s.split("=", 1)
+            k, v = k.strip(), v.strip()
+            if k not in meta:
+                meta[k] = v
+    except OSError:
+        pass
+    return meta
+
+
+def parse_service_file(path: Path) -> dict[str, str]:
+    meta: dict[str, str] = {}
+    section = ""
+    try:
+        for line in path.read_text("utf-8", errors="ignore").splitlines():
+            s = line.strip()
+            if not s or s.startswith("#") or s.startswith(";"):
+                continue
+            if s.startswith("[") and s.endswith("]"):
+                section = s[1:-1].strip()
+                continue
+            if "=" not in s:
+                continue
+            k, v = s.split("=", 1)
+            k, v = k.strip(), v.strip()
+            full_k = f"{section}.{k}" if section else k
+            if full_k not in meta:
+                meta[full_k] = v
+    except OSError:
+        pass
+    return meta
+
+
+def systemd_reachable() -> bool:
+    if os.environ.get("CLARITY_NO_SYSTEMCTL") == "1":
+        return False
+    if not shutil.which("systemctl"):
+        return False
+    rc, _, _ = run_cmd(["systemctl", "--user", "show-environment"], timeout=3)
+    return rc == 0
+
+
+def query_unit_states() -> dict[str, tuple[str, str]]:
+    """Return {unit_name: (active_state, sub_state)} for all loaded user units."""
+    states: dict[str, tuple[str, str]] = {}
+    if not systemd_reachable():
+        return states
+    rc, out, _ = run_cmd(
+        ["systemctl", "--user", "list-units", "--all", "--no-legend", "--no-pager", "--plain"],
+        timeout=5,
+    )
+    if rc != 0:
+        return states
+    for line in out.splitlines():
+        parts = line.split(None, 4)
+        if len(parts) >= 4:
+            states[parts[0]] = (parts[2], parts[3])
+    return states
+
+
+def query_unit_enabled(unit: str) -> str:
+    if not systemd_reachable():
+        return "unknown"
+    rc, out, _ = run_cmd(["systemctl", "--user", "is-enabled", unit], timeout=3)
+    val = out.strip().splitlines()[0] if out.strip() else ""
+    return val or ("enabled" if rc == 0 else "disabled")
+
+
+def strip_desktop_field_codes(exec_str: str) -> str:
+    """Remove FreeDesktop %u/%U/%f/%F/%i/%c/%k placeholders for clean systemd ExecStart."""
+    return re.sub(r"\s+%[fFuUdDnNickvm]\b", "", exec_str).strip()
+
+
+# ---------------------------------------------------------------------------
+# Subcommands
+# ---------------------------------------------------------------------------
+
+def cmd_status() -> None:
+    reachable = systemd_reachable()
+    states = query_unit_states() if reachable else {}
+
+    def _st(unit: str) -> str:
+        if not reachable:
+            return "unavailable"
+        if unit in states:
+            return states[unit][0]
+        rc, out, _ = run_cmd(["systemctl", "--user", "is-active", unit], timeout=3)
+        return out.strip() or ("active" if rc == 0 else "inactive")
+
+    target_installed = (USER_SYSTEMD_DIR / SESSION_TARGET).is_file()
+    items = _collect_all_items(states)
+    autostart_items = [x for x in items if x["group"] == "autostart"]
+    enabled_cnt = sum(1 for x in autostart_items if x["enabled"])
+    active_cnt = sum(1 for x in autostart_items if x["activeState"] == "active")
+    failed_cnt = sum(1 for x in items if x["activeState"] == "failed")
+
+    jprint({
+        "ok": True,
+        "systemdReachable": reachable,
+        "sessionTargetInstalled": target_installed,
+        "claritySession": _st(SESSION_TARGET),
+        "graphicalSession": _st("graphical-session.target"),
+        "xdgAutostart": _st(XDG_TARGET),
+        "autostartTotal": len(autostart_items),
+        "autostartEnabled": enabled_cnt,
+        "autostartRunning": active_cnt,
+        "failedCount": failed_cnt,
+    })
+
+
+def cmd_start_session() -> None:
+    if not systemd_reachable():
+        jprint({"ok": False, "error": "无法连接到 systemd --user 会话。"}, 1)
+    run_cmd(["systemctl", "--user", "daemon-reload"], timeout=6)
+    rc, _, err = run_cmd(
+        ["systemctl", "--user", "start", "--no-block", SESSION_TARGET, XDG_TARGET],
+        timeout=8,
+    )
+    if rc != 0:
+        jprint({"ok": False, "error": err.strip() or f"启动 {SESSION_TARGET} 失败"}, 1)
+    jprint({"ok": True, "message": f"已触发 {SESSION_TARGET} 与 {XDG_TARGET}"})
+
+
+def cmd_daemon_reload() -> None:
+    if not systemd_reachable():
+        jprint({"ok": False, "error": "无法连接到 systemd --user 会话。"}, 1)
+    rc, _, err = run_cmd(["systemctl", "--user", "daemon-reload"], timeout=8)
+    if rc != 0:
+        jprint({"ok": False, "error": err.strip() or "daemon-reload 失败"}, 1)
+    jprint({"ok": True})
+
+
+def _collect_all_items(states: dict[str, tuple[str, str]]) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    seen_units: set[str] = set()
+
+    # 1. Clarity-managed systemd autostart services
+    wants_dir = USER_SYSTEMD_DIR / f"{SESSION_TARGET}.wants"
+    if USER_SYSTEMD_DIR.is_dir():
+        for p in sorted(USER_SYSTEMD_DIR.glob(f"{MANAGED_PREFIX}*.service")):
+            unit = p.name
+            seen_units.add(unit)
+            meta = parse_service_file(p)
+            active, sub = states.get(unit, ("inactive", "dead"))
+            en_state = query_unit_enabled(unit) if systemd_reachable() else (
+                "enabled" if (wants_dir / unit).exists() else "disabled"
+            )
+            enabled = (en_state == "enabled") or (wants_dir / unit).exists()
+            delay = 0
+            pre = meta.get("Service.ExecStartPre", "")
+            m_delay = re.search(r"sleep\s+(\d+)", pre)
+            if m_delay:
+                delay = int(m_delay.group(1))
+            items.append({
+                "id": p.stem,
+                "kind": "managed",
+                "group": "autostart",
+                "unit": unit,
+                "name": meta.get("Unit.X-Clarity-Name") or meta.get("Unit.Description") or p.stem,
+                "comment": meta.get("Unit.X-Clarity-Comment", ""),
+                "exec": meta.get("Service.ExecStart", ""),
+                "icon": meta.get("Unit.X-Clarity-Icon", "system-run-symbolic"),
+                "sourceLabel": "Clarity Systemd",
+                "enabled": enabled,
+                "activeState": active,
+                "subState": sub,
+                "restart": meta.get("Service.Restart", "no") not in ("no", ""),
+                "delay": delay,
+                "removable": True,
+                "filePath": str(p),
+            })
+
+    # 2. XDG Autostart entries (~/.config/autostart overrides /etc/xdg/autostart)
+    xdg_map: dict[str, tuple[Path, bool]] = {}  # filename -> (path, is_user)
+    if os.environ.get("CLARITY_SKIP_SYS_AUTOSTART") != "1" and SYS_AUTOSTART_DIR.is_dir():
+        for p in sorted(SYS_AUTOSTART_DIR.glob("*.desktop")):
+            xdg_map[p.name] = (p, False)
+    if USER_AUTOSTART_DIR.is_dir():
+        for p in sorted(USER_AUTOSTART_DIR.glob("*.desktop")):
+            xdg_map[p.name] = (p, True)
+
+    for fname, (path, is_user) in sorted(xdg_map.items()):
+        meta = parse_desktop_file(path)
+        hidden = meta.get("Hidden", "").lower() == "true"
+        # Skip legacy daemons explicitly masked by install.sh when there is no Name/Exec
+        if is_user and hidden and not meta.get("Exec") and not meta.get("Name"):
+            continue
+        # If user masked a system entry with a stub Hidden=true file, read metadata from /etc
+        if is_user and hidden and not meta.get("Name") and (SYS_AUTOSTART_DIR / fname).is_file():
+            sys_meta = parse_desktop_file(SYS_AUTOSTART_DIR / fname)
+            meta = {**sys_meta, **meta}
+
+        gnome_en = meta.get("X-GNOME-Autostart-enabled", "true").lower() != "false"
+        enabled = (not hidden) and gnome_en
+        stem = path.stem
+        unit = f"app-{systemd_escape_unit_part(stem)}@autostart.service"
+        seen_units.add(unit)
+        active, sub = states.get(unit, ("inactive", "dead"))
+        items.append({
+            "id": fname,
+            "kind": "xdg",
+            "group": "autostart",
+            "unit": unit,
+            "name": meta.get("Name") or stem,
+            "comment": meta.get("Comment", ""),
+            "exec": meta.get("Exec", ""),
+            "icon": meta.get("Icon") or "application-x-executable-symbolic",
+            "sourceLabel": "用户 XDG 自启" if is_user else "系统 XDG 自启",
+            "enabled": enabled,
+            "activeState": active,
+            "subState": sub,
+            "restart": False,
+            "delay": 0,
+            "removable": is_user and not (SYS_AUTOSTART_DIR / fname).is_file(),
+            "filePath": str(path),
+        })
+
+    # 3. Other user systemd units (~/.config/systemd/user/*.service / *.timer / *.path)
+    if USER_SYSTEMD_DIR.is_dir():
+        for ext in ("*.service", "*.timer", "*.path"):
+            for p in sorted(USER_SYSTEMD_DIR.glob(ext)):
+                unit = p.name
+                if unit in seen_units or p.is_symlink() and str(p.resolve()) == "/dev/null":
+                    continue
+                if unit == SESSION_TARGET:
+                    continue
+                seen_units.add(unit)
+                meta = parse_service_file(p)
+                active, sub = states.get(unit, ("inactive", "dead"))
+                en_state = query_unit_enabled(unit) if systemd_reachable() else "unknown"
+                items.append({
+                    "id": unit,
+                    "kind": "systemd",
+                    "group": "services",
+                    "unit": unit,
+                    "name": unit,
+                    "comment": meta.get("Unit.Description", ""),
+                    "exec": meta.get("Service.ExecStart", ""),
+                    "icon": "system-run-symbolic",
+                    "sourceLabel": "用户 Systemd 单元",
+                    "enabled": en_state == "enabled",
+                    "activeState": active,
+                    "subState": sub,
+                    "restart": meta.get("Service.Restart", "no") not in ("no", ""),
+                    "delay": 0,
+                    "removable": False,
+                    "filePath": str(p),
+                })
+
+    return items
+
+
+def cmd_list() -> None:
+    states = query_unit_states()
+    items = _collect_all_items(states)
+    jprint({"ok": True, "items": items})
+
+
+def cmd_list_apps() -> None:
+    apps: list[dict[str, str]] = []
+    seen: set[str] = set()
+    dirs: list[Path] = []
+    if USER_APPS_DIR.is_dir():
+        dirs.append(USER_APPS_DIR)
+    if SYS_APPS_DIR.is_dir():
+        dirs.append(SYS_APPS_DIR)
+
+    for d in dirs:
+        try:
+            files = sorted(d.glob("*.desktop"))
+        except OSError:
+            continue
+        for p in files:
+            if p.stem in seen:
+                continue
+            meta = parse_desktop_file(p)
+            if not meta or meta.get("NoDisplay", "").lower() == "true" or meta.get("Hidden", "").lower() == "true":
+                continue
+            if meta.get("Type", "Application") != "Application":
+                continue
+            exec_cmd = strip_desktop_field_codes(meta.get("Exec", ""))
+            name = meta.get("Name[zh_CN]") or meta.get("Name") or p.stem
+            if not exec_cmd:
+                continue
+            seen.add(p.stem)
+            apps.append({
+                "desktopId": p.stem,
+                "name": name,
+                "exec": exec_cmd,
+                "icon": meta.get("Icon", "application-x-executable-symbolic"),
+                "comment": meta.get("Comment[zh_CN]") or meta.get("Comment", ""),
+            })
+    apps.sort(key=lambda a: a["name"].lower())
+    jprint({"ok": True, "apps": apps})
+
+
+def cmd_add(args: argparse.Namespace) -> None:
+    name = (args.name or "").strip()
+    exec_cmd = strip_desktop_field_codes((args.exec_cmd or "").strip())
+    if not name:
+        jprint({"ok": False, "error": "请填写自启应用名称"}, 1)
+    if not exec_cmd:
+        jprint({"ok": False, "error": "请填写启动命令"}, 1)
+
+    slug = sanitize_slug(args.slug or name)
+    unit = f"{MANAGED_PREFIX}{slug}.service"
+    unit_path = USER_SYSTEMD_DIR / unit
+    if unit_path.exists() and not args.overwrite:
+        jprint({"ok": False, "duplicate": True, "error": f"已存在同名自启服务：{unit}"}, 2)
+
+    USER_SYSTEMD_DIR.mkdir(parents=True, exist_ok=True)
+    delay = max(0, min(120, int(args.delay or 0)))
+    icon = (args.icon or "system-run-symbolic").strip()
+    comment = (args.comment or "").strip()
+
+    # Validate executable token formatting for systemd ExecStart (absolute path preferred)
+    try:
+        tokens = shlex.split(exec_cmd)
+    except ValueError as exc:
+        jprint({"ok": False, "error": f"启动命令格式无效：{exc}"}, 1)
+    if not tokens:
+        jprint({"ok": False, "error": "启动命令不能为空"}, 1)
+    exe0 = os.path.expanduser(tokens[0])
+    if "/" not in exe0:
+        resolved = shutil.which(exe0)
+        if not resolved:
+            local_cand = Path.home() / ".local" / "bin" / exe0
+            if local_cand.is_file():
+                resolved = str(local_cand)
+        if resolved:
+            exe0 = resolved
+    tokens[0] = exe0
+    formatted_exec = " ".join(
+        (f'"{t}"' if any(ch in t for ch in " \t") else t) for t in tokens
+    )
+
+    lines = [
+        "[Unit]",
+        f"Description={name}",
+        f"X-Clarity-Name={name}",
+        f"X-Clarity-Icon={icon}",
+    ]
+    if comment:
+        lines.append(f"X-Clarity-Comment={comment}")
+    lines.extend([
+        f"PartOf={SESSION_TARGET}",
+        f"After={SESSION_TARGET}",
+        "",
+        "[Service]",
+        "Type=simple",
+        f"Environment=PATH={Path.home() / '.local' / 'bin'}:/usr/local/bin:/usr/bin:/bin",
+    ])
+    if delay > 0:
+        sleep_bin = shutil.which("sleep") or "/usr/bin/sleep"
+        lines.append(f"ExecStartPre={sleep_bin} {delay}")
+    lines.append(f"ExecStart={formatted_exec}")
+    if args.restart:
+        lines.append("Restart=on-failure")
+        lines.append("RestartSec=3")
+    else:
+        lines.append("Restart=no")
+    lines.extend([
+        "",
+        "[Install]",
+        f"WantedBy={SESSION_TARGET}",
+    ])
+
+    unit_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    # Also create symlink in clarity-session.target.wants (and run systemctl when reachable)
+    if systemd_reachable():
+        run_cmd(["systemctl", "--user", "daemon-reload"], timeout=6)
+        run_cmd(["systemctl", "--user", "enable", unit], timeout=6)
+        if args.start_now:
+            run_cmd(["systemctl", "--user", "restart", "--no-block", unit], timeout=6)
+    else:
+        wants = USER_SYSTEMD_DIR / f"{SESSION_TARGET}.wants"
+        wants.mkdir(parents=True, exist_ok=True)
+        link = wants / unit
+        if link.is_symlink() or link.exists():
+            link.unlink()
+        link.symlink_to(unit_path)
+
+    jprint({
+        "ok": True,
+        "unit": unit,
+        "path": str(unit_path),
+        "name": name,
+        "exec": formatted_exec,
+    })
+
+
+def _set_desktop_autostart_enabled(path: Path, enabled: bool) -> None:
+    """Update Hidden / X-GNOME-Autostart-enabled keys cleanly in a user autostart .desktop file."""
+    if not path.is_file():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        content = "[Desktop Entry]\nType=Application\n" + (
+            "Hidden=false\nX-GNOME-Autostart-enabled=true\n"
+            if enabled
+            else "Hidden=true\nX-GNOME-Autostart-enabled=false\n"
+        )
+        path.write_text(content, encoding="utf-8")
+        return
+
+    lines = path.read_text("utf-8", errors="ignore").splitlines()
+    out: list[str] = []
+    has_hidden = False
+    has_gnome = False
+    for line in lines:
+        s = line.strip()
+        if s.startswith("Hidden="):
+            out.append(f"Hidden={'false' if enabled else 'true'}")
+            has_hidden = True
+        elif s.startswith("X-GNOME-Autostart-enabled="):
+            out.append(f"X-GNOME-Autostart-enabled={'true' if enabled else 'false'}")
+            has_gnome = True
+        else:
+            out.append(line)
+    if not has_hidden:
+        out.append(f"Hidden={'false' if enabled else 'true'}")
+    if not has_gnome:
+        out.append(f"X-GNOME-Autostart-enabled={'true' if enabled else 'false'}")
+    path.write_text("\n".join(out) + "\n", encoding="utf-8")
+
+
+def cmd_toggle(kind: str, item_id: str, enabled: bool) -> None:
+    if kind == "managed":
+        unit = item_id if item_id.endswith(".service") else f"{item_id}.service"
+        if not unit.startswith(MANAGED_PREFIX):
+            jprint({"ok": False, "error": "非法托管服务名"}, 1)
+        unit_path = USER_SYSTEMD_DIR / unit
+        if not unit_path.is_file():
+            jprint({"ok": False, "error": f"找不到服务文件：{unit}"}, 1)
+        if systemd_reachable():
+            op = "enable" if enabled else "disable"
+            rc, _, err = run_cmd(["systemctl", "--user", op, unit], timeout=6)
+            if rc != 0:
+                jprint({"ok": False, "error": err.strip() or f"{op} {unit} 失败"}, 1)
+        else:
+            wants = USER_SYSTEMD_DIR / f"{SESSION_TARGET}.wants"
+            link = wants / unit
+            if enabled:
+                wants.mkdir(parents=True, exist_ok=True)
+                if not link.exists():
+                    link.symlink_to(unit_path)
+            elif link.is_symlink() or link.exists():
+                link.unlink()
+        jprint({"ok": True, "id": item_id, "enabled": enabled})
+        return
+
+    if kind == "xdg":
+        fname = Path(item_id).name
+        if not fname.endswith(".desktop"):
+            fname += ".desktop"
+        user_file = USER_AUTOSTART_DIR / fname
+        sys_file = SYS_AUTOSTART_DIR / fname
+        USER_AUTOSTART_DIR.mkdir(parents=True, exist_ok=True)
+        if not user_file.is_file() and sys_file.is_file():
+            shutil.copy2(sys_file, user_file)
+        _set_desktop_autostart_enabled(user_file, enabled)
+        if systemd_reachable():
+            run_cmd(["systemctl", "--user", "daemon-reload"], timeout=6)
+        jprint({"ok": True, "id": fname, "enabled": enabled})
+        return
+
+    if kind == "systemd":
+        unit = Path(item_id).name
+        if not systemd_reachable():
+            jprint({"ok": False, "error": "无法连接到 systemd --user"}, 1)
+        op = "enable" if enabled else "disable"
+        rc, _, err = run_cmd(["systemctl", "--user", op, unit], timeout=6)
+        if rc != 0:
+            jprint({"ok": False, "error": err.strip() or f"{op} {unit} 失败"}, 1)
+        jprint({"ok": True, "id": unit, "enabled": enabled})
+        return
+
+    jprint({"ok": False, "error": f"未知类型：{kind}"}, 1)
+
+
+def cmd_action(unit: str, op: str) -> None:
+    if not systemd_reachable():
+        jprint({"ok": False, "error": "无法连接到 systemd --user"}, 1)
+    if op not in ("start", "stop", "restart"):
+        jprint({"ok": False, "error": f"不支持的操作：{op}"}, 1)
+    rc, _, err = run_cmd(["systemctl", "--user", op, "--no-block", unit], timeout=8)
+    if rc != 0:
+        jprint({"ok": False, "error": err.strip() or f"{op} {unit} 失败"}, 1)
+    jprint({"ok": True, "unit": unit, "op": op})
+
+
+def cmd_logs(unit: str, lines: int) -> None:
+    n = max(10, min(300, int(lines or 50)))
+    if not shutil.which("journalctl"):
+        jprint({"ok": False, "error": "未找到 journalctl"}, 1)
+    rc, out, err = run_cmd(
+        ["journalctl", "--user", "-u", unit, "-n", str(n), "--no-pager", "-o", "short-iso"],
+        timeout=6,
+    )
+    if rc != 0 and not out:
+        jprint({"ok": False, "error": err.strip() or "读取日志失败"}, 1)
+    jprint({"ok": True, "unit": unit, "logs": out.strip() or "（暂无日志输出）"})
+
+
+def cmd_remove(kind: str, item_id: str) -> None:
+    if kind == "managed":
+        unit = item_id if item_id.endswith(".service") else f"{item_id}.service"
+        if not unit.startswith(MANAGED_PREFIX):
+            jprint({"ok": False, "error": "仅允许删除 clarity-autostart-* 托管服务"}, 1)
+        unit_path = USER_SYSTEMD_DIR / unit
+        if systemd_reachable():
+            run_cmd(["systemctl", "--user", "disable", "--now", unit], timeout=8)
+        else:
+            link = USER_SYSTEMD_DIR / f"{SESSION_TARGET}.wants" / unit
+            if link.is_symlink() or link.exists():
+                link.unlink()
+        if unit_path.is_file():
+            unit_path.unlink()
+        if systemd_reachable():
+            run_cmd(["systemctl", "--user", "daemon-reload"], timeout=6)
+        jprint({"ok": True, "removed": unit})
+        return
+
+    if kind == "xdg":
+        fname = Path(item_id).name
+        user_file = USER_AUTOSTART_DIR / fname
+        if not user_file.is_file():
+            jprint({"ok": False, "error": f"找不到用户自启文件：{user_file}"}, 1)
+        user_file.unlink()
+        if systemd_reachable():
+            run_cmd(["systemctl", "--user", "daemon-reload"], timeout=6)
+        jprint({"ok": True, "removed": fname})
+        return
+
+    jprint({"ok": False, "error": f"不支持删除此类型：{kind}"}, 1)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(prog="clarity-autostart-helper")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("status")
+    sub.add_parser("start-session")
+    sub.add_parser("daemon-reload")
+    sub.add_parser("list")
+    sub.add_parser("list-apps")
+
+    p_add = sub.add_parser("add")
+    p_add.add_argument("--name", required=True)
+    p_add.add_argument("--exec", dest="exec_cmd", required=True)
+    p_add.add_argument("--slug", default="")
+    p_add.add_argument("--icon", default="system-run-symbolic")
+    p_add.add_argument("--comment", default="")
+    p_add.add_argument("--delay", type=int, default=0)
+    p_add.add_argument("--restart", action="store_true")
+    p_add.add_argument("--start-now", action="store_true")
+    p_add.add_argument("--overwrite", action="store_true")
+
+    p_tog = sub.add_parser("toggle")
+    p_tog.add_argument("--kind", choices=["managed", "xdg", "systemd"], required=True)
+    p_tog.add_argument("--id", dest="item_id", required=True)
+    p_tog.add_argument("--enabled", choices=["true", "false"], required=True)
+
+    p_act = sub.add_parser("action")
+    p_act.add_argument("--unit", required=True)
+    p_act.add_argument("--op", choices=["start", "stop", "restart"], required=True)
+
+    p_log = sub.add_parser("logs")
+    p_log.add_argument("--unit", required=True)
+    p_log.add_argument("--lines", type=int, default=50)
+
+    p_rm = sub.add_parser("remove")
+    p_rm.add_argument("--kind", choices=["managed", "xdg"], required=True)
+    p_rm.add_argument("--id", dest="item_id", required=True)
+
+    args = parser.parse_args()
+    if args.cmd == "status":
+        cmd_status()
+    elif args.cmd == "start-session":
+        cmd_start_session()
+    elif args.cmd == "daemon-reload":
+        cmd_daemon_reload()
+    elif args.cmd == "list":
+        cmd_list()
+    elif args.cmd == "list-apps":
+        cmd_list_apps()
+    elif args.cmd == "add":
+        cmd_add(args)
+    elif args.cmd == "toggle":
+        cmd_toggle(args.kind, args.item_id, args.enabled == "true")
+    elif args.cmd == "action":
+        cmd_action(args.unit, args.op)
+    elif args.cmd == "logs":
+        cmd_logs(args.unit, args.lines)
+    elif args.cmd == "remove":
+        cmd_remove(args.kind, args.item_id)
+
+
+if __name__ == "__main__":
+    main()

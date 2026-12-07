@@ -51,13 +51,15 @@ hl.on("hyprland.start", function()
     end
     bg[#bg + 1] = "fcitx5 -d --replace >/dev/null 2>&1 &"
     bg[#bg + 1] = "wl-paste --type text --watch cliphist store >/dev/null 2>&1 &"
+    bg[#bg + 1] = "systemctl --user start --no-block clarity-session.target xdg-desktop-autostart.target >/dev/null 2>&1 || true"
     bg[#bg + 1] = "systemctl --user start --no-block snipaste-clipboard.service >/dev/null 2>&1 || true"
     if tpScript then
         bg[#bg + 1] = "sh " .. shell_quote(tpScript) .. " --apply >/dev/null 2>&1 || true"
     end
 
     local steps = {
-        "dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE HYPRLAND_INSTANCE_SIGNATURE DISPLAY INPUT_METHOD XMODIFIERS QT_IM_MODULE GTK_IM_MODULE ELECTRON_OZONE_PLATFORM_HINT >/dev/null 2>&1 || true",
+        "dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE HYPRLAND_INSTANCE_SIGNATURE DISPLAY INPUT_METHOD XMODIFIERS QT_IM_MODULE GTK_IM_MODULE ELECTRON_OZONE_PLATFORM_HINT PATH >/dev/null 2>&1 || true",
+        "systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE HYPRLAND_INSTANCE_SIGNATURE DISPLAY PATH >/dev/null 2>&1 || true",
         "hyprpaper >/dev/null 2>&1 &",
         "(\n" .. table.concat(bg, "\n") .. "\n) >/dev/null 2>&1 &",
     }

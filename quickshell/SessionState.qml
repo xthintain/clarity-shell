@@ -12,15 +12,19 @@ Item {
     height: 0
 
     function logout(): bool {
-        // Clear the per-boot unlock marker before exiting Hyprland so that
-        // tty1 autologin immediately engages the boot login lock screen again.
+        // Stop the Clarity graphical systemd session target so session-bound
+        // autostart services exit cleanly, clear the per-boot unlock marker,
+        // and exit Hyprland so tty1 autologin re-engages the boot lock screen.
         var rt = String(Quickshell.env("XDG_RUNTIME_DIR") || "");
         if (rt !== "") {
             Quickshell.execDetached(["sh", "-c",
-                "rm -f \"$1\" && exec hyprctl dispatch 'hl.dsp.exit()'",
+                "systemctl --user stop clarity-session.target xdg-desktop-autostart.target >/dev/null 2>&1 || true; "
+                + "rm -f \"$1\" && exec hyprctl dispatch 'hl.dsp.exit()'",
                 "_", rt + "/clarity-boot-unlocked"]);
         } else {
-            Quickshell.execDetached(["hyprctl", "dispatch", "hl.dsp.exit()"]);
+            Quickshell.execDetached(["sh", "-c",
+                "systemctl --user stop clarity-session.target xdg-desktop-autostart.target >/dev/null 2>&1 || true; "
+                + "exec hyprctl dispatch 'hl.dsp.exit()'"]);
         }
         return true;
     }

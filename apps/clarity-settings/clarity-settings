@@ -46,6 +46,7 @@ WALLPAPER_DIR = CONFIG_BASE / "hypr" / "wallpapers"
 TOUCHPAD_SCRIPT = CONFIG_BASE / "hypr" / "scripts" / "touchpad-toggle.sh"
 TOUCHPAD_STATE = CACHE_BASE / "hypr_touchpad_state"
 DESKTOP_HELPER = Path.home() / ".local" / "bin" / "clarity-desktop-helper"
+AUTOSTART_HELPER = Path.home() / ".local" / "bin" / "clarity-autostart-helper"
 NETWORK_APP = Path.home() / ".local" / "bin" / "clarity-network"
 
 CLARITY_THEMES: Dict[str, Dict[str, str]] = {
@@ -133,6 +134,7 @@ NAV_GROUPS: List[List[Tuple[str, str, str, str]]] = [
         ("wallpaper", "墙纸", "preferences-desktop-wallpaper-symbolic", "#5E5CE6"),
         ("dock", "桌面与程序坞", "user-desktop-symbolic", "#30B0C7"),
         ("apps", "应用快捷方式", "view-app-grid-symbolic", "#34C759"),
+        ("autostart", "启动项与服务", "system-run-symbolic", "#FF9F0A"),
         ("displays", "显示器", "preferences-desktop-display-symbolic", "#5856D6"),
     ],
     [
@@ -231,6 +233,17 @@ def run_helper_json(args: List[str], timeout: int = 25) -> Dict[str, Any]:
     helper = str(DESKTOP_HELPER) if DESKTOP_HELPER.is_file() else (shutil.which("clarity-desktop-helper") or "")
     if not helper:
         return {"ok": False, "error": "未找到 clarity-desktop-helper（请重新运行 install.sh）"}
+    rc, out, err = run_cmd([sys.executable, helper, *args], timeout=timeout)
+    try:
+        return json.loads(out.strip() or "{}")
+    except Exception:
+        return {"ok": False, "error": err.strip() or f"helper exited with code {rc}"}
+
+
+def run_autostart_json(args: List[str], timeout: int = 12) -> Dict[str, Any]:
+    helper = str(AUTOSTART_HELPER) if AUTOSTART_HELPER.is_file() else (shutil.which("clarity-autostart-helper") or "")
+    if not helper:
+        return {"ok": False, "error": "未找到 clarity-autostart-helper（请重新运行 install.sh）"}
     rc, out, err = run_cmd([sys.executable, helper, *args], timeout=timeout)
     try:
         return json.loads(out.strip() or "{}")
@@ -378,6 +391,12 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
         self._app_cat_buttons: Dict[str, Gtk.Button] = {}
         self._app_mode_buttons: Dict[str, Gtk.Button] = {}
         self._app_preset_buttons: List[Tuple[str, Gtk.Button]] = []
+
+        # Autostart & systemd manager state
+        self._as_delay = 0
+        self._as_icon = "system-run-symbolic"
+        self._as_delay_buttons: Dict[int, Gtk.Button] = {}
+        self._as_installed_apps: List[Dict[str, str]] = []
 
         self._build_ui()
         self._apply_theme(self._theme_name)
@@ -615,6 +634,30 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
             font-size: 12.5px;
             font-weight: 600;
         }}
+        .cs-pill-on {{
+            background-color: {t["success_soft"]};
+            color: {t["success"]};
+            border-radius: 999px;
+            padding: 2px 9px;
+            font-size: 11px;
+            font-weight: 600;
+        }}
+        .cs-pill-err {{
+            background-color: {t["danger_soft"]};
+            color: {t["danger"]};
+            border-radius: 999px;
+            padding: 2px 9px;
+            font-size: 11px;
+            font-weight: 600;
+        }}
+        .cs-pill-off {{
+            background-color: {t["card_bg"]};
+            color: {t["text_muted"]};
+            border-radius: 999px;
+            padding: 2px 9px;
+            font-size: 11px;
+            font-weight: 600;
+        }}
         entry {{
             background-color: {t["surface_alt"]};
             color: {t["text"]};
@@ -755,6 +798,7 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
             "wallpaper": self._build_wallpaper_page,
             "dock": self._build_dock_page,
             "apps": self._build_apps_page,
+            "autostart": self._build_autostart_page,
             "displays": self._build_displays_page,
             "notifications": self._build_notifications_page,
             "sound": self._build_sound_page,
@@ -1897,6 +1941,525 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
                 else:
                     self._set_app_status("error", str(res.get("error", "删除失败")))
             GLib.idle_add(_apply)
+        threading.Thread(target=_bg, daemon=True).start()
+
+    # =========================================================================
+    # Page 7b: Startup Apps & Systemd Session Manager
+    # =========================================================================
+    def _build_autostart_page(self) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+
+        # 1. Systemd session status card
+        box.append(make_section_label("Systemd 图形会话管理器"))
+        st_card = make_card()
+
+        st_top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        st_top.add_css_class("cs-row")
+        self._as_sess_pill = Gtk.Label(label="clarity-session: 检测中")
+        self._as_sess_pill.add_css_class("cs-pill-off")
+        st_top.append(self._as_sess_pill)
+
+        self._as_xdg_pill = Gtk.Label(label="xdg-autostart: 检测中")
+        self._as_xdg_pill.add_css_class("cs-pill-off")
+        st_top.append(self._as_xdg_pill)
+
+        self._as_summary_lbl = Gtk.Label(label="")
+        self._as_summary_lbl.add_css_class("cs-muted")
+        self._as_summary_lbl.set_hexpand(True)
+        self._as_summary_lbl.set_xalign(1.0)
+        st_top.append(self._as_summary_lbl)
+        st_card.append(st_top)
+
+        add_divider(st_card)
+        st_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        st_btns.add_css_class("cs-row")
+        sync_btn = Gtk.Button(label="立即触发开机自启目标")
+        sync_btn.add_css_class("cs-btn-primary")
+        sync_btn.set_tooltip_text("启动 clarity-session.target 与 xdg-desktop-autostart.target")
+        sync_btn.connect("clicked", lambda _b: self._as_start_session())
+        st_btns.append(sync_btn)
+
+        reload_btn = Gtk.Button(label="重载 systemd")
+        reload_btn.add_css_class("cs-btn")
+        reload_btn.connect("clicked", lambda _b: self._as_daemon_reload())
+        st_btns.append(reload_btn)
+
+        ref_btn = Gtk.Button(label="刷新状态")
+        ref_btn.add_css_class("cs-btn")
+        ref_btn.connect("clicked", lambda _b: self._as_refresh_all())
+        st_btns.append(ref_btn)
+        st_card.append(st_btns)
+        box.append(st_card)
+
+        # 2. Add new autostart app card
+        box.append(make_section_label("添加开机自启动应用"))
+        add_card = make_card()
+
+        pick_app_btn = Gtk.Button(label="从已安装应用选择…")
+        pick_app_btn.add_css_class("cs-btn-primary")
+        pick_app_btn.connect("clicked", lambda _b: self._as_open_app_picker())
+        add_card.append(make_row("快速选择应用", "自动读取桌面应用列表（含自定义 Desktop 应用）的名称、图标与命令", pick_app_btn))
+        add_divider(add_card)
+
+        r_aname, self._as_name_entry = make_field_row("应用名称", "例如：FlClash / Magpie")
+        add_card.append(r_aname)
+
+        browse_cmd_btn = Gtk.Button(label="浏览程序…")
+        browse_cmd_btn.add_css_class("cs-btn")
+        browse_cmd_btn.connect("clicked", lambda _b: self._as_pick_binary())
+        r_aexec, self._as_exec_entry = make_field_row("启动命令", "/path/to/app --flag", mono=True, extra_widget=browse_cmd_btn)
+        add_card.append(r_aexec)
+
+        add_divider(add_card)
+        delay_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self._as_delay_buttons.clear()
+        for sec, slbl in ((0, "立即"), (3, "延迟 3s"), (5, "延迟 5s"), (10, "延迟 10s")):
+            db = Gtk.Button(label=slbl)
+            db.add_css_class("cs-chip")
+            if sec == self._as_delay:
+                db.add_css_class("active")
+            db.connect("clicked", lambda _b, s=sec: self._as_set_delay(s))
+            self._as_delay_buttons[sec] = db
+            delay_box.append(db)
+        add_card.append(make_row("启动延迟", "等待桌面与网络就绪后再启动（避免托盘或网络未初始化）", delay_box))
+        add_divider(add_card)
+
+        self._as_restart_sw = Gtk.Switch()
+        self._as_restart_sw.set_active(True)
+        add_card.append(make_row("崩溃自动重启", "通过 systemd Restart=on-failure 守护后台常驻应用", self._as_restart_sw))
+        add_divider(add_card)
+
+        self._as_startnow_sw = Gtk.Switch()
+        self._as_startnow_sw.set_active(True)
+        add_card.append(make_row("添加后立即启动", "保存并启用 systemd 服务后立刻拉起运行", self._as_startnow_sw))
+        box.append(add_card)
+
+        # Fixed-height action + feedback bar
+        self._as_action_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self._as_action_bar.add_css_class("cs-action-bar")
+        self._as_status_lbl = Gtk.Label(label="通过 systemd user 服务托管，随 Hyprland 会话自动启停")
+        self._as_status_lbl.set_xalign(0.0)
+        self._as_status_lbl.set_hexpand(True)
+        self._as_status_lbl.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+        self._as_status_lbl.add_css_class("cs-muted")
+        self._as_action_bar.append(self._as_status_lbl)
+
+        self._as_add_btn = Gtk.Button(label="添加到开机自启")
+        self._as_add_btn.add_css_class("cs-btn-primary")
+        self._as_add_btn.connect("clicked", lambda _b: self._as_add_item())
+        self._as_action_bar.append(self._as_add_btn)
+        box.append(self._as_action_bar)
+
+        # 3. Autostart apps list (managed systemd + XDG autostart)
+        self._as_list_hdr = make_section_label("开机自启动应用")
+        box.append(self._as_list_hdr)
+        self._as_list_card = make_card()
+        box.append(self._as_list_card)
+
+        # 4. General user systemd units
+        self._as_svc_hdr = make_section_label("用户 Systemd 服务")
+        box.append(self._as_svc_hdr)
+        self._as_svc_card = make_card()
+        box.append(self._as_svc_card)
+
+        self._page_refreshers["autostart"] = self._as_refresh_all
+        return box
+
+    def _as_set_status(self, kind: str, text: str) -> None:
+        self._as_action_bar.remove_css_class("success")
+        self._as_action_bar.remove_css_class("error")
+        self._as_status_lbl.remove_css_class("cs-muted")
+        self._as_status_lbl.remove_css_class("cs-ok-text")
+        self._as_status_lbl.remove_css_class("cs-err-text")
+        if kind == "success":
+            self._as_action_bar.add_css_class("success")
+            self._as_status_lbl.add_css_class("cs-ok-text")
+        elif kind == "error":
+            self._as_action_bar.add_css_class("error")
+            self._as_status_lbl.add_css_class("cs-err-text")
+        else:
+            self._as_status_lbl.add_css_class("cs-muted")
+        self._as_status_lbl.set_text(text)
+
+    def _as_set_delay(self, sec: int) -> None:
+        self._as_delay = sec
+        for k, b in self._as_delay_buttons.items():
+            if k == sec:
+                b.add_css_class("active")
+            else:
+                b.remove_css_class("active")
+
+    def _as_pick_binary(self) -> None:
+        dialog = Gtk.FileDialog()
+        dialog.set_title("选择自启动程序")
+        start = Path.home() / ".local" / "bin"
+        if not start.is_dir():
+            start = Path.home()
+        dialog.set_initial_folder(Gio.File.new_for_path(str(start)))
+
+        def _done(d: Gtk.FileDialog, res: Gio.AsyncResult) -> None:
+            try:
+                gf = d.open_finish(res)
+                if gf and gf.get_path():
+                    p = Path(gf.get_path())
+                    self._as_exec_entry.set_text(str(p))
+                    if not self._as_name_entry.get_text().strip():
+                        self._as_name_entry.set_text(p.stem.capitalize())
+            except GLib.Error:
+                pass
+
+        dialog.open(self, None, _done)
+
+    def _as_open_app_picker(self) -> None:
+        win = Adw.Window(transient_for=self, modal=True, title="选择已安装应用")
+        win.set_default_size(480, 520)
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        root.set_margin_top(14)
+        root.set_margin_bottom(14)
+        root.set_margin_start(14)
+        root.set_margin_end(14)
+
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        search = Gtk.SearchEntry()
+        search.set_placeholder_text("搜索应用名称或命令…")
+        search.set_hexpand(True)
+        hdr.append(search)
+        close_b = Gtk.Button(label="关闭")
+        close_b.add_css_class("cs-btn")
+        close_b.connect("clicked", lambda _b: win.close())
+        hdr.append(close_b)
+        root.append(hdr)
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_vexpand(True)
+        list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        scroll.set_child(list_box)
+        root.append(scroll)
+        win.set_content(root)
+
+        def _render(apps: List[Dict[str, str]], query: str = "") -> None:
+            self._clear_box(list_box)
+            q = query.strip().lower()
+            shown = [a for a in apps if not q or q in a.get("name", "").lower() or q in a.get("exec", "").lower()]
+            if not shown:
+                lbl = Gtk.Label(label="未找到匹配的应用")
+                lbl.add_css_class("cs-muted")
+                list_box.append(lbl)
+                return
+            for app_info in shown[:80]:
+                btn = Gtk.Button()
+                btn.add_css_class("cs-btn")
+                row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+                ic_str = app_info.get("icon", "")
+                im = Gtk.Image.new_from_file(ic_str) if (ic_str.startswith("/") and Path(ic_str).is_file()) else Gtk.Image.new_from_icon_name(ic_str or "application-x-executable-symbolic")
+                im.set_pixel_size(24)
+                row.append(im)
+                col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+                col.set_hexpand(True)
+                l1 = Gtk.Label(label=app_info.get("name", ""))
+                l1.set_xalign(0.0)
+                l1.add_css_class("cs-row-title")
+                col.append(l1)
+                l2 = Gtk.Label(label=app_info.get("exec", ""))
+                l2.set_xalign(0.0)
+                l2.set_ellipsize(Pango.EllipsizeMode.END)
+                l2.add_css_class("cs-mono")
+                col.append(l2)
+                row.append(col)
+                btn.set_child(row)
+
+                def _choose(_b: Gtk.Button, info: Dict[str, str] = app_info) -> None:
+                    self._as_name_entry.set_text(info.get("name", ""))
+                    self._as_exec_entry.set_text(info.get("exec", ""))
+                    self._as_icon = info.get("icon", "system-run-symbolic")
+                    win.close()
+
+                btn.connect("clicked", _choose)
+                list_box.append(btn)
+
+        search.connect("search-changed", lambda e: _render(self._as_installed_apps, e.get_text()))
+        loading = Gtk.Label(label="正在加载已安装应用列表…")
+        loading.add_css_class("cs-muted")
+        list_box.append(loading)
+        win.present()
+
+        def _bg() -> None:
+            res = run_autostart_json(["list-apps"], timeout=10)
+            apps = res.get("apps", []) if res.get("ok") else []
+            def _apply() -> None:
+                self._as_installed_apps = apps
+                _render(apps, search.get_text())
+            GLib.idle_add(_apply)
+
+        threading.Thread(target=_bg, daemon=True).start()
+
+    def _as_start_session(self) -> None:
+        self._as_set_status("info", "正在触发 clarity-session.target 与 xdg-desktop-autostart.target…")
+        def _bg() -> None:
+            res = run_autostart_json(["start-session"], timeout=10)
+            def _apply() -> None:
+                if res.get("ok"):
+                    self._as_set_status("success", str(res.get("message", "已触发开机自启目标")))
+                    GLib.timeout_add(700, lambda: (self._as_refresh_all(), False)[1])
+                else:
+                    self._as_set_status("error", str(res.get("error", "触发失败")))
+            GLib.idle_add(_apply)
+        threading.Thread(target=_bg, daemon=True).start()
+
+    def _as_daemon_reload(self) -> None:
+        def _bg() -> None:
+            res = run_autostart_json(["daemon-reload"], timeout=10)
+            def _apply() -> None:
+                if res.get("ok"):
+                    self._as_set_status("success", "已重载 systemd --user 配置")
+                    self._as_refresh_all()
+                else:
+                    self._as_set_status("error", str(res.get("error", "重载失败")))
+            GLib.idle_add(_apply)
+        threading.Thread(target=_bg, daemon=True).start()
+
+    def _as_add_item(self) -> None:
+        name = self._as_name_entry.get_text().strip()
+        exec_cmd = self._as_exec_entry.get_text().strip()
+        if not name:
+            self._as_set_status("error", "请填写应用名称")
+            return
+        if not exec_cmd:
+            self._as_set_status("error", "请填写启动命令")
+            return
+        cmd = [
+            "add",
+            "--name", name,
+            "--exec", exec_cmd,
+            "--icon", self._as_icon or "system-run-symbolic",
+            "--delay", str(self._as_delay),
+        ]
+        if self._as_restart_sw.get_active():
+            cmd.append("--restart")
+        if self._as_startnow_sw.get_active():
+            cmd.append("--start-now")
+
+        self._as_add_btn.set_sensitive(False)
+        self._as_set_status("info", f"正在创建并启用 {name} 的 systemd 自启服务…")
+
+        def _bg() -> None:
+            res = run_autostart_json(cmd, timeout=12)
+            def _apply() -> None:
+                self._as_add_btn.set_sensitive(True)
+                if not res.get("ok"):
+                    self._as_set_status("error", str(res.get("error", "添加失败")))
+                    return
+                self._as_set_status("success", f"已添加开机自启：{res.get('unit', name)}")
+                self._as_name_entry.set_text("")
+                self._as_exec_entry.set_text("")
+                self._as_icon = "system-run-symbolic"
+                GLib.timeout_add(400, lambda: (self._as_refresh_all(), False)[1])
+            GLib.idle_add(_apply)
+
+        threading.Thread(target=_bg, daemon=True).start()
+
+    def _as_set_pill(self, lbl: Gtk.Label, text: str, state: str) -> None:
+        lbl.remove_css_class("cs-pill-on")
+        lbl.remove_css_class("cs-pill-err")
+        lbl.remove_css_class("cs-pill-off")
+        if state == "active":
+            lbl.add_css_class("cs-pill-on")
+        elif state == "failed":
+            lbl.add_css_class("cs-pill-err")
+        else:
+            lbl.add_css_class("cs-pill-off")
+        lbl.set_text(text)
+
+    def _as_refresh_all(self) -> None:
+        def _bg() -> None:
+            st = run_autostart_json(["status"], timeout=8)
+            ls = run_autostart_json(["list"], timeout=8)
+
+            def _apply() -> None:
+                if st.get("ok"):
+                    cs = str(st.get("claritySession", "inactive"))
+                    xs = str(st.get("xdgAutostart", "inactive"))
+                    self._as_set_pill(self._as_sess_pill, f"clarity-session: {'已激活' if cs == 'active' else cs}", cs)
+                    self._as_set_pill(self._as_xdg_pill, f"xdg-autostart: {'已激活' if xs == 'active' else xs}", xs)
+                    self._as_summary_lbl.set_text(
+                        f"已启用 {st.get('autostartEnabled', 0)}/{st.get('autostartTotal', 0)} · "
+                        f"运行中 {st.get('autostartRunning', 0)} · 失败 {st.get('failedCount', 0)}"
+                    )
+
+                items = ls.get("items", []) if ls.get("ok") else []
+                autostart_items = [x for x in items if x.get("group") == "autostart"]
+                svc_items = [x for x in items if x.get("group") == "services"]
+
+                self._as_list_hdr.set_text(f"开机自启动应用（{len(autostart_items)}）")
+                self._as_render_rows(self._as_list_card, autostart_items, "暂无开机自启动应用")
+
+                self._as_svc_hdr.set_text(f"用户 Systemd 服务（{len(svc_items)}）")
+                self._as_render_rows(self._as_svc_card, svc_items, "暂无其他用户 systemd 单元")
+
+            GLib.idle_add(_apply)
+
+        threading.Thread(target=_bg, daemon=True).start()
+
+    def _as_render_rows(self, card: Gtk.Box, items: List[Dict[str, Any]], empty_text: str) -> None:
+        self._clear_box(card)
+        if not items:
+            card.append(make_row(empty_text))
+            return
+        for i, item in enumerate(items):
+            if i > 0:
+                add_divider(card)
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            row.add_css_class("cs-row")
+
+            ic_str = str(item.get("icon", ""))
+            im = Gtk.Image.new_from_file(ic_str) if (ic_str.startswith("/") and Path(ic_str).is_file()) else Gtk.Image.new_from_icon_name(ic_str or "system-run-symbolic")
+            im.set_pixel_size(24)
+            row.append(im)
+
+            info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            info.set_hexpand(True)
+
+            top_line = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            name_lbl = Gtk.Label(label=str(item.get("name", "")))
+            name_lbl.set_xalign(0.0)
+            name_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            name_lbl.add_css_class("cs-row-title")
+            top_line.append(name_lbl)
+
+            src_lbl = Gtk.Label(label=str(item.get("sourceLabel", "")))
+            src_lbl.add_css_class("cs-pill-off")
+            top_line.append(src_lbl)
+
+            st_state = str(item.get("activeState", "inactive"))
+            st_text = "运行中" if st_state == "active" else ("失败" if st_state == "failed" else "未运行")
+            st_pill = Gtk.Label()
+            self._as_set_pill(st_pill, st_text, st_state)
+            top_line.append(st_pill)
+            info.append(top_line)
+
+            sub_parts = [str(item.get("exec") or item.get("comment") or item.get("unit", ""))]
+            if int(item.get("delay", 0)) > 0:
+                sub_parts.append(f"延迟 {item['delay']}s")
+            if item.get("restart"):
+                sub_parts.append("自动重启")
+            sub_lbl = Gtk.Label(label=" · ".join(p for p in sub_parts if p))
+            sub_lbl.set_xalign(0.0)
+            sub_lbl.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+            sub_lbl.add_css_class("cs-mono")
+            info.append(sub_lbl)
+            row.append(info)
+
+            unit = str(item.get("unit", ""))
+            is_running = (st_state == "active")
+            op_btn = Gtk.Button(label="停止" if is_running else "启动")
+            op_btn.add_css_class("cs-btn")
+            op_btn.connect("clicked", lambda _b, u=unit, op=("stop" if is_running else "start"): self._as_unit_action(u, op))
+            row.append(op_btn)
+
+            log_btn = Gtk.Button(label="日志")
+            log_btn.add_css_class("cs-btn")
+            log_btn.connect("clicked", lambda _b, u=unit, nm=str(item.get("name", unit)): self._as_show_logs(u, nm))
+            row.append(log_btn)
+
+            if item.get("removable"):
+                del_btn = Gtk.Button(label="删除")
+                del_btn.add_css_class("cs-btn-danger")
+                del_btn.connect("clicked", lambda _b, it=item: self._as_remove_item(it))
+                row.append(del_btn)
+
+            sw = Gtk.Switch()
+            sw.set_valign(Gtk.Align.CENTER)
+            sw.set_active(bool(item.get("enabled", False)))
+            sw.connect("state-set", lambda _sw, state, it=item: self._as_toggle_item(it, state))
+            row.append(sw)
+
+            card.append(row)
+
+    def _as_toggle_item(self, item: Dict[str, Any], enabled: bool) -> bool:
+        def _bg() -> None:
+            res = run_autostart_json([
+                "toggle",
+                "--kind", str(item.get("kind", "")),
+                "--id", str(item.get("id", "")),
+                "--enabled", "true" if enabled else "false",
+            ], timeout=8)
+            def _apply() -> None:
+                if res.get("ok"):
+                    self._as_set_status("success", f"已{'启用' if enabled else '禁用'}「{item.get('name', '')}」开机自启")
+                else:
+                    self._as_set_status("error", str(res.get("error", "切换失败")))
+                self._as_refresh_all()
+            GLib.idle_add(_apply)
+        threading.Thread(target=_bg, daemon=True).start()
+        return False
+
+    def _as_unit_action(self, unit: str, op: str) -> None:
+        self._as_set_status("info", f"正在对 {unit} 执行 {op}…")
+        def _bg() -> None:
+            res = run_autostart_json(["action", "--unit", unit, "--op", op], timeout=10)
+            def _apply() -> None:
+                if res.get("ok"):
+                    self._as_set_status("success", f"已对 {unit} 执行 {op}")
+                    GLib.timeout_add(600, lambda: (self._as_refresh_all(), False)[1])
+                else:
+                    self._as_set_status("error", str(res.get("error", f"{op} 失败")))
+            GLib.idle_add(_apply)
+        threading.Thread(target=_bg, daemon=True).start()
+
+    def _as_remove_item(self, item: Dict[str, Any]) -> None:
+        def _bg() -> None:
+            res = run_autostart_json([
+                "remove",
+                "--kind", str(item.get("kind", "")),
+                "--id", str(item.get("id", "")),
+            ], timeout=10)
+            def _apply() -> None:
+                if res.get("ok"):
+                    self._as_set_status("success", f"已移除「{item.get('name', '')}」开机自启")
+                    self._as_refresh_all()
+                else:
+                    self._as_set_status("error", str(res.get("error", "移除失败")))
+            GLib.idle_add(_apply)
+        threading.Thread(target=_bg, daemon=True).start()
+
+    def _as_show_logs(self, unit: str, title: str) -> None:
+        win = Adw.Window(transient_for=self, modal=True, title=f"日志 — {title}")
+        win.set_default_size(680, 440)
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        root.set_margin_top(14)
+        root.set_margin_bottom(14)
+        root.set_margin_start(14)
+        root.set_margin_end(14)
+
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        lbl = Gtk.Label(label=f"journalctl --user -u {unit}")
+        lbl.set_xalign(0.0)
+        lbl.set_hexpand(True)
+        lbl.add_css_class("cs-mono")
+        hdr.append(lbl)
+        close_b = Gtk.Button(label="关闭")
+        close_b.add_css_class("cs-btn")
+        close_b.connect("clicked", lambda _b: win.close())
+        hdr.append(close_b)
+        root.append(hdr)
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_vexpand(True)
+        tv = Gtk.TextView()
+        tv.set_editable(False)
+        tv.set_monospace(True)
+        tv.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        tv.get_buffer().set_text("正在读取日志…")
+        scroll.set_child(tv)
+        root.append(scroll)
+        win.set_content(root)
+        win.present()
+
+        def _bg() -> None:
+            res = run_autostart_json(["logs", "--unit", unit, "--lines", "80"], timeout=8)
+            txt = str(res.get("logs") if res.get("ok") else res.get("error", "读取失败"))
+            GLib.idle_add(lambda: tv.get_buffer().set_text(txt))
+
         threading.Thread(target=_bg, daemon=True).start()
 
     # =========================================================================

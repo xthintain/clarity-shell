@@ -75,6 +75,8 @@ if python3 -m py_compile "$ROOT/apps/clarity-files/clarity-files" 2>/dev/null; t
 if python3 -m py_compile "$ROOT/apps/clarity-network/clarity-network" 2>/dev/null; then pass "clarity-network (python3 py_compile)"; else fail "clarity-network syntax"; fi
 if python3 -m py_compile "$ROOT/apps/clarity-settings/clarity-settings" 2>/dev/null; then pass "clarity-settings (python3 py_compile)"; else fail "clarity-settings syntax"; fi
 if python3 -m py_compile "$ROOT/scripts/clarity-desktop-helper" 2>/dev/null; then pass "clarity-desktop-helper (python3 py_compile)"; else fail "clarity-desktop-helper syntax"; fi
+if python3 -m py_compile "$ROOT/scripts/clarity-autostart-helper" 2>/dev/null; then pass "clarity-autostart-helper (python3 py_compile)"; else fail "clarity-autostart-helper syntax"; fi
+if [[ -f "$ROOT/system/clarity-session.target" ]]; then pass "clarity-session.target present"; else fail "missing system/clarity-session.target"; fi
 if [[ -f "$ROOT/hyprpm.toml" && -f "$ROOT/plugins/clarity-wm/Makefile" ]]; then
     pass "clarity-wm hyprpm manifest & plugin Makefile present"
 else
@@ -519,6 +521,87 @@ if (
     pass "configure_default_file_manager: updates mimeapps.list and FileManager1 D-Bus service"
 else
     fail "configure_default_file_manager: updates mimeapps.list and FileManager1 D-Bus service"
+fi
+
+# 6k. clarity-autostart-helper: adds/lists/toggles/removes managed systemd & XDG autostart entries
+if python3 - "$ROOT/scripts/clarity-autostart-helper" "$UT_DIR/autostart-ut" <<'PYEOF'
+import json, os, subprocess, sys
+from pathlib import Path
+
+helper, base = Path(sys.argv[1]), Path(sys.argv[2])
+cfg_home = base / "config"
+data_home = base / "share"
+autostart_dir = cfg_home / "autostart"
+autostart_dir.mkdir(parents=True, exist_ok=True)
+data_home.mkdir(parents=True, exist_ok=True)
+
+# Seed a synthetic user XDG autostart entry
+xdg_file = autostart_dir / "SampleTray.desktop"
+xdg_file.write_text(
+    "[Desktop Entry]\nType=Application\nName=Sample Tray\nExec=/usr/bin/true --tray\nIcon=applications-system\n",
+    encoding="utf-8",
+)
+
+env = {
+    **os.environ,
+    "HOME": str(base),
+    "XDG_CONFIG_HOME": str(cfg_home),
+    "XDG_DATA_HOME": str(data_home),
+    "CLARITY_NO_SYSTEMCTL": "1",
+    "CLARITY_SKIP_SYS_AUTOSTART": "1",
+}
+
+def run_json(*args: str) -> dict:
+    p = subprocess.run([sys.executable, str(helper), *args], env=env, capture_output=True, text=True, check=True)
+    return json.loads(p.stdout)
+
+added = run_json(
+    "add",
+    "--name", "Test Sync",
+    "--exec", "/usr/bin/true --flag",
+    "--delay", "5",
+    "--restart",
+)
+assert added["ok"] is True and added["unit"] == "clarity-autostart-test-sync.service", added
+unit_file = Path(added["path"])
+assert unit_file.is_file(), unit_file
+unit_text = unit_file.read_text("utf-8")
+assert "WantedBy=clarity-session.target" in unit_text, unit_text
+assert "Restart=on-failure" in unit_text, unit_text
+assert "sleep 5" in unit_text, unit_text
+wants_link = cfg_home / "systemd" / "user" / "clarity-session.target.wants" / "clarity-autostart-test-sync.service"
+assert wants_link.is_symlink(), wants_link
+
+listed = run_json("list")
+apps = listed["autostartApps"]
+managed_items = [a for a in apps if a["kind"] == "managed" and a["unit"] == "clarity-autostart-test-sync.service"]
+xdg_items = [a for a in apps if a["kind"] == "xdg" and a["id"] == "SampleTray.desktop"]
+assert len(managed_items) == 1 and managed_items[0]["enabled"] is True and managed_items[0]["delay"] == 5, managed_items
+assert len(xdg_items) == 1 and xdg_items[0]["enabled"] is True, xdg_items
+
+# Toggle XDG off and back on
+run_json("toggle", "--kind", "xdg", "--id", "SampleTray.desktop", "--enabled", "false")
+txt_off = xdg_file.read_text("utf-8")
+assert "Hidden=true" in txt_off and "X-GNOME-Autostart-enabled=false" in txt_off, txt_off
+listed_off = run_json("list")
+xdg_off = [a for a in listed_off["autostartApps"] if a["kind"] == "xdg" and a["id"] == "SampleTray.desktop"][0]
+assert xdg_off["enabled"] is False, xdg_off
+
+run_json("toggle", "--kind", "xdg", "--id", "SampleTray.desktop", "--enabled", "true")
+txt_on = xdg_file.read_text("utf-8")
+assert "Hidden=false" in txt_on and "X-GNOME-Autostart-enabled=true" in txt_on, txt_on
+
+# Toggle managed off and remove
+run_json("toggle", "--kind", "managed", "--id", "clarity-autostart-test-sync.service", "--enabled", "false")
+assert not wants_link.exists() and not wants_link.is_symlink()
+
+rm = run_json("remove", "--kind", "managed", "--id", "clarity-autostart-test-sync.service")
+assert rm["ok"] is True and not unit_file.exists(), rm
+PYEOF
+then
+    pass "clarity-autostart-helper: adds, lists, toggles and removes managed systemd & XDG autostart entries"
+else
+    fail "clarity-autostart-helper: adds, lists, toggles and removes managed systemd & XDG autostart entries"
 fi
 
 echo
