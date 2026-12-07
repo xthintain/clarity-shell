@@ -391,6 +391,8 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
         self._app_cat_buttons: Dict[str, Gtk.Button] = {}
         self._app_mode_buttons: Dict[str, Gtk.Button] = {}
         self._app_preset_buttons: List[Tuple[str, Gtk.Button]] = []
+        self._app_is_archive = False
+        self._app_archive_execs: List[str] = []
 
         # Autostart & systemd manager state
         self._as_delay = 0
@@ -1286,16 +1288,16 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
     def _build_apps_page(self) -> Gtk.Widget:
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
 
-        # 1. Source binary
-        box.append(make_section_label("1. 选择下载的二进制文件"))
+        # 1. Source binary or tar.gz archive
+        box.append(make_section_label("1. 选择下载的二进制文件或压缩包 (.tar.gz)"))
         c1 = make_card()
 
         browse_bin_btn = Gtk.Button(label="浏览文件…")
         browse_bin_btn.add_css_class("cs-btn")
         browse_bin_btn.connect("clicked", lambda _b: self._pick_native_file("binary"))
         r_src, self._app_src_entry = make_field_row(
-            "二进制文件路径",
-            "/path/to/downloaded.AppImage 或 ELF 可执行文件",
+            "程序或压缩包路径",
+            "/path/to/app.AppImage、ELF 二进制或 .tar.gz 压缩包",
             mono=True,
             extra_widget=browse_bin_btn,
         )
@@ -1319,7 +1321,7 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
         dl_wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         dl_wrap.add_css_class("cs-row")
         dl_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        dl_t = Gtk.Label(label="最近下载的可执行文件（点击自动填入并提取图标）")
+        dl_t = Gtk.Label(label="最近下载的可执行文件与压缩包（点击自动填入并提取图标）")
         dl_t.set_xalign(0.0)
         dl_t.set_hexpand(True)
         dl_t.add_css_class("cs-muted")
@@ -1361,7 +1363,7 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
         icon_info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         icon_info.set_hexpand(True)
         icon_info.set_valign(Gtk.Align.CENTER)
-        self._app_icon_title = Gtk.Label(label="选择二进制文件后自动从 AppImage / ELF / 同目录提取 Logo")
+        self._app_icon_title = Gtk.Label(label="选择文件或 .tar.gz 后自动从 AppImage / Electron app.asar / ELF / 包内提取 Logo")
         self._app_icon_title.set_xalign(0.0)
         self._app_icon_title.set_ellipsize(Pango.EllipsizeMode.END)
         self._app_icon_title.add_css_class("cs-row-title")
@@ -1386,8 +1388,8 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
         c2.append(icon_row)
         box.append(c2)
 
-        # 3. Target directory & copy mode
-        box.append(make_section_label("3. 复制二进制到指定目录"))
+        # 3. Target directory & copy/extract mode
+        box.append(make_section_label("3. 安装到指定目录（复制或解压）"))
         c3 = make_card()
         browse_dir_btn = Gtk.Button(label="选择目录…")
         browse_dir_btn.add_css_class("cs-btn")
@@ -1432,6 +1434,16 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
             mode_box.append(mb)
         self._app_mode_desc_row = make_row("复制方式", "仅复制该二进制文件并赋予可执行权限（适合 AppImage / 单文件）", mode_box)
         c3.append(self._app_mode_desc_row)
+
+        self._app_archive_exec_dd = Gtk.DropDown.new(Gtk.StringList.new([]), None)
+        self._app_archive_exec_dd.set_size_request(220, -1)
+        self._app_archive_row = make_row(
+            "压缩包启动入口",
+            "自动解压整个压缩包到「目标目录/快捷方式 ID/」，并以所选文件作为启动程序",
+            self._app_archive_exec_dd,
+        )
+        self._app_archive_row.set_visible(False)
+        c3.append(self._app_archive_row)
         box.append(c3)
 
         # 4. Desktop metadata
@@ -1615,7 +1627,7 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
             dialog.open(self, None, _done_icon)
             return
 
-        dialog.set_title("选择下载的二进制文件")
+        dialog.set_title("选择二进制文件或 Tar 压缩包")
         start = Path.home() / "Downloads"
         if not start.is_dir():
             start = Path.home()
@@ -1644,6 +1656,12 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
 
     def _apps_reset_form(self) -> None:
         self._app_src_entry.set_text("")
+        self._app_is_archive = False
+        self._app_archive_execs = []
+        self._app_archive_exec_dd.set_model(Gtk.StringList.new([]))
+        self._app_archive_row.set_visible(False)
+        self._app_mode_desc_row.set_visible(True)
+        self._app_create_btn.set_label("复制并创建 Desktop")
         self._set_app_target_dir(str(Path.home() / ".local" / "bin"))
         self._set_app_copy_mode("file")
         self._app_name_entry.set_text("")
@@ -1655,7 +1673,7 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
         self._app_term_sw.set_active(False)
         self._app_kind_lbl.set_text("")
         self._app_selected_icon = ""
-        self._app_icon_title.set_text("选择二进制文件后自动从 AppImage / ELF / 同目录提取 Logo")
+        self._app_icon_title.set_text("选择文件或 .tar.gz 后自动从 AppImage / Electron app.asar / ELF / 包内提取 Logo")
         self._app_icon_path_lbl.set_text("")
         self._app_icon_preview.set_from_icon_name("application-x-executable-symbolic")
         self._clear_box(self._app_cand_box)
@@ -1693,14 +1711,14 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
     def _apps_inspect(self, path: str) -> None:
         p = path.strip()
         if not p:
-            self._set_app_status("error", "请先选择或输入二进制文件路径")
+            self._set_app_status("error", "请先选择或输入二进制文件或 .tar.gz 路径")
             return
         self._app_inspect_btn.set_sensitive(False)
         self._app_inspect_btn.set_label("提取中…")
-        self._set_app_status("info", "正在分析二进制文件并提取内嵌 Logo…")
+        self._set_app_status("info", "正在分析文件/压缩包并提取 Logo…")
 
         def _bg() -> None:
-            res = run_helper_json(["inspect", p], timeout=30)
+            res = run_helper_json(["inspect", p], timeout=60)
 
             def _apply() -> None:
                 self._app_inspect_btn.set_sensitive(True)
@@ -1717,6 +1735,35 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
                 self._set_app_category(str(res.get("category", "Utility")))
                 sz = format_size(int(res.get("sizeBytes", 0)))
                 self._app_kind_lbl.set_text(f"{res.get('binaryKindLabel', '')}{(' · ' + sz) if sz else ''}")
+
+                is_arch = (res.get("binaryKind") == "archive")
+                self._app_is_archive = is_arch
+                rec_dir = str(res.get("recommendedTargetDir") or "")
+                rec_mode = str(res.get("recommendedCopyMode") or "")
+                cur_dst = self._app_dst_entry.get_text().strip()
+                default_bin_dir = str(Path.home() / ".local" / "bin")
+                if rec_dir and (not cur_dst or cur_dst == default_bin_dir):
+                    self._set_app_target_dir(rec_dir)
+
+                if is_arch:
+                    exes = [str(e.get("relPath", "")) for e in res.get("archiveExecutables", []) if e.get("relPath")]
+                    best_exec = str(res.get("archiveExec") or (exes[0] if exes else ""))
+                    if best_exec and best_exec not in exes:
+                        exes.insert(0, best_exec)
+                    self._app_archive_execs = exes
+                    self._app_archive_exec_dd.set_model(Gtk.StringList.new(exes if exes else ["（未检测到可执行文件）"]))
+                    if exes and best_exec in exes:
+                        self._app_archive_exec_dd.set_selected(exes.index(best_exec))
+                    self._app_mode_desc_row.set_visible(False)
+                    self._app_archive_row.set_visible(True)
+                    self._app_create_btn.set_label("解压并创建 Desktop")
+                else:
+                    self._app_archive_execs = []
+                    self._app_archive_row.set_visible(False)
+                    self._app_mode_desc_row.set_visible(True)
+                    if rec_mode in ("file", "dir"):
+                        self._set_app_copy_mode(rec_mode)
+                    self._app_create_btn.set_label("复制并创建 Desktop")
 
                 sel_icon = str(res.get("selectedIcon", ""))
                 sel_lbl = str(res.get("selectedIconLabel", ""))
@@ -1778,14 +1825,19 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
             self._set_app_status("error", "请填写应用名称")
             return
 
+        mode_arg = "archive" if self._app_is_archive else self._app_copy_mode
         cmd = [
             "install",
             "--source", src,
             "--target-dir", dst,
-            "--copy-mode", self._app_copy_mode,
+            "--copy-mode", mode_arg,
             "--name", name,
             "--category", self._app_category,
         ]
+        if self._app_is_archive and self._app_archive_execs:
+            idx = self._app_archive_exec_dd.get_selected()
+            if 0 <= idx < len(self._app_archive_execs):
+                cmd += ["--archive-exec", self._app_archive_execs[idx]]
         if self._app_slug_entry.get_text().strip():
             cmd += ["--slug", self._app_slug_entry.get_text().strip()]
         if self._app_cmt_entry.get_text().strip():
@@ -1802,13 +1854,14 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
             cmd.append("--overwrite")
 
         pin_now = self._app_pin_sw.get_active()
+        is_arch_now = self._app_is_archive
         self._app_create_btn.set_sensitive(False)
         self._app_overwrite_btn.set_sensitive(False)
-        self._app_create_btn.set_label("正在覆盖…" if overwrite else "正在安装…")
-        self._set_app_status("info", "正在复制二进制并生成 .desktop…")
+        self._app_create_btn.set_label("正在覆盖…" if overwrite else ("正在解压…" if is_arch_now else "正在安装…"))
+        self._set_app_status("info", "正在解压压缩包并生成 .desktop…" if is_arch_now else "正在复制二进制并生成 .desktop…")
 
         def _bg() -> None:
-            res = run_helper_json(cmd, timeout=60)
+            res = run_helper_json(cmd, timeout=180 if is_arch_now else 60)
             if res.get("ok") and pin_now:
                 entry = res.get("entry", {})
                 self._pin_entry_to_dock(entry)
@@ -1817,7 +1870,7 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
                 self._app_create_btn.set_sensitive(True)
                 self._app_overwrite_btn.set_sensitive(True)
                 if not res.get("ok"):
-                    self._app_create_btn.set_label("复制并创建 Desktop")
+                    self._app_create_btn.set_label("解压并创建 Desktop" if self._app_is_archive else "复制并创建 Desktop")
                     if res.get("duplicate"):
                         self._app_overwrite_btn.set_visible(True)
                     self._set_app_status("error", str(res.get("error", "创建失败")))
@@ -1846,7 +1899,7 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
         self._app_created_timer = 0
         self._app_create_btn.remove_css_class("cs-btn-success")
         self._app_create_btn.add_css_class("cs-btn-primary")
-        self._app_create_btn.set_label("复制并创建 Desktop")
+        self._app_create_btn.set_label("解压并创建 Desktop" if self._app_is_archive else "复制并创建 Desktop")
         return False
 
     def _pin_entry_to_dock(self, entry: Dict[str, Any]) -> None:

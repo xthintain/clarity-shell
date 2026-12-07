@@ -604,6 +604,109 @@ else
     fail "clarity-autostart-helper: adds, lists, toggles and removes managed systemd & XDG autostart entries"
 fi
 
+# 6l. clarity-desktop-helper: inspects & installs Electron .tar.gz with app.asar logo extraction
+if python3 - "$ROOT/scripts/clarity-desktop-helper" "$UT_DIR/tar-desktop-ut" <<'PYEOF'
+import io, json, os, struct, subprocess, sys, tarfile, zlib
+from pathlib import Path
+
+helper, base = Path(sys.argv[1]), Path(sys.argv[2])
+fake_home = base / "home"
+dl_dir = fake_home / "Downloads"
+apps_target = fake_home / "Applications"
+dl_dir.mkdir(parents=True, exist_ok=True)
+
+def make_png(w: int, h: int, rgb: bytes) -> bytes:
+    def chunk(ctype: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", zlib.crc32(ctype + data) & 0xFFFFFFFF)
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    raw = b"".join(b"\x00" + rgb * w for _ in range(h))
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+
+def make_asar(files_dict: dict[str, bytes]) -> bytes:
+    payload = bytearray()
+    tree: dict[str, dict] = {}
+    for fname, data in files_dict.items():
+        tree[fname] = {"size": len(data), "offset": str(len(payload))}
+        payload.extend(data)
+    hdr_json = json.dumps({"files": tree}).encode("utf-8")
+    pad = (4 - (len(hdr_json) % 4)) % 4
+    hdr_padded = hdr_json + b"\x00" * pad
+    string_pickle = struct.pack("<I", len(hdr_json)) + hdr_padded
+    outer_pickle = struct.pack("<I", len(string_pickle)) + string_pickle
+    return struct.pack("<II", 4, len(outer_pickle)) + outer_pickle + bytes(payload)
+
+icon_png = make_png(256, 256, b"\x5b\x9b\xf8")
+tray_png = make_png(32, 32, b"\xff\xff\xff")
+pkg_json = json.dumps({
+    "name": "nebula-studio",
+    "productName": "Nebula Studio",
+    "description": "Synthetic Electron Tarball App",
+}).encode("utf-8")
+asar_bytes = make_asar({
+    "icon.png": icon_png,
+    "trayTemplate.png": tray_png,
+    "package.json": pkg_json,
+})
+
+tar_path = dl_dir / "NebulaStudio-1.0-x64.tar.gz"
+with tarfile.open(tar_path, "w:gz") as tf:
+    def add_bytes(arcname: str, data: bytes, mode: int = 0o644) -> None:
+        ti = tarfile.TarInfo(name=arcname)
+        ti.size = len(data)
+        ti.mode = mode
+        tf.addfile(ti, io.BytesIO(data))
+    add_bytes("NebulaStudio-x64/nebula-studio", b"\x7fELF" + b"\x00" * 64, 0o755)
+    add_bytes("NebulaStudio-x64/chrome-sandbox", b"\x7fELF" + b"\x00" * 32, 0o755)
+    add_bytes("NebulaStudio-x64/resources/app.asar", asar_bytes, 0o644)
+
+env = {
+    **os.environ,
+    "HOME": str(fake_home),
+    "XDG_DATA_HOME": str(fake_home / ".local" / "share"),
+    "XDG_CACHE_HOME": str(fake_home / ".cache"),
+}
+
+def run_json(*args: str) -> dict:
+    p = subprocess.run([sys.executable, str(helper), *args], env=env, capture_output=True, text=True, check=True)
+    return json.loads(p.stdout)
+
+scan = run_json("scan-downloads")
+assert any(i["path"] == str(tar_path.resolve()) and i["kind"] == "archive" for i in scan["items"]), scan
+
+ins = run_json("inspect", str(tar_path))
+assert ins["ok"] and ins["binaryKind"] == "archive", ins
+assert ins["name"] == "Nebula Studio" and ins["archiveExec"] == "nebula-studio", ins
+assert ins["selectedIcon"].endswith(".png") and Path(ins["selectedIcon"]).read_bytes() == icon_png, ins
+
+inst = run_json(
+    "install",
+    "--source", str(tar_path),
+    "--target-dir", str(apps_target),
+    "--copy-mode", "archive",
+    "--archive-exec", ins["archiveExec"],
+    "--name", ins["name"],
+    "--slug", ins["slug"],
+    "--icon-path", ins["selectedIcon"],
+)
+entry = inst["entry"]
+dst_bin = Path(entry["binaryPath"])
+dst_root = Path(entry["installedRoot"])
+desktop_file = Path(entry["desktopPath"])
+icon_file = Path(entry["iconPath"])
+assert dst_root.is_dir() and dst_bin.is_file() and os.access(dst_bin, os.X_OK), entry
+assert (dst_root / "resources" / "app.asar").is_file()
+assert desktop_file.is_file() and icon_file.read_bytes() == icon_png
+
+rm = run_json("remove", "--desktop-path", str(desktop_file), "--delete-binary")
+assert rm["ok"] and rm["removedBinary"] is True
+assert not desktop_file.exists() and not dst_root.exists() and not icon_file.exists()
+PYEOF
+then
+    pass "clarity-desktop-helper: inspects, extracts app.asar logo, installs and removes .tar.gz app"
+else
+    fail "clarity-desktop-helper: inspects, extracts app.asar logo, installs and removes .tar.gz app"
+fi
+
 echo
 if (( FAIL )); then
     echo "Some checks failed."

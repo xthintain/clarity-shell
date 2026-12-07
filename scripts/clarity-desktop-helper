@@ -23,6 +23,7 @@ import stat
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import zlib
 from pathlib import Path
@@ -37,6 +38,17 @@ PREVIEW_CACHE = XDG_CACHE_HOME / "clarity" / "desktop-icon-preview"
 
 PNG_SIG = b"\x89PNG\r\n\x1a\n"
 MAX_SCAN_BYTES = 160 * 1024 * 1024  # 160 MiB safety cap for in-memory carving
+ARCHIVE_SUFFIXES = (".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tbz2", ".tar.zst", ".tzst", ".tar")
+HELPER_BIN_NAMES = {
+    "chrome-sandbox",
+    "chrome_crashpad_handler",
+    "crashpad_handler",
+    "language_server",
+    "nacl_helper",
+    "nacl_helper_bootstrap",
+    "minidump_stackwalk",
+    "xdg-open",
+}
 
 
 def jprint(obj: dict[str, Any], exit_code: int = 0) -> None:
@@ -46,33 +58,68 @@ def jprint(obj: dict[str, Any], exit_code: int = 0) -> None:
         sys.exit(exit_code)
 
 
+def strip_known_suffix(raw: str) -> str:
+    low = raw.lower()
+    for suffix in ARCHIVE_SUFFIXES + (".appimage", ".bin", ".run", ".sh", ".exe", ".elf"):
+        if low.endswith(suffix) and len(raw) > len(suffix):
+            return raw[: -len(suffix)]
+    return raw
+
+
 def sanitize_slug(raw: str) -> str:
-    s = raw.strip().lower()
-    for suffix in (".appimage", ".bin", ".run", ".sh", ".exe", ".elf"):
-        if s.endswith(suffix) and len(s) > len(suffix):
-            s = s[: -len(suffix)]
-            break
-    # Strip trailing version / OS / arch decorations like -1.2.3-linux-amd64
-    s = re.sub(r"(?:[-_](?:v?\d+(?:\.\d+)+|x86_64|amd64|arm64|aarch64|linux|gnu|musl))+$", "", s)
+    s = strip_known_suffix(raw.strip()).lower()
+    # Strip trailing version / OS / arch decorations like -1.2.3-linux-amd64 or -x64
+    s = re.sub(r"(?:[-_](?:v?\d+(?:\.\d+)+|x86_64|amd64|x64|ia32|arm64|aarch64|universal|linux|gnu|musl))+$", "", s)
     s = re.sub(r"[^a-z0-9._-]+", "-", s).strip("-._")
     return s or "custom-app"
 
 
 def pretty_name_from_filename(path: Path) -> str:
-    stem = path.name
-    for suffix in (".AppImage", ".appimage", ".bin", ".run", ".sh", ".exe", ".elf"):
-        if stem.endswith(suffix) and len(stem) > len(suffix):
-            stem = stem[: -len(suffix)]
-            break
-    stem = re.sub(r"(?:[-_](?:v?\d+(?:\.\d+)+|x86_64|amd64|arm64|aarch64|linux|gnu|musl))+$", "", stem, flags=re.I)
+    stem = strip_known_suffix(path.name)
+    stem = re.sub(r"(?:[-_](?:v?\d+(?:\.\d+)+|x86_64|amd64|x64|ia32|arm64|aarch64|universal|linux|gnu|musl))+$", "", stem, flags=re.I)
     parts = [p for p in re.split(r"[-_.\s]+", stem) if p]
     if not parts:
         return path.name
     return " ".join(p if any(c.isupper() for c in p[1:]) else p.capitalize() for p in parts)
 
 
+def archive_suffix_of(path: Path) -> str:
+    name_low = path.name.lower()
+    for suf in ARCHIVE_SUFFIXES:
+        if name_low.endswith(suf):
+            return suf
+    return ""
+
+
+def is_tar_archive(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    suf = archive_suffix_of(path)
+    if not suf:
+        return False
+    try:
+        with path.open("rb") as f:
+            head = f.read(512)
+    except OSError:
+        return False
+    if suf in (".tar.gz", ".tgz"):
+        return head.startswith(b"\x1f\x8b")
+    if suf in (".tar.xz", ".txz"):
+        return head.startswith(b"\xfd7zXZ\x00")
+    if suf in (".tar.bz2", ".tbz2"):
+        return head.startswith(b"BZh")
+    if suf in (".tar.zst", ".tzst"):
+        return head.startswith(b"\x28\xb5\x2f\xfd")
+    if suf == ".tar":
+        return len(head) >= 265 and head[257:262] == b"ustar"
+    return False
+
+
 def detect_binary_kind(path: Path) -> tuple[str, str]:
     """Return (kind_code, human_label)."""
+    if is_tar_archive(path):
+        suf = archive_suffix_of(path)
+        return ("archive", f"Tar 压缩包 ({suf})")
     try:
         with path.open("rb") as f:
             head = f.read(64)
@@ -95,7 +142,11 @@ def detect_binary_kind(path: Path) -> tuple[str, str]:
 def is_likely_binary(path: Path) -> bool:
     if not path.is_file():
         return False
+    if is_tar_archive(path):
+        return True
     name_low = path.name.lower()
+    if name_low in HELPER_BIN_NAMES or ".so." in name_low:
+        return False
     if name_low.endswith((".png", ".jpg", ".jpeg", ".webp", ".svg", ".ico", ".pdf",
                           ".zip", ".tar", ".gz", ".xz", ".zst", ".bz2", ".7z", ".rar",
                           ".deb", ".rpm", ".iso", ".txt", ".md", ".json", ".yaml", ".yml",
@@ -641,6 +692,623 @@ def generate_fallback_svg(name: str, slug: str, out_dir: Path) -> dict[str, Any]
     }
 
 
+def extract_from_asar(asar_path: Path, slug: str, out_dir: Path) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    """Extract icons and package.json metadata from an Electron app.asar archive."""
+    candidates: list[dict[str, Any]] = []
+    meta: dict[str, str] = {}
+    if not asar_path.is_file():
+        return candidates, meta
+
+    try:
+        with asar_path.open("rb") as f:
+            hdr = f.read(16)
+            if len(hdr) < 16:
+                return candidates, meta
+            p0, header_pickle_size, _p2, json_len = struct.unpack("<IIII", hdr)
+            if p0 != 4 or json_len <= 0 or json_len > 32 * 1024 * 1024 or header_pickle_size < json_len:
+                return candidates, meta
+            header_raw = f.read(json_len)
+            if len(header_raw) < json_len:
+                return candidates, meta
+            header_json = json.loads(header_raw.decode("utf-8", errors="ignore"))
+            data_base = 8 + header_pickle_size
+            unpacked_root = asar_path.parent / (asar_path.name + ".unpacked")
+
+            def _read_entry(info: dict[str, Any], rel_path: str) -> bytes | None:
+                size = int(info.get("size") or 0)
+                if size <= 0 or size > 4 * 1024 * 1024:
+                    return None
+                if info.get("unpacked"):
+                    up = unpacked_root / rel_path
+                    if up.is_file():
+                        return up.read_bytes()
+                    return None
+                if "offset" not in info:
+                    return None
+                f.seek(data_base + int(info["offset"]))
+                return f.read(size)
+
+            root_files = header_json.get("files") if isinstance(header_json, dict) else None
+            if not isinstance(root_files, dict):
+                return candidates, meta
+
+            # 1. Read root package.json metadata
+            pkg_info = root_files.get("package.json")
+            if isinstance(pkg_info, dict) and "files" not in pkg_info:
+                pkg_bytes = _read_entry(pkg_info, "package.json")
+                if pkg_bytes:
+                    try:
+                        pkg = json.loads(pkg_bytes.decode("utf-8", errors="ignore"))
+                        prod_name = str(pkg.get("productName") or "").strip()
+                        pkg_name = str(pkg.get("name") or "").strip()
+                        if prod_name:
+                            meta["Name"] = prod_name
+                        elif pkg_name:
+                            meta["Name"] = " ".join(p.capitalize() for p in re.split(r"[-_.\s]+", pkg_name) if p)
+                        desc = str(pkg.get("description") or "").strip()
+                        if desc:
+                            meta["Comment"] = desc
+                        desk_name = str(pkg.get("desktopName") or "").strip()
+                        if desk_name.lower().endswith(".desktop"):
+                            desk_name = desk_name[:-8]
+                        wm = desk_name or prod_name or pkg_name
+                        if wm:
+                            meta["StartupWMClass"] = wm
+                    except Exception:
+                        pass
+
+            # 2. Discover icon images inside app.asar (skipping node_modules)
+            icon_entries: list[tuple[int, str, dict[str, Any]]] = []
+
+            def _walk(node: dict[str, Any], prefix: str, depth: int) -> None:
+                files_map = node.get("files")
+                if not isinstance(files_map, dict):
+                    return
+                for fname, info in files_map.items():
+                    if not isinstance(info, dict):
+                        continue
+                    rel = f"{prefix}/{fname}" if prefix else fname
+                    low_name = fname.lower()
+                    if "files" in info:
+                        if low_name in ("node_modules", ".git", "locales", "translations") or depth >= 5:
+                            continue
+                        _walk(info, rel, depth + 1)
+                        continue
+                    ext = Path(fname).suffix.lower()
+                    if ext not in (".png", ".svg", ".ico", ".webp"):
+                        continue
+                    size = int(info.get("size") or 0)
+                    if size < 64 or size > 4 * 1024 * 1024:
+                        continue
+                    rel_low = rel.lower()
+                    stem_low = Path(fname).stem.lower()
+                    bonus = 340
+                    if depth == 0:
+                        bonus += 160
+                    elif depth == 1:
+                        bonus += 80
+                    if stem_low in ("icon", "logo", "app", "app-icon", "app_icon") or (slug and slug in stem_low):
+                        bonus += 140
+                    elif any(tok in rel_low for tok in ("icon", "logo", "brand", "linux")):
+                        bonus += 60
+                    if any(tok in rel_low for tok in ("tray", "template", "menubar", "statusbar", "badge", "spinner", "loading", "splash", "cursor")):
+                        bonus -= 320
+                    icon_entries.append((bonus, rel, info))
+
+            _walk(header_json, "", 0)
+            icon_entries.sort(key=lambda item: (item[0], int(item[2].get("size") or 0)), reverse=True)
+
+            seen: set[str] = set()
+            for bonus, rel, info in icon_entries[:12]:
+                raw = _read_entry(info, rel)
+                if not raw or len(raw) < 32:
+                    continue
+                digest = hashlib.sha256(raw).hexdigest()[:12]
+                if digest in seen:
+                    continue
+                seen.add(digest)
+                ext = Path(rel).suffix.lower()
+                raw_path = out_dir / f"asar-raw-{len(candidates)}-{digest}{ext}"
+                raw_path.write_bytes(raw)
+                actual = convert_to_png_if_needed(raw_path, out_dir, f"asar-conv-{len(candidates)}-{digest}") if ext in (".ico", ".webp") else raw_path
+                if actual is None:
+                    continue
+                w, h, kind = image_dims(actual)
+                if kind not in ("svg", "png"):
+                    continue
+                if kind == "png" and (w < 24 or h < 24):
+                    continue
+                dst = out_dir / f"asar-{len(candidates)}-{digest}.{kind}"
+                if actual != dst:
+                    shutil.copy2(actual, dst)
+                bname = Path(rel).name
+                candidates.append({
+                    "path": str(dst),
+                    "kind": kind,
+                    "width": w,
+                    "height": h,
+                    "source": "electron-asar",
+                    "label": f"Electron 资源图标 ({bname}" + (f", {w}×{h})" if kind == "png" else ")"),
+                    "score": score_icon(w, h, kind, source_bonus=bonus),
+                })
+    except Exception:
+        pass
+
+    return candidates, meta
+
+
+def _normalize_tar_member(name: str) -> str:
+    s = name.replace("\\", "/").strip()
+    while s.startswith("./"):
+        s = s[2:]
+    return s.rstrip("/")
+
+
+def _is_safe_tar_path(name: str) -> bool:
+    if not name or name.startswith("/") or name.startswith("\\"):
+        return False
+    parts = [p for p in name.replace("\\", "/").split("/") if p]
+    return all(p != ".." for p in parts)
+
+
+def list_tar_members(archive_path: Path) -> list[dict[str, Any]]:
+    """Return list of {name, norm, mode, size, is_file, is_exec, is_link, link_target}."""
+    members: list[dict[str, Any]] = []
+    tar_bin = shutil.which("tar")
+    if tar_bin:
+        try:
+            proc = subprocess.run(
+                [tar_bin, "--quoting-style=literal", "-tvf", str(archive_path)],
+                capture_output=True,
+                text=True,
+                timeout=45,
+                check=False,
+                env={**os.environ, "LC_ALL": "C"},
+            )
+            if proc.returncode == 0 and proc.stdout:
+                line_re = re.compile(
+                    r"^([\-dlcbps][rwxstST\-]{9})\s+\S+\s+(\d+)\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?\s+(.*)$"
+                )
+                for line in proc.stdout.splitlines():
+                    m = line_re.match(line)
+                    if not m:
+                        continue
+                    mode_s, size_s, rest = m.group(1), m.group(2), m.group(3)
+                    ftype = mode_s[0]
+                    link_target = ""
+                    raw_name = rest
+                    if ftype == "l" and " -> " in rest:
+                        raw_name, link_target = rest.rsplit(" -> ", 1)
+                    elif ftype == "h" and " link to " in rest:
+                        raw_name, link_target = rest.rsplit(" link to ", 1)
+                    norm = _normalize_tar_member(raw_name)
+                    if not norm:
+                        continue
+                    members.append({
+                        "name": raw_name,
+                        "norm": norm,
+                        "mode": mode_s,
+                        "size": int(size_s),
+                        "is_file": ftype == "-",
+                        "is_dir": ftype == "d",
+                        "is_exec": ftype == "-" and ("x" in mode_s[1:10] or "s" in mode_s[1:10]),
+                        "is_link": ftype in ("l", "h"),
+                        "link_target": link_target,
+                    })
+                if members:
+                    return members
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    # Portable Python tarfile fallback (handles .tar, .tar.gz, .tar.xz, .tar.bz2)
+    try:
+        with tarfile.open(archive_path, "r:*") as tf:
+            for ti in tf.getmembers():
+                norm = _normalize_tar_member(ti.name)
+                if not norm:
+                    continue
+                is_file = ti.isfile()
+                is_exec = is_file and bool(ti.mode & 0o111)
+                members.append({
+                    "name": ti.name,
+                    "norm": norm,
+                    "mode": stat.filemode(ti.mode),
+                    "size": int(ti.size or 0),
+                    "is_file": is_file,
+                    "is_dir": ti.isdir(),
+                    "is_exec": is_exec,
+                    "is_link": ti.issym() or ti.islnk(),
+                    "link_target": ti.linkname or "",
+                })
+    except (OSError, tarfile.TarError):
+        pass
+    return members
+
+
+def detect_tar_strip_prefix(members: list[dict[str, Any]]) -> str:
+    """If every entry in the archive lives inside one top-level folder, return that folder name."""
+    top_names: set[str] = set()
+    has_nested = False
+    for m in members:
+        parts = m["norm"].split("/")
+        if not parts:
+            continue
+        top_names.add(parts[0])
+        if len(parts) > 1:
+            has_nested = True
+        if len(top_names) > 1:
+            return ""
+    if len(top_names) == 1 and has_nested:
+        return next(iter(top_names))
+    return ""
+
+
+def _strip_member_prefix(norm: str, strip_prefix: str) -> str:
+    if strip_prefix and norm.startswith(strip_prefix + "/"):
+        return norm[len(strip_prefix) + 1 :]
+    return norm
+
+
+def select_archive_executables(
+    members: list[dict[str, Any]],
+    strip_prefix: str,
+    hint_slugs: list[str],
+) -> list[dict[str, Any]]:
+    """Rank candidate main executables inside a tar archive."""
+    bad_exts = {
+        ".so", ".a", ".o", ".dll", ".dylib", ".pak", ".dat", ".bin", ".json", ".js", ".mjs",
+        ".cjs", ".ts", ".py", ".pyc", ".txt", ".md", ".html", ".css", ".png", ".svg", ".jpg",
+        ".jpeg", ".webp", ".ico", ".desktop", ".yml", ".yaml", ".toml", ".lock", ".xml", ".asar",
+    }
+    bad_dirs = {"node_modules", "locales", "doc", "docs", "include", "man", "tests", "test"}
+    helper_tokens = ("helper", "daemon", "server", "service", "agent", "worker", "sandbox", "crashpad", "uninstall", "updater")
+    clean_hints = [sanitize_slug(h) for h in hint_slugs if h]
+
+    scored: list[tuple[int, dict[str, Any]]] = []
+    for m in members:
+        if not m["is_file"] or not m["is_exec"] or m["size"] <= 0:
+            continue
+        norm = m["norm"]
+        if not _is_safe_tar_path(norm):
+            continue
+        rel = _strip_member_prefix(norm, strip_prefix)
+        parts = [p for p in rel.split("/") if p]
+        if not parts:
+            continue
+        if any(p.lower() in bad_dirs for p in parts[:-1]):
+            continue
+        fname = parts[-1]
+        low = fname.lower()
+        if low in HELPER_BIN_NAMES or ".so." in low or low.startswith("lib") and ".so" in low:
+            continue
+        ext = Path(fname).suffix.lower()
+        if ext in bad_exts:
+            continue
+
+        depth = len(parts) - 1
+        score = 0
+        if depth == 0:
+            score += 420
+        elif depth == 1 and parts[0].lower() == "bin":
+            score += 380
+        elif depth == 1:
+            score += 180
+        elif depth == 2 and parts[1].lower() == "bin":
+            score += 140
+        else:
+            score -= depth * 120
+
+        stem = sanitize_slug(fname)
+        matched_hint = False
+        for idx_h, h in enumerate(clean_hints):
+            if not h:
+                continue
+            w = 520 if idx_h == 0 else 440
+            if stem == h:
+                score += w
+                matched_hint = True
+                break
+            if h in stem or stem in h:
+                score += w // 2
+                matched_hint = True
+                break
+
+        if not matched_hint and any(tok in low for tok in helper_tokens):
+            score -= 220
+
+        # Slightly prefer larger real binaries over tiny auxiliary scripts on ties
+        score += min(m["size"] // (1024 * 1024), 40)
+        scored.append((score, {
+            "relPath": rel,
+            "memberPath": m["name"],
+            "name": fname,
+            "sizeBytes": m["size"],
+        }))
+
+    scored.sort(key=lambda pair: (pair[0], pair[1]["sizeBytes"]), reverse=True)
+    return [item for _sc, item in scored[:8]]
+
+
+def extract_archive_subset(archive_path: Path, member_names: list[str], dst_dir: Path) -> None:
+    if not member_names:
+        return
+    tar_bin = shutil.which("tar")
+    if tar_bin:
+        try:
+            proc = subprocess.run(
+                [tar_bin, "-xf", str(archive_path), "-C", str(dst_dir), "--", *member_names],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=60,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    wanted = set(member_names)
+    try:
+        with tarfile.open(archive_path, "r:*") as tf:
+            for ti in tf.getmembers():
+                if ti.name in wanted and ti.isfile() and _is_safe_tar_path(ti.name):
+                    tf.extract(ti, path=dst_dir, set_attrs=False)
+    except (OSError, tarfile.TarError):
+        pass
+
+
+def extract_archive_full(archive_path: Path, members: list[dict[str, Any]], staging_dir: Path) -> tuple[bool, str]:
+    """Safely extract a validated tar archive into `staging_dir`."""
+    for m in members:
+        if not _is_safe_tar_path(m["norm"]):
+            return (False, f"压缩包包含不安全路径，已拒绝解压：{m['name']}")
+        if m["is_link"] and m["link_target"]:
+            lt = m["link_target"].replace("\\", "/")
+            if lt.startswith("/"):
+                return (False, f"压缩包包含绝对符号链接，已拒绝解压：{m['name']} -> {lt}")
+            # Verify relative symlink does not escape staging_dir
+            try:
+                link_parent = (staging_dir / m["norm"]).parent
+                resolved = (link_parent / lt).resolve()
+                resolved.relative_to(staging_dir.resolve())
+            except ValueError:
+                return (False, f"压缩包包含越界符号链接，已拒绝解压：{m['name']} -> {lt}")
+
+    tar_bin = shutil.which("tar")
+    if tar_bin:
+        try:
+            proc = subprocess.run(
+                [tar_bin, "-xf", str(archive_path), "-C", str(staging_dir)],
+                capture_output=True,
+                text=True,
+                timeout=180,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return (True, "")
+            err = (proc.stderr or "").strip()
+            if err:
+                return (False, f"tar 解压失败：{err[:240]}")
+        except (OSError, subprocess.SubprocessError) as exc:
+            return (False, f"tar 解压异常：{exc}")
+
+    try:
+        with tarfile.open(archive_path, "r:*") as tf:
+            try:
+                tf.extractall(path=staging_dir, filter="data")
+            except TypeError:
+                tf.extractall(path=staging_dir)
+        return (True, "")
+    except (OSError, tarfile.TarError) as exc:
+        return (False, f"解压压缩包失败：{exc}")
+
+
+def inspect_archive(path: Path, kind_label: str, out_dir: Path) -> dict[str, Any]:
+    st = path.stat()
+    members = list_tar_members(path)
+    if not members:
+        return {"ok": False, "error": f"无法读取压缩包内容：{path.name}"}
+
+    strip_prefix = detect_tar_strip_prefix(members)
+    hint_slugs = [sanitize_slug(path.name)]
+    if strip_prefix:
+        hint_slugs.append(sanitize_slug(strip_prefix))
+
+    # Pick only small metadata/icon/app.asar files to extract for inspection
+    desktop_members: list[str] = []
+    asar_members: list[str] = []
+    pkg_members: list[str] = []
+    icon_scored: list[tuple[int, str]] = []
+
+    for m in members:
+        if not m["is_file"] or not _is_safe_tar_path(m["norm"]):
+            continue
+        rel = _strip_member_prefix(m["norm"], strip_prefix)
+        rel_low = rel.lower()
+        parts = rel.split("/")
+        depth = len(parts) - 1
+        fname = parts[-1]
+        low = fname.lower()
+        if any(p.lower() == "node_modules" for p in parts[:-1]):
+            continue
+        if low.endswith(".desktop") and depth <= 4 and m["size"] <= 256 * 1024:
+            desktop_members.append(m["name"])
+        elif low == "app.asar" and depth <= 3 and m["size"] <= 120 * 1024 * 1024:
+            asar_members.append(m["name"])
+        elif low == "package.json" and depth <= 2 and m["size"] <= 512 * 1024:
+            pkg_members.append(m["name"])
+        elif (Path(fname).suffix.lower() in (".svg", ".png", ".ico", ".webp") or fname == ".DirIcon") and m["size"] <= 4 * 1024 * 1024 and depth <= 6:
+            sc = 260
+            if depth <= 1:
+                sc += 120
+            if any(h and h in low for h in hint_slugs):
+                sc += 180
+            elif any(tok in rel_low for tok in ("icon", "logo", "app", "pixmaps", "hicolor")):
+                sc += 90
+            if any(tok in rel_low for tok in ("tray", "template", "spinner", "loading", "splash")):
+                sc -= 260
+            icon_scored.append((sc, m["name"]))
+
+    icon_scored.sort(key=lambda x: x[0], reverse=True)
+    subset = desktop_members[:4] + asar_members[:2] + pkg_members[:2] + [n for _s, n in icon_scored[:16]]
+
+    candidates: list[dict[str, Any]] = []
+    meta: dict[str, str] = {}
+    tmp_dir = Path(tempfile.mkdtemp(prefix="clarity-tar-inspect-"))
+    try:
+        extract_archive_subset(path, subset, tmp_dir)
+
+        # 1. Parse .desktop inside archive
+        for mname in desktop_members[:4]:
+            dp = tmp_dir / _normalize_tar_member(mname)
+            if dp.is_file():
+                parsed = parse_desktop_file(dp)
+                if parsed.get("Name"):
+                    meta.update(parsed)
+                    break
+
+        # 2. Parse Electron app.asar inside archive (e.g. Antigravity.tar.gz)
+        for mname in asar_members[:2]:
+            ap = tmp_dir / _normalize_tar_member(mname)
+            if ap.is_file():
+                acands, ameta = extract_from_asar(ap, hint_slugs[0], out_dir)
+                candidates.extend(acands)
+                for k, v in ameta.items():
+                    meta.setdefault(k, v)
+
+        # 3. Parse loose package.json if no name/comment yet
+        if not meta.get("Name"):
+            for mname in pkg_members[:2]:
+                pp = tmp_dir / _normalize_tar_member(mname)
+                if pp.is_file():
+                    try:
+                        pkg = json.loads(pp.read_text("utf-8", errors="ignore"))
+                        pn = str(pkg.get("productName") or pkg.get("name") or "").strip()
+                        if pn:
+                            meta["Name"] = pn
+                        if pkg.get("description"):
+                            meta.setdefault("Comment", str(pkg["description"]).strip())
+                    except Exception:
+                        pass
+
+        # 4. Score extracted loose icon files
+        seen_dig: set[str] = set()
+        for bonus, mname in icon_scored[:16]:
+            ip = tmp_dir / _normalize_tar_member(mname)
+            if not ip.is_file():
+                continue
+            try:
+                raw = ip.read_bytes()
+            except OSError:
+                continue
+            if len(raw) < 32:
+                continue
+            digest = hashlib.sha256(raw).hexdigest()[:12]
+            if digest in seen_dig:
+                continue
+            seen_dig.add(digest)
+            ext = ip.suffix.lower()
+            actual = convert_to_png_if_needed(ip, out_dir, f"tar-conv-{len(candidates)}-{digest}") if ext in (".ico", ".webp") else ip
+            if actual is None:
+                continue
+            w, h, kind = image_dims(actual)
+            if kind not in ("svg", "png"):
+                continue
+            dst = out_dir / f"tar-{len(candidates)}-{digest}.{kind}"
+            if actual != dst:
+                shutil.copy2(actual, dst)
+            candidates.append({
+                "path": str(dst),
+                "kind": kind,
+                "width": w,
+                "height": h,
+                "source": "archive",
+                "label": f"压缩包内图标 ({ip.name}" + (f", {w}×{h})" if kind == "png" else ")"),
+                "score": score_icon(w, h, kind, source_bonus=bonus),
+            })
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    # Re-collect hints with discovered metadata
+    if meta.get("Exec"):
+        exec_base = Path(meta["Exec"].split()[0].strip('"\'')).name
+        if exec_base:
+            hint_slugs.insert(0, sanitize_slug(exec_base))
+    if meta.get("Name"):
+        hint_slugs.insert(0, sanitize_slug(meta["Name"]))
+
+    executables = select_archive_executables(members, strip_prefix, hint_slugs)
+    best_exec = executables[0]["relPath"] if executables else ""
+
+    default_name = meta.get("Name") or pretty_name_from_filename(path)
+    slug = sanitize_slug(meta.get("StartupWMClass") or (strip_prefix if strip_prefix else path.name))
+
+    # Deduplicate icons by content hash
+    unique: list[dict[str, Any]] = []
+    seen_content: set[str] = set()
+    for c in sorted(candidates, key=lambda x: x["score"], reverse=True):
+        try:
+            h = hashlib.sha256(Path(c["path"]).read_bytes()).hexdigest()[:16]
+        except OSError:
+            continue
+        if h in seen_content:
+            continue
+        seen_content.add(h)
+        unique.append(c)
+        if len(unique) >= 6:
+            break
+
+    fallback = generate_fallback_svg(default_name, slug, out_dir)
+    unique.append(fallback)
+    best = unique[0]
+
+    cats = meta.get("Categories", "").strip(";")
+    primary_cat = "Development" if (asar_members and "agent" in meta.get("Comment", "").lower()) else "Utility"
+    allowed_cats = {"Utility", "Development", "Network", "AudioVideo", "Graphics", "Office", "Game", "System"}
+    for part in cats.split(";"):
+        if part in allowed_cats:
+            primary_cat = part
+            break
+
+    wm_class = meta.get("StartupWMClass") or slug
+    rec_target = str(Path.home() / "Applications")
+    conflicts = find_conflicts(slug=slug, name=default_name, wm_class=wm_class, target_bin=Path(rec_target) / slug, src=path)
+
+    return {
+        "ok": True,
+        "sourcePath": str(path),
+        "fileName": path.name,
+        "sizeBytes": st.st_size,
+        "binaryKind": "archive",
+        "binaryKindLabel": kind_label,
+        "name": default_name,
+        "slug": slug,
+        "comment": meta.get("Comment") or meta.get("GenericName") or "",
+        "category": primary_cat,
+        "wmClass": wm_class,
+        "terminal": meta.get("Terminal", "").lower() == "true",
+        "selectedIcon": best["path"],
+        "selectedIconLabel": best["label"],
+        "archiveExec": best_exec,
+        "archiveExecutables": executables,
+        "archiveStripPrefix": strip_prefix,
+        "recommendedTargetDir": rec_target,
+        "recommendedCopyMode": "archive",
+        "conflicts": conflicts,
+        "candidates": [
+            {
+                "path": c["path"],
+                "kind": c["kind"],
+                "width": c["width"],
+                "height": c["height"],
+                "source": c["source"],
+                "label": c["label"],
+            }
+            for c in unique
+        ],
+    }
+
+
 def inspect_binary(binary_str: str) -> dict[str, Any]:
     path = Path(os.path.expanduser(binary_str)).resolve()
     if not path.is_file():
@@ -652,6 +1320,9 @@ def inspect_binary(binary_str: str) -> dict[str, Any]:
     out_dir = PREVIEW_CACHE / key_hash
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    if kind_code == "archive":
+        return inspect_archive(path, kind_label, out_dir)
+
     candidates: list[dict[str, Any]] = []
     meta: dict[str, str] = {}
 
@@ -660,7 +1331,18 @@ def inspect_binary(binary_str: str) -> dict[str, Any]:
         ai_cands, meta = extract_from_appimage(path, out_dir)
         candidates.extend(ai_cands)
 
-    # 2. Static binary carving (ELF / PE / AppImage fallback)
+    # 2. Electron app.asar extraction for unpacked app directories (e.g. Antigravity-x64/antigravity)
+    is_electron_bundle = False
+    for asar_cand in (path.parent / "resources" / "app.asar", path.parent.parent / "resources" / "app.asar"):
+        if asar_cand.is_file():
+            is_electron_bundle = True
+            acands, ameta = extract_from_asar(asar_cand, sanitize_slug(path.name), out_dir)
+            candidates.extend(acands)
+            for k, v in ameta.items():
+                meta.setdefault(k, v)
+            break
+
+    # 3. Static binary carving (ELF / PE / AppImage fallback)
     if kind_code in ("elf", "pe", "appimage") and st.st_size <= MAX_SCAN_BYTES:
         try:
             buf = path.read_bytes()
@@ -673,7 +1355,7 @@ def inspect_binary(binary_str: str) -> dict[str, Any]:
     default_name = meta.get("Name") or pretty_name_from_filename(path)
     slug = sanitize_slug(meta.get("StartupWMClass") or path.name)
 
-    # 3. Adjacent app-bundle icons
+    # 4. Adjacent app-bundle icons
     candidates.extend(extract_adjacent_icons(path, slug, out_dir))
 
     # Deduplicate by file content hash and sort by score descending
@@ -691,12 +1373,9 @@ def inspect_binary(binary_str: str) -> dict[str, Any]:
         if len(unique) >= 6:
             break
 
-    # 4. Always keep a crisp generated fallback at the end (or primary if nothing extracted)
+    # 5. Always keep a crisp generated fallback at the end (or primary if nothing extracted)
     fallback = generate_fallback_svg(default_name, slug, out_dir)
-    if not unique:
-        unique.append(fallback)
-    else:
-        unique.append(fallback)
+    unique.append(fallback)
 
     best = unique[0]
     cats = meta.get("Categories", "").strip(";")
@@ -710,13 +1389,13 @@ def inspect_binary(binary_str: str) -> dict[str, Any]:
     wm_class = meta.get("StartupWMClass") or slug
     conflicts = find_conflicts(slug=slug, name=default_name, wm_class=wm_class, target_bin=None, src=path)
 
-    return {
+    res: dict[str, Any] = {
         "ok": True,
         "sourcePath": str(path),
         "fileName": path.name,
         "sizeBytes": st.st_size,
         "binaryKind": kind_code,
-        "binaryKindLabel": kind_label,
+        "binaryKindLabel": f"{kind_label} (Electron 应用目录)" if is_electron_bundle else kind_label,
         "name": default_name,
         "slug": slug,
         "comment": meta.get("Comment") or meta.get("GenericName") or "",
@@ -738,6 +1417,10 @@ def inspect_binary(binary_str: str) -> dict[str, Any]:
             for c in unique
         ],
     }
+    if is_electron_bundle:
+        res["recommendedCopyMode"] = "dir"
+        res["recommendedTargetDir"] = str(Path.home() / "Applications")
+    return res
 
 
 # ---------------------------------------------------------------------------
@@ -1031,15 +1714,17 @@ def find_conflicts(
 def cmd_install(args: argparse.Namespace) -> None:
     src = Path(os.path.expanduser(args.source)).resolve()
     if not src.is_file():
-        jprint({"ok": False, "error": f"源二进制文件不存在：{args.source}"}, 1)
-    target_dir = Path(os.path.expanduser(args.target_dir or "~/.local/bin")).resolve()
+        jprint({"ok": False, "error": f"源文件不存在：{args.source}"}, 1)
+    is_arch = is_tar_archive(src)
+    default_tdir = "~/Applications" if is_arch else "~/.local/bin"
+    target_dir = Path(os.path.expanduser(args.target_dir or default_tdir)).resolve()
     name = (args.name or "").strip() or pretty_name_from_filename(src)
     slug = sanitize_slug(args.slug or name)
     desktop_id = f"clarity-app-{slug}"
-    copy_mode = args.copy_mode if args.copy_mode in ("file", "dir") else "file"
+    copy_mode = "archive" if is_arch else (args.copy_mode if args.copy_mode in ("file", "dir") else "file")
     wm_class = (args.wm_class or slug).strip()
 
-    dst_check = (target_dir / slug) if copy_mode == "dir" else (target_dir / src.name)
+    dst_check = (target_dir / slug) if copy_mode in ("dir", "archive") else (target_dir / src.name)
     conflicts = find_conflicts(slug=slug, name=name, wm_class=wm_class, target_bin=dst_check, src=src)
     if conflicts and not args.overwrite:
         summary = "；".join(c["detail"] for c in conflicts[:2])
@@ -1060,10 +1745,49 @@ def cmd_install(args: argparse.Namespace) -> None:
     if not os.access(target_dir, os.W_OK):
         jprint({"ok": False, "error": f"目标目录不可写：{target_dir}（请选择用户可写目录，如 ~/.local/bin 或 ~/Applications）"}, 1)
 
-    # 1. Copy binary (or whole containing folder in dir mode)
+    # 1. Copy binary (or extract tar archive / copy containing folder)
     installed_root = ""
     try:
-        if copy_mode == "dir":
+        if copy_mode == "archive":
+            members = list_tar_members(src)
+            if not members:
+                jprint({"ok": False, "error": f"无法读取压缩包内容：{src.name}"}, 1)
+            strip_prefix = detect_tar_strip_prefix(members)
+            rel_exec = (args.archive_exec or "").strip().lstrip("/")
+            if not rel_exec:
+                hint_slugs = [slug, sanitize_slug(src.name)]
+                if strip_prefix:
+                    hint_slugs.append(sanitize_slug(strip_prefix))
+                exes = select_archive_executables(members, strip_prefix, hint_slugs)
+                if not exes:
+                    jprint({"ok": False, "error": "压缩包中未检测到可执行入口程序，请手动指定 --archive-exec 或解压后选择二进制文件。"}, 1)
+                rel_exec = exes[0]["relPath"]
+            if not _is_safe_tar_path(rel_exec):
+                jprint({"ok": False, "error": f"非法的压缩包入口路径：{rel_exec}"}, 1)
+
+            staging_dir = Path(tempfile.mkdtemp(prefix=f".clarity-extract-{slug}-", dir=str(target_dir)))
+            try:
+                ok_ext, err_ext = extract_archive_full(src, members, staging_dir)
+                if not ok_ext:
+                    jprint({"ok": False, "error": err_ext}, 1)
+                extract_root = (staging_dir / strip_prefix) if (strip_prefix and (staging_dir / strip_prefix).is_dir()) else staging_dir
+                dst_root = target_dir / slug
+                if dst_root.exists():
+                    shutil.rmtree(dst_root)
+                shutil.move(str(extract_root), str(dst_root))
+            finally:
+                if staging_dir.exists():
+                    shutil.rmtree(staging_dir, ignore_errors=True)
+
+            dst_bin = (dst_root / rel_exec).resolve()
+            try:
+                dst_bin.relative_to(dst_root.resolve())
+            except ValueError:
+                jprint({"ok": False, "error": f"压缩包入口程序路径越界：{rel_exec}"}, 1)
+            if not dst_bin.is_file():
+                jprint({"ok": False, "error": f"解压后未找到指定入口程序：{dst_bin}"}, 1)
+            installed_root = str(dst_root)
+        elif copy_mode == "dir":
             src_parent = src.parent
             if src_parent == Path.home() or src_parent.name.lower() in ("downloads", "download", "desktop", "tmp", "bin"):
                 jprint({"ok": False, "error": "源文件直接位于通用目录（如 Downloads），请改用「仅复制二进制文件」模式。"}, 1)
@@ -1083,7 +1807,7 @@ def cmd_install(args: argparse.Namespace) -> None:
         cur_mode = dst_bin.stat().st_mode
         dst_bin.chmod(cur_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     except OSError as exc:
-        jprint({"ok": False, "error": f"复制二进制文件失败：{exc}"}, 1)
+        jprint({"ok": False, "error": f"{'解压压缩包' if copy_mode == 'archive' else '复制二进制文件'}失败：{exc}"}, 1)
 
     # 2. Install extracted/chosen icon into hicolor theme
     icon_name = desktop_id
@@ -1281,7 +2005,8 @@ def main() -> None:
     p_inst = sub.add_parser("install")
     p_inst.add_argument("--source", required=True)
     p_inst.add_argument("--target-dir", default="~/.local/bin")
-    p_inst.add_argument("--copy-mode", choices=["file", "dir"], default="file")
+    p_inst.add_argument("--copy-mode", choices=["file", "dir", "archive"], default="file")
+    p_inst.add_argument("--archive-exec", default="")
     p_inst.add_argument("--name", required=True)
     p_inst.add_argument("--slug", default="")
     p_inst.add_argument("--comment", default="")
