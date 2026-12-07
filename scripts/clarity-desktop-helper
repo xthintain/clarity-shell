@@ -707,6 +707,9 @@ def inspect_binary(binary_str: str) -> dict[str, Any]:
             primary_cat = part
             break
 
+    wm_class = meta.get("StartupWMClass") or slug
+    conflicts = find_conflicts(slug=slug, name=default_name, wm_class=wm_class, target_bin=None, src=path)
+
     return {
         "ok": True,
         "sourcePath": str(path),
@@ -718,10 +721,11 @@ def inspect_binary(binary_str: str) -> dict[str, Any]:
         "slug": slug,
         "comment": meta.get("Comment") or meta.get("GenericName") or "",
         "category": primary_cat,
-        "wmClass": meta.get("StartupWMClass") or slug,
+        "wmClass": wm_class,
         "terminal": meta.get("Terminal", "").lower() == "true",
         "selectedIcon": best["path"],
         "selectedIconLabel": best["label"],
+        "conflicts": conflicts,
         "candidates": [
             {
                 "path": c["path"],
@@ -947,6 +951,83 @@ def refresh_desktop_caches() -> None:
         subprocess.run([gic, "-f", "-t", str(ICONS_HICOLOR)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
 
 
+def find_conflicts(
+    slug: str,
+    name: str,
+    wm_class: str = "",
+    target_bin: Path | None = None,
+    src: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Detect existing .desktop entries or target binaries that would duplicate or collide."""
+    conflicts: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str]] = set()
+    desktop_id = f"clarity-app-{slug}"
+    name_low = name.strip().lower()
+    wm_low = wm_class.strip().lower()
+    target_str = str(target_bin.resolve()) if target_bin is not None else ""
+
+    def _add(kind: str, path_str: str, existing_name: str, managed: bool, detail: str) -> None:
+        key = (kind, path_str)
+        if key in seen_keys:
+            return
+        seen_keys.add(key)
+        conflicts.append({
+            "kind": kind,
+            "path": path_str,
+            "name": existing_name,
+            "managed": managed,
+            "detail": detail,
+        })
+
+    # 1. Check user & system .desktop files
+    scan_dirs: list[Path] = []
+    if APPS_DIR.is_dir():
+        scan_dirs.append(APPS_DIR)
+    sys_apps = Path("/usr/share/applications")
+    if sys_apps.is_dir():
+        scan_dirs.append(sys_apps)
+
+    for d in scan_dirs:
+        try:
+            files = sorted(d.glob("*.desktop"))
+        except OSError:
+            continue
+        for p in files:
+            meta = parse_desktop_file(p)
+            if not meta or meta.get("NoDisplay", "").lower() == "true":
+                continue
+            ex_name = meta.get("Name", p.stem).strip()
+            ex_wm = meta.get("StartupWMClass", "").strip()
+            ex_bin = meta.get("X-Clarity-Installed-Binary", meta.get("TryExec", "")).strip()
+            ex_exec = meta.get("Exec", "").strip()
+            managed = meta.get("X-Clarity-Managed", "").lower() == "true"
+
+            if p.parent == APPS_DIR and p.stem == desktop_id:
+                _add("desktop_id", str(p), ex_name, managed, f"已存在同 ID 快捷方式 ({p.name})")
+                continue
+            if name_low and ex_name.lower() == name_low:
+                _add("name", str(p), ex_name, managed, f"已存在同名应用「{ex_name}」({p.name})")
+                continue
+            if target_str and (ex_bin == target_str or target_str in ex_exec):
+                _add("exec_path", str(p), ex_name, managed, f"已有快捷方式指向同一程序 ({p.name})")
+                continue
+            if wm_low and ex_wm.lower() == wm_low and p.parent == APPS_DIR:
+                _add("wm_class", str(p), ex_name, managed, f"已存在相同窗口类 {ex_wm} ({p.name})")
+
+    # 2. Check whether the copy destination already exists on disk
+    if target_bin is not None and target_bin.exists():
+        same_as_src = False
+        if src is not None:
+            try:
+                same_as_src = (target_bin.resolve() == src.resolve())
+            except OSError:
+                same_as_src = False
+        if not same_as_src:
+            _add("target_file", str(target_bin), target_bin.name, False, f"目标位置已存在文件 ({target_bin})")
+
+    return conflicts
+
+
 def cmd_install(args: argparse.Namespace) -> None:
     src = Path(os.path.expanduser(args.source)).resolve()
     if not src.is_file():
@@ -956,6 +1037,20 @@ def cmd_install(args: argparse.Namespace) -> None:
     slug = sanitize_slug(args.slug or name)
     desktop_id = f"clarity-app-{slug}"
     copy_mode = args.copy_mode if args.copy_mode in ("file", "dir") else "file"
+    wm_class = (args.wm_class or slug).strip()
+
+    dst_check = (target_dir / slug) if copy_mode == "dir" else (target_dir / src.name)
+    conflicts = find_conflicts(slug=slug, name=name, wm_class=wm_class, target_bin=dst_check, src=src)
+    if conflicts and not args.overwrite:
+        summary = "；".join(c["detail"] for c in conflicts[:2])
+        if len(conflicts) > 2:
+            summary += f" 等 {len(conflicts)} 处冲突"
+        jprint({
+            "ok": False,
+            "duplicate": True,
+            "error": f"检测到重复项：{summary}",
+            "conflicts": conflicts,
+        }, 2)
 
     try:
         target_dir.mkdir(parents=True, exist_ok=True)
@@ -1195,6 +1290,7 @@ def main() -> None:
     p_inst.add_argument("--wm-class", default="")
     p_inst.add_argument("--terminal", action="store_true")
     p_inst.add_argument("--icon-path", default="")
+    p_inst.add_argument("--overwrite", action="store_true")
 
     sub.add_parser("list")
 

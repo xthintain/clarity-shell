@@ -1453,6 +1453,12 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
         self._app_launch_new_btn.connect("clicked", lambda _b: self._apps_launch_entry(self._app_last_entry))
         self._app_action_bar.append(self._app_launch_new_btn)
 
+        self._app_overwrite_btn = Gtk.Button(label="确认覆盖更新")
+        self._app_overwrite_btn.add_css_class("cs-btn-danger")
+        self._app_overwrite_btn.set_visible(False)
+        self._app_overwrite_btn.connect("clicked", lambda _b: self._apps_install(overwrite=True))
+        self._app_action_bar.append(self._app_overwrite_btn)
+
         reset_btn = Gtk.Button(label="重置")
         reset_btn.add_css_class("cs-btn")
         reset_btn.connect("clicked", lambda _b: self._apps_reset_form())
@@ -1460,9 +1466,12 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
 
         self._app_create_btn = Gtk.Button(label="复制并创建 Desktop")
         self._app_create_btn.add_css_class("cs-btn-primary")
-        self._app_create_btn.connect("clicked", lambda _b: self._apps_install())
+        self._app_create_btn.connect("clicked", lambda _b: self._apps_install(overwrite=False))
         self._app_action_bar.append(self._app_create_btn)
         box.append(self._app_action_bar)
+
+        for e_widget in (self._app_src_entry, self._app_dst_entry, self._app_name_entry, self._app_slug_entry):
+            e_widget.connect("changed", lambda _e: self._app_overwrite_btn.set_visible(False))
 
         # 5. Managed apps list
         self._app_managed_hdr = make_section_label("已创建的自定义应用")
@@ -1607,6 +1616,7 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
         self._app_icon_preview.set_from_icon_name("application-x-executable-symbolic")
         self._clear_box(self._app_cand_box)
         self._app_launch_new_btn.set_visible(False)
+        self._app_overwrite_btn.set_visible(False)
         self._set_app_status("info", "将复制二进制到目标目录并写入 ~/.local/share/applications/")
 
     def _apps_scan_downloads(self) -> None:
@@ -1697,13 +1707,20 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
                     cand_btns.append((cp, cb))
                     self._app_cand_box.append(cb)
 
-                self._set_app_status("info", f"已识别 {res.get('name', '')} · {sel_lbl}")
+                conflicts = res.get("conflicts", [])
+                if conflicts:
+                    first_detail = str(conflicts[0].get("detail", "已存在同名或同 ID 应用"))
+                    self._app_overwrite_btn.set_visible(True)
+                    self._set_app_status("error", f"注意：{first_detail}（可修改名称/ID，或直接点「确认覆盖更新」）")
+                else:
+                    self._app_overwrite_btn.set_visible(False)
+                    self._set_app_status("info", f"已识别 {res.get('name', '')} · {sel_lbl}")
 
             GLib.idle_add(_apply)
 
         threading.Thread(target=_bg, daemon=True).start()
 
-    def _apps_install(self) -> None:
+    def _apps_install(self, overwrite: bool = False) -> None:
         src = self._app_src_entry.get_text().strip()
         dst = self._app_dst_entry.get_text().strip()
         name = self._app_name_entry.get_text().strip()
@@ -1737,10 +1754,13 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
             cmd.append("--terminal")
         if self._app_selected_icon:
             cmd += ["--icon-path", self._app_selected_icon]
+        if overwrite:
+            cmd.append("--overwrite")
 
         pin_now = self._app_pin_sw.get_active()
         self._app_create_btn.set_sensitive(False)
-        self._app_create_btn.set_label("正在安装…")
+        self._app_overwrite_btn.set_sensitive(False)
+        self._app_create_btn.set_label("正在覆盖…" if overwrite else "正在安装…")
         self._set_app_status("info", "正在复制二进制并生成 .desktop…")
 
         def _bg() -> None:
@@ -1751,20 +1771,24 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
 
             def _apply() -> None:
                 self._app_create_btn.set_sensitive(True)
+                self._app_overwrite_btn.set_sensitive(True)
                 if not res.get("ok"):
                     self._app_create_btn.set_label("复制并创建 Desktop")
+                    if res.get("duplicate"):
+                        self._app_overwrite_btn.set_visible(True)
                     self._set_app_status("error", str(res.get("error", "创建失败")))
                     return
                 entry = res.get("entry", {})
                 self._app_last_entry = entry
+                self._app_overwrite_btn.set_visible(False)
                 self._app_launch_new_btn.set_visible(True)
                 self._set_app_status(
                     "success",
-                    f"已创建「{entry.get('name', name)}」→ {entry.get('binaryPath', dst)}",
+                    f"已{'覆盖更新' if overwrite else '创建'}「{entry.get('name', name)}」→ {entry.get('binaryPath', dst)}",
                 )
                 self._app_create_btn.remove_css_class("cs-btn-primary")
                 self._app_create_btn.add_css_class("cs-btn-success")
-                self._app_create_btn.set_label("✓ 创建成功")
+                self._app_create_btn.set_label("✓ 更新成功" if overwrite else "✓ 创建成功")
                 if self._app_created_timer:
                     GLib.source_remove(self._app_created_timer)
                 self._app_created_timer = GLib.timeout_add(2500, self._reset_create_btn)

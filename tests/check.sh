@@ -464,6 +464,26 @@ assert f"Exec={copied_bin}" in text and "X-Clarity-Managed=true" in text
 listed = run_json("list")
 assert any(e["desktopPath"] == str(desktop_file) for e in listed["entries"])
 
+# Duplicate check: second install without --overwrite must be rejected with duplicate=True
+dup_proc = subprocess.run(
+    [sys.executable, str(helper), "install", "--source", str(fake_elf), "--target-dir", str(target_dir), "--name", "Demo Tool"],
+    env=env, capture_output=True, text=True, check=False,
+)
+assert dup_proc.returncode == 2, dup_proc.stdout
+dup_res = json.loads(dup_proc.stdout)
+assert dup_res.get("ok") is False and dup_res.get("duplicate") is True and len(dup_res.get("conflicts", [])) >= 1, dup_res
+
+# Duplicate name check even with a different slug
+dup_name = subprocess.run(
+    [sys.executable, str(helper), "install", "--source", str(fake_elf), "--target-dir", str(target_dir), "--name", "Demo Tool", "--slug", "demo-tool-2"],
+    env=env, capture_output=True, text=True, check=False,
+)
+assert dup_name.returncode == 2 and json.loads(dup_name.stdout).get("duplicate") is True
+
+# Explicit --overwrite succeeds cleanly
+ov = run_json("install", "--source", str(fake_elf), "--target-dir", str(target_dir), "--name", "Demo Tool", "--overwrite")
+assert ov["ok"] is True
+
 rm = run_json("remove", "--desktop-path", str(desktop_file), "--delete-binary")
 assert rm["ok"] and rm["removedBinary"] is True
 assert not desktop_file.exists() and not copied_bin.exists() and not icon_file.exists()
