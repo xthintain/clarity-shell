@@ -573,7 +573,7 @@ wants_link = cfg_home / "systemd" / "user" / "clarity-session.target.wants" / "c
 assert wants_link.is_symlink(), wants_link
 
 listed = run_json("list")
-apps = listed["autostartApps"]
+apps = [a for a in listed["items"] if a.get("group") == "autostart"]
 managed_items = [a for a in apps if a["kind"] == "managed" and a["unit"] == "clarity-autostart-test-sync.service"]
 xdg_items = [a for a in apps if a["kind"] == "xdg" and a["id"] == "SampleTray.desktop"]
 assert len(managed_items) == 1 and managed_items[0]["enabled"] is True and managed_items[0]["delay"] == 5, managed_items
@@ -584,7 +584,7 @@ run_json("toggle", "--kind", "xdg", "--id", "SampleTray.desktop", "--enabled", "
 txt_off = xdg_file.read_text("utf-8")
 assert "Hidden=true" in txt_off and "X-GNOME-Autostart-enabled=false" in txt_off, txt_off
 listed_off = run_json("list")
-xdg_off = [a for a in listed_off["autostartApps"] if a["kind"] == "xdg" and a["id"] == "SampleTray.desktop"][0]
+xdg_off = [a for a in listed_off["items"] if a["kind"] == "xdg" and a["id"] == "SampleTray.desktop"][0]
 assert xdg_off["enabled"] is False, xdg_off
 
 run_json("toggle", "--kind", "xdg", "--id", "SampleTray.desktop", "--enabled", "true")
