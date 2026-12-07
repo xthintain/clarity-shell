@@ -319,6 +319,47 @@ else
     fail "arch_make_pacman_config: refuses upstream Arch mirrors on Manjaro"
 fi
 
+# 6f. configure_gtk_decorations: creates, inserts into [Settings], and preserves user choice
+mkdir -p "$UT_DIR/gtk/gtk-3.0" "$UT_DIR/gtk/gtk-4.0"
+cat > "$UT_DIR/gtk/gtk-3.0/settings.ini" <<'EOF'
+[Settings]
+gtk-application-prefer-dark-theme=1
+EOF
+cat > "$UT_DIR/gtk/gtk-4.0/settings.ini" <<'EOF'
+[Settings]
+gtk-decoration-layout=close:
+EOF
+if (
+    export CLARITY_GTK_CONFIG_DIR="$UT_DIR/gtk"
+    # shellcheck disable=SC1091
+    source "$ROOT/install.sh"
+    configure_gtk_decorations >/dev/null 2>&1
+    grep -Fxq 'gtk-decoration-layout=appmenu:minimize,maximize,close' "$UT_DIR/gtk/gtk-3.0/settings.ini" \
+        && grep -Fxq 'gtk-application-prefer-dark-theme=1' "$UT_DIR/gtk/gtk-3.0/settings.ini" \
+        && grep -Fxq 'gtk-decoration-layout=close:' "$UT_DIR/gtk/gtk-4.0/settings.ini" \
+        && ! grep -Fxq 'gtk-decoration-layout=appmenu:minimize,maximize,close' "$UT_DIR/gtk/gtk-4.0/settings.ini"
+); then
+    pass "configure_gtk_decorations: inserts under [Settings] and preserves existing layout"
+else
+    fail "configure_gtk_decorations: inserts under [Settings] and preserves existing layout"
+fi
+
+mkdir -p "$UT_DIR/gtk-empty"
+if (
+    export CLARITY_GTK_CONFIG_DIR="$UT_DIR/gtk-empty"
+    # shellcheck disable=SC1091
+    source "$ROOT/install.sh"
+    configure_gtk_decorations >/dev/null 2>&1
+    grep -Fxq '[Settings]' "$UT_DIR/gtk-empty/gtk-3.0/settings.ini" \
+        && grep -Fxq 'gtk-decoration-layout=appmenu:minimize,maximize,close' "$UT_DIR/gtk-empty/gtk-3.0/settings.ini" \
+        && grep -Fxq '[Settings]' "$UT_DIR/gtk-empty/gtk-4.0/settings.ini" \
+        && grep -Fxq 'gtk-decoration-layout=appmenu:minimize,maximize,close' "$UT_DIR/gtk-empty/gtk-4.0/settings.ini"
+); then
+    pass "configure_gtk_decorations: initializes missing gtk-3.0 and gtk-4.0 settings.ini"
+else
+    fail "configure_gtk_decorations: initializes missing gtk-3.0 and gtk-4.0 settings.ini"
+fi
+
 echo
 if (( FAIL )); then
     echo "Some checks failed."

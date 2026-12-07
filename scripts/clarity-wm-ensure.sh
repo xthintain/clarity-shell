@@ -8,41 +8,76 @@
 #
 # Usage:
 #   clarity-wm-ensure.sh                 # Rebuild if needed, then load into Hyprland
+#   clarity-wm-ensure.sh --reload        # Rebuild if needed, then unload+load into Hyprland
 #   clarity-wm-ensure.sh --rebuild-only  # Rebuild if needed (for systemd/pacman hooks)
 #   clarity-wm-ensure.sh --force         # Force rebuild regardless of stamp
 set -euo pipefail
 
 REBUILD_ONLY=false
 FORCE=false
+RELOAD=false
 for arg in "$@"; do
     case "$arg" in
         --rebuild-only) REBUILD_ONLY=true ;;
         --force)        FORCE=true ;;
+        --reload)       RELOAD=true ;;
     esac
 done
 
 DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+STATE_HOME="${XDG_STATE_HOME:-$HOME/.local/state}"
 SRC_DIR="$DATA_HOME/clarity-wm/src"
 LIB_DIR="$HOME/.local/lib"
 SO_PATH="$LIB_DIR/clarity-wm.so"
 STAMP_PATH="$LIB_DIR/clarity-wm.stamp"
+BUILD_LOG="$STATE_HOME/clarity/clarity-wm-build.log"
 LOCK_FILE="${XDG_RUNTIME_DIR:-/tmp}/clarity-wm-build.lock"
 
-current_hypr_stamp() {
-    local commit="" pkgver="" bin_mtime=""
-    if command -v hyprctl >/dev/null 2>&1 && [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
-        commit="$(hyprctl version -j 2>/dev/null | sed -n 's/.*"commit"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
+extract_json_id() {
+    local json="$1" id=""
+    id="$(printf '%s' "$json" | sed -n 's/.*"abiHash"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
+    if [[ -z "$id" ]]; then
+        id="$(printf '%s' "$json" | sed -n 's/.*"commit"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
     fi
-    if [[ -z "$commit" ]] && command -v Hyprland >/dev/null 2>&1; then
-        commit="$(Hyprland --version 2>/dev/null | sed -n 's/.*at commit \([0-9a-fA-F]*\).*/\1/p' | head -n 1 || true)"
+    printf '%s' "$id"
+}
+
+disk_hypr_id() {
+    local id="" json=""
+    if command -v Hyprland >/dev/null 2>&1; then
+        json="$(Hyprland --version-json 2>/dev/null || true)"
+        [[ -n "$json" ]] && id="$(extract_json_id "$json")"
+        if [[ -z "$id" ]]; then
+            id="$(Hyprland --version 2>/dev/null | sed -n 's/.*at commit \([0-9a-fA-F]*\).*/\1/p' | head -n 1 || true)"
+        fi
+    fi
+    printf '%s' "$id"
+}
+
+running_hypr_id() {
+    local json=""
+    if command -v hyprctl >/dev/null 2>&1 && [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
+        json="$(hyprctl version -j 2>/dev/null || true)"
+        [[ -n "$json" ]] && extract_json_id "$json"
+    fi
+}
+
+current_hypr_stamp() {
+    # Always prefer the on-disk Hyprland binary/headers (what g++ compiles against),
+    # not hyprctl version (which reflects an older running session mid-upgrade).
+    local id="" pkgver="" bin_mtime="" hypr_bin=""
+    id="$(disk_hypr_id)"
+    if [[ -z "$id" ]]; then
+        id="$(running_hypr_id)"
     fi
     if command -v pkg-config >/dev/null 2>&1; then
         pkgver="$(pkg-config --modversion hyprland 2>/dev/null || true)"
     fi
-    if [[ -x /usr/bin/Hyprland ]]; then
-        bin_mtime="$(stat -c '%Y:%s' /usr/bin/Hyprland 2>/dev/null || true)"
+    hypr_bin="$(command -v Hyprland 2>/dev/null || echo /usr/bin/Hyprland)"
+    if [[ -x "$hypr_bin" ]]; then
+        bin_mtime="$(stat -c '%Y:%s' "$hypr_bin" 2>/dev/null || true)"
     fi
-    printf '%s|%s|%s\n' "$commit" "$pkgver" "$bin_mtime"
+    printf '%s|%s|%s\n' "$id" "$pkgver" "$bin_mtime"
 }
 
 rebuild_plugin() {
@@ -57,18 +92,19 @@ rebuild_plugin() {
         return 1
     fi
 
-    mkdir -p "$LIB_DIR"
+    mkdir -p "$LIB_DIR" "$(dirname "$BUILD_LOG")"
     local build_dir
     build_dir="$(mktemp -d "${TMPDIR:-/tmp}/clarity-wm-build.XXXXXX")"
     trap 'rm -rf -- "$build_dir"' RETURN
 
     cp -r "$SRC_DIR"/. "$build_dir/"
-    if make -C "$build_dir" clean >/dev/null 2>&1 \
-        && make -C "$build_dir" all -j"$(nproc 2>/dev/null || echo 2)" >/dev/null 2>&1; then
+    if make -C "$build_dir" clean >"$BUILD_LOG" 2>&1 \
+        && make -C "$build_dir" all -j"$(nproc 2>/dev/null || echo 2)" >>"$BUILD_LOG" 2>&1; then
         install -Dm755 "$build_dir/clarity-wm.so" "$SO_PATH"
         printf '%s\n' "$want_stamp" > "$STAMP_PATH"
         return 0
     fi
+    tail -n 25 "$BUILD_LOG" >&2 || true
     return 1
 }
 
@@ -90,6 +126,14 @@ if [[ "$REBUILD_ONLY" == "true" ]]; then
 fi
 
 if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]] && command -v hyprctl >/dev/null 2>&1 && [[ -f "$SO_PATH" ]]; then
+    disk_id="$(disk_hypr_id)"
+    run_id="$(running_hypr_id)"
+    if [[ -n "$disk_id" && -n "$run_id" && "$disk_id" != "$run_id" ]]; then
+        exit 0
+    fi
+    if [[ "$RELOAD" == "true" ]] && hyprctl plugin list 2>/dev/null | grep -q "clarity-wm"; then
+        hyprctl plugin unload "$SO_PATH" >/dev/null 2>&1 || true
+    fi
     if ! hyprctl clarity ping 2>/dev/null | grep -q "clarity-wm"; then
         hyprctl plugin load "$SO_PATH" >/dev/null 2>&1 || true
     fi

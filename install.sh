@@ -19,7 +19,6 @@ SKIP_DEPS=false
 SKIP_VERSION_CHECK=false
 USER_ONLY=false
 WITH_KEYD=false
-WITH_HYPRBARS=true
 WITH_NMCLI_SUDO=false
 CMD_KEY="SUPER"
 WALLPAPER=""
@@ -77,7 +76,7 @@ Options:
   --yes, -y              Do not ask for confirmation.
   --skip-deps            Do not install packages (dependencies must already exist).
   --user-only            Deploy configs and build the user plugin only; do not
-                         touch packages, services, udev, keyd, hyprbars, sudoers
+                         touch packages, services, udev, keyd, sudoers
                          or restart the running shell.
   --skip-version-check   Do not require Hyprland >= 0.57 / Quickshell >= 0.3.2.
   --mirror MODE          Package mirror: auto (default; Chinese mirrors first,
@@ -92,7 +91,6 @@ Options:
   --with-nmcli-sudo      Allow the current user to run nmcli/rfkill as root with
                          NOPASSWD sudo as a fallback when Polkit/uaccess denies
                          network edits or Bluetooth rfkill.
-  --no-hyprbars          Skip the optional hyprpm/hyprbars title-bar plugin.
   -h, --help             Show this help.
 EOF
 }
@@ -116,7 +114,7 @@ parse_args() {
                 WALLPAPER="$2"; shift 2 ;;
             --with-keyd) WITH_KEYD=true; shift ;;
             --with-nmcli-sudo) WITH_NMCLI_SUDO=true; shift ;;
-            --no-hyprbars) WITH_HYPRBARS=false; shift ;;
+            --no-hyprbars) shift ;; # Legacy no-op: native clarity-wm.so replaced hyprbars.
             -h|--help) usage; exit 0 ;;
             *) die "Unknown option: $1 (try --help)" ;;
         esac
@@ -1135,6 +1133,46 @@ deploy_quickshell() {
     run cp -a "$SCRIPT_DIR/quickshell/." "$QS_DIR/"
 }
 
+configure_gtk_decorations() {
+    # Wayland GTK/Chromium/Electron apps read gtk-decoration-layout from
+    # settings.ini when no XSETTINGS daemon is running (gsettings alone is
+    # often ignored on Fedora). Preserve any layout the user already chose.
+    local cfg_root="${CLARITY_GTK_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}}"
+    local layout="appmenu:minimize,maximize,close"
+    local ver dir ini tmp
+
+    log "Configuring GTK window buttons (minimize/maximize/close)"
+    for ver in gtk-3.0 gtk-4.0; do
+        dir="$cfg_root/$ver"
+        ini="$dir/settings.ini"
+        if [[ -f "$ini" ]] && grep -Eq '^[[:space:]]*gtk-decoration-layout[[:space:]]*=' "$ini"; then
+            log "Keeping the existing gtk-decoration-layout in $ini"
+            continue
+        fi
+        if [[ "$DRY_RUN" == "true" ]]; then
+            printf '  [dry-run] set gtk-decoration-layout=%s in %s\n' "$layout" "$ini"
+            continue
+        fi
+        mkdir -p "$dir"
+        if [[ -f "$ini" ]] && grep -Eq '^[[:space:]]*\[Settings\][[:space:]]*$' "$ini"; then
+            tmp="$TMP_DIR/${ver}-settings.ini"
+            awk -v line="gtk-decoration-layout=$layout" '
+                { print }
+                !inserted && /^[[:space:]]*\[Settings\][[:space:]]*$/ {
+                    print line
+                    inserted = 1
+                }
+            ' "$ini" > "$tmp"
+            mv -f "$tmp" "$ini"
+        else
+            {
+                [[ -f "$ini" && -s "$ini" ]] && printf '\n'
+                printf '[Settings]\ngtk-decoration-layout=%s\n' "$layout"
+            } >> "$ini"
+        fi
+    done
+}
+
 deploy_keyd() {
     [[ "$WITH_KEYD" == "true" ]] || return 0
     [[ "$FAMILY" == "fedora" ]] && { warn "Skipping keyd on Fedora (not packaged)."; return 0; }
@@ -1317,7 +1355,7 @@ retire_legacy_services() {
 }
 
 # ---------------------------------------------------------------------------
-# optional hyprbars (via hyprpm) and plugin ABI check
+# legacy plugin/watchdog retirement and clarity-wm hot-reload
 # ---------------------------------------------------------------------------
 HYPR_RUNNING_VER=""
 HYPR_DISK_VER=""
@@ -1348,57 +1386,67 @@ hyprland_matches_running() {
     return 0
 }
 
-setup_hyprbars() {
-    [[ "$WITH_HYPRBARS" == "true" ]] || return 0
-    if [[ -z "${HYPRLAND_INSTANCE_SIGNATURE:-}" && "$DRY_RUN" != "true" ]]; then
-        warn "Not inside a running Hyprland session; skipping hyprbars (hyprpm needs a live session)."
-        warn "Log in to Hyprland and rerun the installer to enable hyprbars."
-        return 0
-    fi
-    local hyprpm_bin
-    hyprpm_bin="$(command -v hyprpm || true)"
-    if [[ -z "$hyprpm_bin" ]]; then
-        warn "hyprpm not found; skipping hyprbars (kitty will have no custom title bar)."
-        return 0
-    fi
-    if [[ "$DRY_RUN" != "true" ]] && ! hyprland_matches_running; then
-        warn "Running Hyprland (${HYPR_RUNNING_VER:-unknown}) ABI/commit differs from installed Hyprland (${HYPR_DISK_VER:-unknown}); skipping hyprbars."
-        warn "Log out and back in to start Hyprland ${HYPR_DISK_VER:-new}, then rerun './install.sh --skip-deps' to enable hyprbars."
-        return 0
-    fi
-    if [[ "$DRY_RUN" != "true" ]] && ! "$hyprpm_bin" --help >/dev/null 2>&1; then
-        if [[ "$hyprpm_bin" != "/usr/bin/hyprpm" && -x /usr/bin/hyprpm ]] \
-                && /usr/bin/hyprpm --help >/dev/null 2>&1; then
-            warn "$hyprpm_bin failed to run (stale local build?); falling back to /usr/bin/hyprpm."
-            hyprpm_bin="/usr/bin/hyprpm"
+find_legacy_watchdog_pids() {
+    local pid cmd
+    local candidates=()
+    mapfile -t candidates < <(pgrep -u "$USER" -f 'clarity-shell-watchdog\.sh' 2>/dev/null || true)
+    for pid in "${candidates[@]}"; do
+        [[ -n "$pid" && "$pid" != "$$" ]] || continue
+        cmd="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)"
+        [[ "$cmd" == *"clarity-shell-watchdog.sh"* ]] || continue
+        [[ "$cmd" == *"install.sh"* ]] && continue
+        printf '%s\n' "$pid"
+    done
+}
+
+retire_legacy_wm_and_watchdog() {
+    # Stop legacy clarity-shell-watchdog.sh from older branches so start_shell()
+    # does not race with it and spawn duplicate quickshell instances.
+    local wd_pids=()
+    mapfile -t wd_pids < <(find_legacy_watchdog_pids)
+    if (( ${#wd_pids[@]} > 0 )); then
+        log "Stopping legacy clarity-shell-watchdog.sh (pids: ${wd_pids[*]})."
+        if [[ "$DRY_RUN" == "true" ]]; then
+            run kill -TERM "${wd_pids[@]}"
         else
-            warn "$hyprpm_bin cannot execute (missing shared libraries?); skipping hyprbars."
-            warn "Remove stale manual builds under /usr/local/bin and ensure your distro hyprland/hyprpm package is up to date."
-            return 0
+            kill -TERM "${wd_pids[@]}" 2>/dev/null || true
         fi
     fi
-    log "Setting up hyprbars via $hyprpm_bin (this can take a few minutes)…"
-    try "$hyprpm_bin" update
-    if "$hyprpm_bin" list 2>/dev/null | grep -q 'hyprland-plugins'; then
-        log "hyprland-plugins is already registered with hyprpm."
-    elif [[ "$DRY_RUN" == "true" ]]; then
-        run "$hyprpm_bin" add https://github.com/hyprwm/hyprland-plugins
-    else
-        # hyprpm asks for a trust confirmation on the first add. This is an
-        # unattended installer, so answer the prompt explicitly.
-        printf 'y\ny\n' | "$hyprpm_bin" add https://github.com/hyprwm/hyprland-plugins \
-            || warn "Command failed (ignored): $hyprpm_bin add https://github.com/hyprwm/hyprland-plugins"
+    if [[ -f "$HYPR_DIR/scripts/clarity-shell-watchdog.sh" ]]; then
+        log "Removing legacy $HYPR_DIR/scripts/clarity-shell-watchdog.sh"
+        run rm -f "$HYPR_DIR/scripts/clarity-shell-watchdog.sh"
     fi
-    if "$hyprpm_bin" list 2>/dev/null | grep -A1 'Plugin hyprbars' | grep -q 'enabled:.*true'; then
-        log "hyprbars is already enabled."
-    else
-        try "$hyprpm_bin" enable hyprbars
+
+    # Disable legacy hyprbars in hyprpm (superseded by native clarity-wm.so
+    # titlebars) so `hyprpm reload -n` at login will not load a second bar.
+    local hyprpm_bin
+    hyprpm_bin="$(command -v hyprpm || true)"
+    if [[ -n "$hyprpm_bin" ]] && "$hyprpm_bin" list 2>/dev/null | grep -A1 'Plugin hyprbars' | grep -q 'enabled:.*true'; then
+        log "Disabling legacy hyprbars plugin in hyprpm (superseded by clarity-wm.so)."
+        try "$hyprpm_bin" disable hyprbars
+    fi
+
+    # Unload legacy clarity-minimize.so / hyprbars.so from the live Hyprland
+    # session before loading clarity-wm.so.
+    if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]] && command -v hyprctl >/dev/null 2>&1; then
+        local loaded
+        loaded="$(hyprctl plugin list 2>/dev/null || true)"
+        if grep -q 'clarity-minimize' <<<"$loaded"; then
+            log "Unloading legacy clarity-minimize plugin from Hyprland."
+            try hyprctl plugin unload "$HOME/.local/lib/clarity-minimize.so"
+        fi
+        if grep -q 'hyprbars' <<<"$loaded"; then
+            local hb_so="/var/cache/hyprpm/$(id -un)/hyprland-plugins/hyprbars.so"
+            if [[ -f "$hb_so" ]]; then
+                log "Unloading legacy hyprbars plugin from Hyprland."
+                try hyprctl plugin unload "$hb_so"
+            fi
+        fi
     fi
 }
 
-# hyprpm ensures its own plugin load state by unloading plugins it does not
-# manage, which includes clarity-wm. Reload it after hyprpm runs so native
-# minimize, resizable maximize, and `hyprctl clarity` keep working immediately.
+# Load (or hot-reload) clarity-wm.so into the running Hyprland session when the
+# on-disk binary ABI matches the running compositor.
 ensure_wm_plugin_loaded() {
     local out="$HOME/.local/lib/clarity-wm.so"
     [[ -f "$out" ]] || return 0
@@ -1406,7 +1454,7 @@ ensure_wm_plugin_loaded() {
     command -v hyprctl >/dev/null 2>&1 || return 0
 
     if [[ "$DRY_RUN" == "true" ]]; then
-        log "Would ensure clarity-wm is loaded from $out"
+        log "Would load/reload clarity-wm from $out"
         return 0
     fi
     if ! hyprland_matches_running; then
@@ -1415,10 +1463,11 @@ ensure_wm_plugin_loaded() {
         return 0
     fi
     if hyprctl plugin list 2>/dev/null | grep -q 'clarity-wm'; then
-        log "clarity-wm is loaded."
-        return 0
+        log "Reloading clarity-wm from $out"
+        try hyprctl plugin unload "$out"
+    else
+        log "Loading clarity-wm from $out"
     fi
-    log "Loading clarity-wm from $out"
     try hyprctl plugin load "$out"
 }
 
@@ -1528,6 +1577,7 @@ main() {
 
     deploy_hypr
     deploy_quickshell
+    configure_gtk_decorations
     deploy_clarity_term
     deploy_clarity_monitor
     deploy_clarity_files
@@ -1536,6 +1586,7 @@ main() {
         deploy_keyd
         deploy_udev_rule
         configure_nmcli_sudo
+        retire_legacy_wm_and_watchdog
     fi
 
     build_wm_plugin
