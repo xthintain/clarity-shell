@@ -20,6 +20,7 @@ import argparse
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -165,6 +166,9 @@ def read_kitty_profile() -> Dict[str, object]:
                 "selection_background",
             }:
                 cfg[key] = val
+            elif key == "shell":
+                if val and val != ".":
+                    cfg["shell"] = val
             elif key == "font_size":
                 try:
                     cfg["font_size"] = float(val)
@@ -297,8 +301,27 @@ class TerminalTab:
         self._spawn(cwd, command)
 
     def _spawn(self, cwd: str, command: Optional[List[str]]) -> None:
-        shell = os.environ.get("SHELL") or "/bin/bash"
-        argv = command if command else [shell]
+        if command:
+            argv = command
+        else:
+            argv = None
+            kitty_shell = str(self.window.kitty_cfg.get("shell") or "").strip()
+            if kitty_shell and kitty_shell != ".":
+                try:
+                    cand = shlex.split(kitty_shell)
+                except ValueError:
+                    cand = [kitty_shell]
+                if cand:
+                    exe = os.path.expanduser(cand[0])
+                    if os.path.isabs(exe) and os.access(exe, os.X_OK):
+                        argv = [exe] + cand[1:]
+                    else:
+                        found = shutil.which(cand[0])
+                        if found:
+                            argv = [found] + cand[1:]
+            if not argv:
+                shell = os.environ.get("SHELL") or "/bin/bash"
+                argv = [shell]
         env_map = dict(os.environ)
         env_map["TERM"] = "xterm-256color"
         env_map["COLORTERM"] = "truecolor"
