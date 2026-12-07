@@ -51,7 +51,7 @@ hl.on("hyprland.start", function()
     end
     bg[#bg + 1] = "fcitx5 -d --replace >/dev/null 2>&1 &"
     bg[#bg + 1] = "wl-paste --type text --watch cliphist store >/dev/null 2>&1 &"
-    bg[#bg + 1] = "systemctl --user start --no-block clarity-session.target xdg-desktop-autostart.target >/dev/null 2>&1 || true"
+    bg[#bg + 1] = "systemctl --user start --no-block clarity-session.target >/dev/null 2>&1 || true"
     bg[#bg + 1] = "systemctl --user start --no-block snipaste-clipboard.service >/dev/null 2>&1 || true"
     if tpScript then
         bg[#bg + 1] = "sh " .. shell_quote(tpScript) .. " --apply >/dev/null 2>&1 || true"

@@ -1138,8 +1138,8 @@ activate_autostart_session() {
             try dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE HYPRLAND_INSTANCE_SIGNATURE PATH
         fi
         try systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE HYPRLAND_INSTANCE_SIGNATURE DISPLAY PATH
-        log "Starting clarity-session.target and xdg-desktop-autostart.target"
-        try systemctl --user start --no-block clarity-session.target xdg-desktop-autostart.target
+        log "Starting clarity-session.target (pulls graphical-session.target and xdg-desktop-autostart.target)"
+        try systemctl --user start --no-block clarity-session.target
     fi
 }
 

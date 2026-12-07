@@ -18,12 +18,12 @@ Item {
         var rt = String(Quickshell.env("XDG_RUNTIME_DIR") || "");
         if (rt !== "") {
             Quickshell.execDetached(["sh", "-c",
-                "systemctl --user stop clarity-session.target xdg-desktop-autostart.target >/dev/null 2>&1 || true; "
+                "systemctl --user stop clarity-session.target >/dev/null 2>&1 || true; "
                 + "rm -f \"$1\" && exec hyprctl dispatch 'hl.dsp.exit()'",
                 "_", rt + "/clarity-boot-unlocked"]);
         } else {
             Quickshell.execDetached(["sh", "-c",
-                "systemctl --user stop clarity-session.target xdg-desktop-autostart.target >/dev/null 2>&1 || true; "
+                "systemctl --user stop clarity-session.target >/dev/null 2>&1 || true; "
                 + "exec hyprctl dispatch 'hl.dsp.exit()'"]);
         }
         return true;
