@@ -1132,10 +1132,10 @@ activate_autostart_session() {
     fi
     try systemctl --user daemon-reload
     if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" && -n "${WAYLAND_DISPLAY:-}" ]]; then
-        export XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-Hyprland}"
-        export XDG_SESSION_TYPE="${XDG_SESSION_TYPE:-wayland}"
+        export XDG_CURRENT_DESKTOP="Hyprland"
+        export XDG_SESSION_TYPE="wayland"
         if command -v dbus-update-activation-environment >/dev/null 2>&1; then
-            try dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE HYPRLAND_INSTANCE_SIGNATURE PATH
+            try dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE HYPRLAND_INSTANCE_SIGNATURE DISPLAY PATH
         fi
         try systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE HYPRLAND_INSTANCE_SIGNATURE DISPLAY PATH
         log "Starting clarity-session.target (pulls graphical-session.target and xdg-desktop-autostart.target)"
@@ -1799,6 +1799,20 @@ resolve_live_hyprland_env() {
             export WAYLAND_DISPLAY="$(basename "$wd")"
         fi
     fi
+
+    if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" && -z "${DISPLAY:-}" ]]; then
+        local xs xname
+        xs="$(find /tmp/.X11-unix -maxdepth 1 -type s -user "$(id -u)" -name 'X[0-9]*' 2>/dev/null | sort | head -n 1 || true)"
+        if [[ -n "$xs" && -S "$xs" ]]; then
+            xname="$(basename "$xs")"
+            export DISPLAY=":${xname#X}"
+        fi
+    fi
+
+    if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" && -n "${WAYLAND_DISPLAY:-}" ]]; then
+        export XDG_CURRENT_DESKTOP="Hyprland"
+        export XDG_SESSION_TYPE="wayland"
+    fi
 }
 
 # Load (or hot-reload) clarity-wm.so into the running Hyprland session when the
@@ -1888,10 +1902,23 @@ start_shell() {
     else
         log "Starting Clarity Shell."
     fi
+    # Launch via Hyprland's compositor dispatcher so quickshell always inherits
+    # the real graphical session environment (DISPLAY, ELECTRON_OZONE_PLATFORM_HINT,
+    # GDK_BACKEND, QT_QPA_PLATFORM, fcitx5 IM vars, XDG_SESSION_TYPE=wayland)
+    # even when install.sh is invoked from an SSH shell.
+    local qs_entry="$QS_DIR/shell.qml"
+    local qs_shell_q qs_lua_q
+    qs_shell_q="'${qs_entry//\'/\'\\\'\'}'"
+    qs_lua_q="quickshell -p ${qs_shell_q}"
+    qs_lua_q="${qs_lua_q//\\/\\\\}"
+    qs_lua_q="${qs_lua_q//\"/\\\"}"
     if [[ "$DRY_RUN" == "true" ]]; then
-        run setsid quickshell -p "$QS_DIR/shell.qml"
+        run hyprctl dispatch "hl.dsp.exec_cmd(\"${qs_lua_q}\")"
+    elif command -v hyprctl >/dev/null 2>&1 \
+            && hyprctl dispatch "hl.dsp.exec_cmd(\"${qs_lua_q}\")" >/dev/null 2>&1; then
+        log "Started Clarity Shell inside Hyprland session."
     else
-        setsid quickshell -p "$QS_DIR/shell.qml" </dev/null >/dev/null 2>&1 &
+        setsid quickshell -p "$qs_entry" </dev/null >/dev/null 2>&1 &
     fi
 }
 
