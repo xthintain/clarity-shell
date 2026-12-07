@@ -961,6 +961,14 @@ deploy_clarity_network() {
     fi
 }
 
+deploy_desktop_helper() {
+    local bin_src="$SCRIPT_DIR/scripts/clarity-desktop-helper"
+    [[ -f "$bin_src" ]] || return
+    log "Installing Clarity Desktop App helper to $HOME/.local/bin/clarity-desktop-helper"
+    run mkdir -p "$HOME/.local/bin"
+    run install -Dm755 "$bin_src" "$HOME/.local/bin/clarity-desktop-helper"
+}
+
 deploy_hypr() {
     log "Deploying Hyprland configuration to $HYPR_DIR"
     run mkdir -p "$HYPR_DIR/scripts"
@@ -1757,6 +1765,7 @@ main() {
     deploy_clarity_monitor
     deploy_clarity_files
     deploy_clarity_network
+    deploy_desktop_helper
     if [[ "$USER_ONLY" != "true" ]]; then
         resolve_live_hyprland_env
         deploy_keyd

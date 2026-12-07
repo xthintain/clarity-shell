@@ -66,6 +66,7 @@ PanelWindow {
             { key: "appearance", label: "外观",         name: "video-display-symbolic", icon: "/usr/share/icons/Adwaita/symbolic/devices/video-display-symbolic.svg",                 color: "#1C1C1E" },
             { key: "wallpaper",  label: "墙纸",         name: "preferences-desktop-wallpaper-symbolic", icon: "/usr/share/icons/Adwaita/symbolic/legacy/preferences-desktop-wallpaper-symbolic.svg", color: "#5E5CE6" },
             { key: "dock",       label: "桌面与程序坞", name: "user-desktop-symbolic", icon: "/usr/share/icons/Adwaita/symbolic/places/user-desktop-symbolic.svg",                  color: "#30B0C7" },
+            { key: "apps",       label: "应用快捷方式", name: "view-app-grid-symbolic", icon: "/usr/share/icons/Adwaita/symbolic/actions/view-app-grid-symbolic.svg",              color: "#34C759" },
             { key: "displays",   label: "显示器",       name: "preferences-desktop-display-symbolic", icon: "/usr/share/icons/Adwaita/symbolic/legacy/preferences-desktop-display-symbolic.svg",   color: "#5856D6" }
         ],
         [
@@ -84,7 +85,7 @@ PanelWindow {
 
     readonly property var pageTitles: ({
         about: "关于本机", network: "网络", bluetooth: "蓝牙",
-        appearance: "外观", wallpaper: "墙纸", dock: "桌面与程序坞", displays: "显示器",
+        appearance: "外观", wallpaper: "墙纸", dock: "桌面与程序坞", apps: "应用快捷方式", displays: "显示器",
         notifications: "通知", sound: "声音",
         keyboard: "键盘", touchpad: "触摸板", fonts: "字体",
         language: "语言与地区"
@@ -1441,6 +1442,19 @@ PanelWindow {
                                 }
                             }
                                 }
+                            }
+                        }
+
+                        // ============ APPS / DESKTOP CREATOR ================
+                        // Backend state & helper I/O live in DesktopAppConfig
+                        // (singleton) so switching pages keeps edits and previews.
+                        Loader {
+                            Layout.fillWidth: true
+                            active: panel.current === "apps"
+                            visible: active
+                            onActiveChanged: if (active) DesktopAppConfig.activate()
+                            sourceComponent: Component {
+                                DesktopAppSettingsPage { }
                             }
                         }
 

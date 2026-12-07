@@ -1,0 +1,1126 @@
+#!/usr/bin/env python3
+"""clarity-desktop-helper — inspect downloaded binaries, extract embedded logos,
+copy binaries into a chosen directory, and manage FreeDesktop .desktop entries.
+
+Subcommands (JSON on stdout):
+  scan-downloads
+  pick-file [--kind binary|icon|dir] [--title TEXT] [--start-dir DIR]
+  inspect <binary_path>
+  install --source PATH --target-dir DIR --name NAME [options...]
+  list
+  remove --desktop-path PATH [--delete-binary]
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import zlib
+from pathlib import Path
+from typing import Any
+
+
+XDG_DATA_HOME = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
+XDG_CACHE_HOME = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
+APPS_DIR = XDG_DATA_HOME / "applications"
+ICONS_HICOLOR = XDG_DATA_HOME / "icons" / "hicolor"
+PREVIEW_CACHE = XDG_CACHE_HOME / "clarity" / "desktop-icon-preview"
+
+PNG_SIG = b"\x89PNG\r\n\x1a\n"
+MAX_SCAN_BYTES = 160 * 1024 * 1024  # 160 MiB safety cap for in-memory carving
+
+
+def jprint(obj: dict[str, Any], exit_code: int = 0) -> None:
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+    if exit_code != 0:
+        sys.exit(exit_code)
+
+
+def sanitize_slug(raw: str) -> str:
+    s = raw.strip().lower()
+    for suffix in (".appimage", ".bin", ".run", ".sh", ".exe", ".elf"):
+        if s.endswith(suffix) and len(s) > len(suffix):
+            s = s[: -len(suffix)]
+            break
+    # Strip trailing version / arch decorations like -1.2.3-x86_64
+    s = re.sub(r"[-_](?:v?\d+(?:\.\d+)+|x86_64|amd64|arm64|aarch64|linux|gnu|musl)+$", "", s)
+    s = re.sub(r"[^a-z0-9._-]+", "-", s).strip("-._")
+    return s or "custom-app"
+
+
+def pretty_name_from_filename(path: Path) -> str:
+    stem = path.name
+    for suffix in (".AppImage", ".appimage", ".bin", ".run", ".sh", ".exe", ".elf"):
+        if stem.endswith(suffix) and len(stem) > len(suffix):
+            stem = stem[: -len(suffix)]
+            break
+    stem = re.sub(r"[-_](?:v?\d+(?:\.\d+)+|x86_64|amd64|arm64|aarch64|linux|gnu|musl)+$", "", stem, flags=re.I)
+    parts = [p for p in re.split(r"[-_.\s]+", stem) if p]
+    if not parts:
+        return path.name
+    return " ".join(p if any(c.isupper() for c in p[1:]) else p.capitalize() for p in parts)
+
+
+def detect_binary_kind(path: Path) -> tuple[str, str]:
+    """Return (kind_code, human_label)."""
+    try:
+        with path.open("rb") as f:
+            head = f.read(64)
+    except OSError:
+        return ("unknown", "未知文件")
+
+    if head.startswith(b"\x7fELF"):
+        if len(head) >= 11 and head[8:11] in (b"AI\x02", b"AI\x01"):
+            return ("appimage", "AppImage 应用镜像")
+        if path.name.lower().endswith(".appimage"):
+            return ("appimage", "AppImage 应用镜像")
+        return ("elf", "ELF 二进制可执行文件")
+    if head.startswith(b"MZ"):
+        return ("pe", "Windows PE 可执行文件 (.exe)")
+    if head.startswith(b"#!"):
+        return ("script", "可执行脚本")
+    return ("other", "普通文件")
+
+
+def is_likely_binary(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    name_low = path.name.lower()
+    if name_low.endswith((".png", ".jpg", ".jpeg", ".webp", ".svg", ".ico", ".pdf",
+                          ".zip", ".tar", ".gz", ".xz", ".zst", ".bz2", ".7z", ".rar",
+                          ".deb", ".rpm", ".iso", ".txt", ".md", ".json", ".yaml", ".yml",
+                          ".so", ".a", ".o", ".pyc", ".log", ".desktop", ".part", ".crdownload")):
+        return False
+    kind, _ = detect_binary_kind(path)
+    if kind in ("appimage", "elf", "pe"):
+        return True
+    if kind == "script" and os.access(path, os.X_OK):
+        return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Icon carving & extraction
+# ---------------------------------------------------------------------------
+
+def score_icon(width: int, height: int, kind: str, source_bonus: int = 0) -> int:
+    score = source_bonus
+    if kind == "svg":
+        score += 900
+    if width > 0 and height > 0:
+        ratio = max(width, height) / max(1, min(width, height))
+        if ratio <= 1.15:
+            score += 300
+        elif ratio <= 1.35:
+            score += 120
+        else:
+            score -= 400
+        dim = min(width, height)
+        if 128 <= dim <= 512:
+            score += 450 + min(dim, 512) // 4
+        elif 64 <= dim < 128:
+            score += 300 + dim
+        elif 512 < dim <= 1024:
+            score += 320
+        elif 32 <= dim < 64:
+            score += 140 + dim
+        else:
+            score -= 300
+    return score
+
+
+def parse_png_at(buf: bytes, start: int) -> tuple[bytes, int, int] | None:
+    """Validate and slice a complete PNG image starting at `start`."""
+    n = len(buf)
+    if start + 33 > n or buf[start : start + 8] != PNG_SIG:
+        return None
+    ihdr_len = struct.unpack(">I", buf[start + 8 : start + 12])[0]
+    if ihdr_len != 13 or buf[start + 12 : start + 16] != b"IHDR":
+        return None
+    width, height = struct.unpack(">II", buf[start + 16 : start + 24])
+    if width < 24 or height < 24 or width > 2048 or height > 2048:
+        return None
+    ratio = max(width, height) / max(1, min(width, height))
+    if ratio > 1.5:
+        return None
+
+    pos = start + 8
+    max_end = min(n, start + 4 * 1024 * 1024)  # single icon <= 4 MiB
+    chunks = 0
+    while pos + 12 <= max_end and chunks < 2048:
+        clen = struct.unpack(">I", buf[pos : pos + 4])[0]
+        ctype = buf[pos + 4 : pos + 8]
+        # Valid PNG chunk types are 4 ASCII letters
+        if not all((65 <= b <= 90) or (97 <= b <= 122) for b in ctype):
+            return None
+        next_pos = pos + 12 + clen
+        if next_pos > max_end or clen > 4 * 1024 * 1024:
+            return None
+        if chunks == 0:
+            # Verify IHDR CRC so random noise is rejected immediately.
+            expected_crc = struct.unpack(">I", buf[next_pos - 4 : next_pos])[0]
+            actual_crc = zlib.crc32(buf[pos + 4 : next_pos - 4]) & 0xFFFFFFFF
+            if expected_crc != actual_crc:
+                return None
+        chunks += 1
+        pos = next_pos
+        if ctype == b"IEND":
+            expected_crc = struct.unpack(">I", buf[pos - 4 : pos])[0]
+            actual_crc = zlib.crc32(b"IEND") & 0xFFFFFFFF
+            if expected_crc != actual_crc:
+                return None
+            return (buf[start:pos], width, height)
+    return None
+
+
+def carve_pngs(buf: bytes, out_dir: Path, limit: int = 12) -> list[dict[str, Any]]:
+    found: list[dict[str, Any]] = []
+    seen_hashes: set[str] = set()
+    pos = 0
+    scanned = 0
+    while len(found) < limit and scanned < 400:
+        idx = buf.find(PNG_SIG, pos)
+        if idx < 0:
+            break
+        scanned += 1
+        parsed = parse_png_at(buf, idx)
+        if parsed is None:
+            pos = idx + 8
+            continue
+        raw, w, h = parsed
+        pos = idx + len(raw)
+        digest = hashlib.sha256(raw).hexdigest()[:12]
+        if digest in seen_hashes:
+            continue
+        seen_hashes.add(digest)
+        out_path = out_dir / f"carved-png-{len(found)}-{w}x{h}-{digest}.png"
+        out_path.write_bytes(raw)
+        found.append({
+            "path": str(out_path),
+            "kind": "png",
+            "width": w,
+            "height": h,
+            "source": "embedded-png",
+            "label": f"二进制内嵌 PNG ({w}×{h})",
+            "score": score_icon(w, h, "png", source_bonus=220),
+        })
+    return found
+
+
+def parse_svg_dims(text: str) -> tuple[int, int]:
+    vb = re.search(r'viewBox\s*=\s*["\']\s*[\d.\-]+\s+[\d.\-]+\s+([\d.]+)\s+([\d.]+)\s*["\']', text, re.I)
+    if vb:
+        try:
+            return (max(1, int(float(vb.group(1)))), max(1, int(float(vb.group(2)))))
+        except ValueError:
+            pass
+    wm = re.search(r'\bwidth\s*=\s*["\']\s*([\d.]+)', text, re.I)
+    hm = re.search(r'\bheight\s*=\s*["\']\s*([\d.]+)', text, re.I)
+    if wm and hm:
+        try:
+            return (max(1, int(float(wm.group(1)))), max(1, int(float(hm.group(2)))))
+        except ValueError:
+            pass
+    return (128, 128)
+
+
+def carve_svgs(buf: bytes, out_dir: Path, limit: int = 6) -> list[dict[str, Any]]:
+    found: list[dict[str, Any]] = []
+    seen_hashes: set[str] = set()
+    pos = 0
+    scanned = 0
+    while len(found) < limit and scanned < 200:
+        idx = buf.find(b"<svg", pos)
+        if idx < 0:
+            break
+        scanned += 1
+        # Must be followed by whitespace or '>'
+        if idx + 4 >= len(buf) or buf[idx + 4 : idx + 5] not in (b" ", b"\t", b"\r", b"\n", b">"):
+            pos = idx + 4
+            continue
+        end = buf.find(b"</svg>", idx, min(len(buf), idx + 256 * 1024))
+        if end < 0:
+            pos = idx + 4
+            continue
+        raw = buf[idx : end + 6]
+        pos = end + 6
+        if b"\x00" in raw or len(raw) < 60:
+            continue
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        if "xmlns" not in text and "viewBox" not in text and "<path" not in text:
+            continue
+        w, h = parse_svg_dims(text)
+        ratio = max(w, h) / max(1, min(w, h))
+        if ratio > 1.5:
+            continue
+        digest = hashlib.sha256(raw).hexdigest()[:12]
+        if digest in seen_hashes:
+            continue
+        seen_hashes.add(digest)
+        out_path = out_dir / f"carved-svg-{len(found)}-{digest}.svg"
+        out_path.write_bytes(raw)
+        found.append({
+            "path": str(out_path),
+            "kind": "svg",
+            "width": w,
+            "height": h,
+            "source": "embedded-svg",
+            "label": "二进制内嵌 SVG",
+            "score": score_icon(w, h, "svg", source_bonus=200),
+        })
+    return found
+
+
+def carve_icos(buf: bytes, out_dir: Path, limit: int = 4) -> list[dict[str, Any]]:
+    """Extract PNG frames embedded inside ICO structures (also handles PE RT_ICON ICOs)."""
+    found: list[dict[str, Any]] = []
+    seen_hashes: set[str] = set()
+    pos = 0
+    scanned = 0
+    n = len(buf)
+    while len(found) < limit and scanned < 200:
+        idx = buf.find(b"\x00\x00\x01\x00", pos)
+        if idx < 0 or idx + 22 > n:
+            break
+        scanned += 1
+        count = struct.unpack("<H", buf[idx + 4 : idx + 6])[0]
+        if count < 1 or count > 16 or idx + 6 + count * 16 > n:
+            pos = idx + 4
+            continue
+        best_frame: tuple[bytes, int, int] | None = None
+        valid_dir = True
+        for i in range(count):
+            entry = buf[idx + 6 + i * 16 : idx + 6 + (i + 1) * 16]
+            bw, bh, _cc, res, _planes, _bpp, size, offset = struct.unpack("<BBBBHHII", entry)
+            if res != 0 or size < 64 or size > 2 * 1024 * 1024 or offset < 6 + count * 16:
+                valid_dir = False
+                break
+            if idx + offset + size > n:
+                valid_dir = False
+                break
+            w = 256 if bw == 0 else bw
+            h = 256 if bh == 0 else bh
+            frame_bytes = buf[idx + offset : idx + offset + size]
+            if frame_bytes.startswith(PNG_SIG):
+                parsed = parse_png_at(frame_bytes, 0)
+                if parsed and (best_frame is None or parsed[1] > best_frame[1]):
+                    best_frame = parsed
+        pos = idx + 4
+        if not valid_dir or best_frame is None:
+            continue
+        raw, w, h = best_frame
+        digest = hashlib.sha256(raw).hexdigest()[:12]
+        if digest in seen_hashes:
+            continue
+        seen_hashes.add(digest)
+        out_path = out_dir / f"carved-ico-{len(found)}-{w}x{h}-{digest}.png"
+        out_path.write_bytes(raw)
+        found.append({
+            "path": str(out_path),
+            "kind": "png",
+            "width": w,
+            "height": h,
+            "source": "embedded-ico",
+            "label": f"二进制内嵌 ICO ({w}×{h})",
+            "score": score_icon(w, h, "png", source_bonus=240),
+        })
+    return found
+
+
+def image_dims(path: Path) -> tuple[int, int, str]:
+    ext = path.suffix.lower().lstrip(".")
+    if ext == "svg":
+        try:
+            w, h = parse_svg_dims(path.read_text("utf-8", errors="ignore"))
+            return (w, h, "svg")
+        except OSError:
+            return (128, 128, "svg")
+    try:
+        head = path.read_bytes()[:64]
+    except OSError:
+        return (0, 0, ext or "png")
+    if head.startswith(PNG_SIG) and len(head) >= 24:
+        w, h = struct.unpack(">II", head[16:24])
+        return (w, h, "png")
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return (128, 128, "webp")
+    if head[:3] == b"\xff\xd8\xff":
+        return (128, 128, "jpg")
+    if head[:4] == b"\x00\x00\x01\x00":
+        return (128, 128, "ico")
+    return (0, 0, ext or "png")
+
+
+def convert_to_png_if_needed(src: Path, out_dir: Path, stem: str) -> Path | None:
+    ext = src.suffix.lower()
+    if ext in (".png", ".svg"):
+        return src
+    magick = shutil.which("magick") or shutil.which("convert")
+    if not magick:
+        return None
+    dst = out_dir / f"{stem}.png"
+    try:
+        proc = subprocess.run(
+            [magick, f"{src}[0]", "-resize", "256x256>", str(dst)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+            check=False,
+        )
+        if proc.returncode == 0 and dst.is_file() and dst.stat().st_size > 0:
+            return dst
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return None
+
+
+def parse_desktop_file(path: Path) -> dict[str, str]:
+    meta: dict[str, str] = {}
+    in_entry = False
+    try:
+        for line in path.read_text("utf-8", errors="ignore").splitlines():
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            if s.startswith("["):
+                in_entry = (s == "[Desktop Entry]")
+                continue
+            if not in_entry or "=" not in s:
+                continue
+            k, v = s.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if k not in meta:
+                meta[k] = v
+    except OSError:
+        pass
+    return meta
+
+
+def extract_from_appimage(path: Path, out_dir: Path) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    candidates: list[dict[str, Any]] = []
+    meta: dict[str, str] = {}
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="clarity-appimage-"))
+    try:
+        extracted_root: Path | None = None
+        unsquashfs = shutil.which("unsquashfs")
+        if unsquashfs:
+            # Find SquashFS superblock offset inside ELF (Type 2 AppImage)
+            offset = -1
+            try:
+                with path.open("rb") as f:
+                    chunk = f.read(2 * 1024 * 1024)
+                    offset = chunk.find(b"hsqs")
+            except OSError:
+                offset = -1
+            if offset > 0:
+                target = tmp_dir / "squashfs-root"
+                for pattern in (".DirIcon", "*.desktop", "*.svg", "*.png"):
+                    subprocess.run(
+                        [unsquashfs, "-f", "-o", str(offset), "-d", str(target), str(path), pattern],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=15,
+                        check=False,
+                    )
+                if target.is_dir():
+                    extracted_root = target
+
+        if extracted_root is None:
+            # Safe scoped extraction using AppImage runtime only for verified AI\x02 binaries
+            try:
+                head = path.read_bytes()[:16]
+            except OSError:
+                head = b""
+            if len(head) >= 11 and head[:4] == b"\x7fELF" and head[8:11] in (b"AI\x02", b"AI\x01"):
+                exec_copy = tmp_dir / path.name
+                shutil.copy2(path, exec_copy)
+                exec_copy.chmod(0o755)
+                for pattern in (".DirIcon", "*.desktop", "usr/share/icons/hicolor/*/apps/*", "*.png", "*.svg"):
+                    subprocess.run(
+                        [str(exec_copy), "--appimage-extract", pattern],
+                        cwd=str(tmp_dir),
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=12,
+                        check=False,
+                        env={**os.environ, "APPIMAGE_EXTRACT_AND_RUN": "0"},
+                    )
+                cand_root = tmp_dir / "squashfs-root"
+                if cand_root.is_dir():
+                    extracted_root = cand_root
+
+        if extracted_root is not None:
+            for dfile in sorted(extracted_root.glob("*.desktop")):
+                meta = parse_desktop_file(dfile)
+                if meta.get("Name"):
+                    break
+
+            icon_files: list[tuple[Path, int, str]] = []
+            dir_icon = extracted_root / ".DirIcon"
+            if dir_icon.exists():
+                real_icon = dir_icon.resolve() if dir_icon.is_symlink() else dir_icon
+                # Stay inside extracted_root to prevent symlink escape
+                try:
+                    real_icon.relative_to(extracted_root.resolve())
+                    if real_icon.is_file():
+                        icon_files.append((real_icon, 500, "AppImage 内置图标 (.DirIcon)"))
+                except ValueError:
+                    pass
+
+            for ext in ("*.svg", "*.png"):
+                for p in extracted_root.rglob(ext):
+                    if p.is_file():
+                        icon_files.append((p, 420, "AppImage 内置图标"))
+
+            seen: set[str] = set()
+            for p, bonus, label in icon_files[:12]:
+                try:
+                    raw = p.read_bytes()
+                except OSError:
+                    continue
+                if len(raw) < 32:
+                    continue
+                digest = hashlib.sha256(raw).hexdigest()[:12]
+                if digest in seen:
+                    continue
+                seen.add(digest)
+                w, h, kind = image_dims(p)
+                if kind not in ("svg", "png"):
+                    continue
+                dst = out_dir / f"appimage-{len(candidates)}-{digest}.{kind}"
+                dst.write_bytes(raw)
+                candidates.append({
+                    "path": str(dst),
+                    "kind": kind,
+                    "width": w,
+                    "height": h,
+                    "source": "appimage",
+                    "label": label if kind == "svg" else f"{label} ({w}×{h})",
+                    "score": score_icon(w, h, kind, source_bonus=bonus),
+                })
+    except (OSError, subprocess.SubprocessError):
+        pass
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    return candidates, meta
+
+
+def extract_adjacent_icons(binary_path: Path, slug: str, out_dir: Path) -> list[dict[str, Any]]:
+    """Look for sibling/app-bundle icons next to unpacked binaries (e.g. Electron/tarball apps)."""
+    candidates: list[dict[str, Any]] = []
+    parent = binary_path.parent
+    # Never crawl huge generic folders like ~/Downloads or /usr/bin
+    generic_names = {"downloads", "download", "desktop", "bin", "tmp", "home", "opt"}
+    search_dirs: list[Path] = []
+    if parent.name.lower() not in generic_names and parent != Path.home():
+        search_dirs.append(parent)
+        for sub in ("resources", "icons", "assets", "pixmaps", "share/icons", "share/pixmaps"):
+            d = parent / sub
+            if d.is_dir():
+                search_dirs.append(d)
+
+    seen: set[str] = set()
+    for d in search_dirs:
+        try:
+            entries = sorted(d.rglob("*")) if d != parent else sorted(d.iterdir())
+        except OSError:
+            continue
+        count = 0
+        for p in entries:
+            if count >= 40:
+                break
+            if not p.is_file():
+                continue
+            ext = p.suffix.lower()
+            if ext not in (".svg", ".png", ".ico", ".webp") and p.name != ".DirIcon":
+                continue
+            count += 1
+            try:
+                if p.stat().st_size > 4 * 1024 * 1024:
+                    continue
+                raw = p.read_bytes()
+            except OSError:
+                continue
+            digest = hashlib.sha256(raw).hexdigest()[:12]
+            if digest in seen:
+                continue
+            seen.add(digest)
+            actual = convert_to_png_if_needed(p, out_dir, f"adj-{len(candidates)}-{digest}") if ext in (".ico", ".webp") else p
+            if actual is None:
+                continue
+            w, h, kind = image_dims(actual)
+            if kind not in ("svg", "png"):
+                continue
+            name_low = p.stem.lower()
+            bonus = 260
+            if slug and slug in name_low:
+                bonus += 160
+            elif any(tok in name_low for tok in ("icon", "logo", "app")):
+                bonus += 80
+            dst = out_dir / f"adjacent-{len(candidates)}-{digest}.{kind}"
+            if actual != dst:
+                shutil.copy2(actual, dst)
+            candidates.append({
+                "path": str(dst),
+                "kind": kind,
+                "width": w,
+                "height": h,
+                "source": "adjacent",
+                "label": f"同目录图标 ({p.name})",
+                "score": score_icon(w, h, kind, source_bonus=bonus),
+            })
+    return candidates
+
+
+def generate_fallback_svg(name: str, slug: str, out_dir: Path) -> dict[str, Any]:
+    """Generate a crisp macOS-style squircle monogram SVG when a binary has no embedded icon."""
+    letters = "".join(w[0].upper() for w in re.split(r"[\s\-_.]+", name) if w)[:2] or "AP"
+    digest = hashlib.sha256(slug.encode("utf-8")).digest()
+    palettes = [
+        ("#0A84FF", "#5E5CE6"),
+        ("#34C759", "#30B0C7"),
+        ("#FF9F0A", "#FF375F"),
+        ("#AF52DE", "#5856D6"),
+        ("#32ADE6", "#0A84FF"),
+        ("#FF6482", "#BF5AF2"),
+    ]
+    c1, c2 = palettes[digest[0] % len(palettes)]
+    svg = f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="{c1}"/>
+      <stop offset="100%" stop-color="{c2}"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="112" height="112" rx="26" fill="url(#bg)"/>
+  <rect x="8.5" y="8.5" width="111" height="111" rx="25.5" fill="none" stroke="rgba(255,255,255,0.28)" stroke-width="1.5"/>
+  <text x="64" y="79" text-anchor="middle" fill="#FFFFFF" font-family="Inter, Noto Sans CJK SC, sans-serif" font-size="48" font-weight="700">{letters}</text>
+</svg>
+"""
+    dst = out_dir / f"fallback-{slug}.svg"
+    dst.write_text(svg, encoding="utf-8")
+    return {
+        "path": str(dst),
+        "kind": "svg",
+        "width": 128,
+        "height": 128,
+        "source": "generated",
+        "label": "自动生成默认图标",
+        "score": 50,
+    }
+
+
+def inspect_binary(binary_str: str) -> dict[str, Any]:
+    path = Path(os.path.expanduser(binary_str)).resolve()
+    if not path.is_file():
+        return {"ok": False, "error": f"找不到文件：{binary_str}"}
+
+    kind_code, kind_label = detect_binary_kind(path)
+    st = path.stat()
+    key_hash = hashlib.sha256(f"{path}:{st.st_mtime_ns}:{st.st_size}".encode("utf-8")).hexdigest()[:16]
+    out_dir = PREVIEW_CACHE / key_hash
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    candidates: list[dict[str, Any]] = []
+    meta: dict[str, str] = {}
+
+    # 1. AppImage extraction
+    if kind_code == "appimage":
+        ai_cands, meta = extract_from_appimage(path, out_dir)
+        candidates.extend(ai_cands)
+
+    # 2. Static binary carving (ELF / PE / AppImage fallback)
+    if kind_code in ("elf", "pe", "appimage") and st.st_size <= MAX_SCAN_BYTES:
+        try:
+            buf = path.read_bytes()
+            candidates.extend(carve_pngs(buf, out_dir, limit=10))
+            candidates.extend(carve_svgs(buf, out_dir, limit=6))
+            candidates.extend(carve_icos(buf, out_dir, limit=4))
+        except OSError:
+            pass
+
+    default_name = meta.get("Name") or pretty_name_from_filename(path)
+    slug = sanitize_slug(meta.get("StartupWMClass") or path.name)
+
+    # 3. Adjacent app-bundle icons
+    candidates.extend(extract_adjacent_icons(path, slug, out_dir))
+
+    # Deduplicate by file content hash and sort by score descending
+    unique: list[dict[str, Any]] = []
+    seen_content: set[str] = set()
+    for c in sorted(candidates, key=lambda x: x["score"], reverse=True):
+        try:
+            h = hashlib.sha256(Path(c["path"]).read_bytes()).hexdigest()[:16]
+        except OSError:
+            continue
+        if h in seen_content:
+            continue
+        seen_content.add(h)
+        unique.append(c)
+        if len(unique) >= 6:
+            break
+
+    # 4. Always keep a crisp generated fallback at the end (or primary if nothing extracted)
+    fallback = generate_fallback_svg(default_name, slug, out_dir)
+    if not unique:
+        unique.append(fallback)
+    else:
+        unique.append(fallback)
+
+    best = unique[0]
+    cats = meta.get("Categories", "").strip(";")
+    primary_cat = "Utility"
+    allowed_cats = {"Utility", "Development", "Network", "AudioVideo", "Graphics", "Office", "Game", "System"}
+    for part in cats.split(";"):
+        if part in allowed_cats:
+            primary_cat = part
+            break
+
+    return {
+        "ok": True,
+        "sourcePath": str(path),
+        "fileName": path.name,
+        "sizeBytes": st.st_size,
+        "binaryKind": kind_code,
+        "binaryKindLabel": kind_label,
+        "name": default_name,
+        "slug": slug,
+        "comment": meta.get("Comment") or meta.get("GenericName") or "",
+        "category": primary_cat,
+        "wmClass": meta.get("StartupWMClass") or slug,
+        "terminal": meta.get("Terminal", "").lower() == "true",
+        "selectedIcon": best["path"],
+        "selectedIconLabel": best["label"],
+        "candidates": [
+            {
+                "path": c["path"],
+                "kind": c["kind"],
+                "width": c["width"],
+                "height": c["height"],
+                "source": c["source"],
+                "label": c["label"],
+            }
+            for c in unique
+        ],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Downloads scan & GTK4 native file/folder picker
+# ---------------------------------------------------------------------------
+
+def cmd_scan_downloads() -> None:
+    dl = Path.home() / "Downloads"
+    items: list[dict[str, Any]] = []
+    if dl.is_dir():
+        candidates: list[tuple[float, Path]] = []
+        try:
+            for entry in dl.iterdir():
+                if entry.name.startswith("."):
+                    continue
+                if entry.is_file() and is_likely_binary(entry):
+                    candidates.append((entry.stat().st_mtime, entry))
+                elif entry.is_dir():
+                    try:
+                        for child in entry.iterdir():
+                            if child.is_file() and is_likely_binary(child):
+                                candidates.append((child.stat().st_mtime, child))
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        candidates.sort(key=lambda pair: pair[0], reverse=True)
+        for _mtime, p in candidates[:12]:
+            kind, label = detect_binary_kind(p)
+            items.append({
+                "path": str(p),
+                "name": p.name,
+                "kind": kind,
+                "kindLabel": label,
+            })
+    jprint({"ok": True, "items": items})
+
+
+def cmd_pick_file(kind: str, title: str, start_dir: str) -> None:
+    initial = Path(os.path.expanduser(start_dir)) if start_dir else (Path.home() / "Downloads")
+    if not initial.is_dir():
+        initial = Path.home()
+
+    # Prefer GTK4 native file dialog (matches Clarity native apps, works on Wayland)
+    try:
+        os.environ.setdefault("GSK_RENDERER", "cairo")
+        import gi
+        gi.require_version("Gtk", "4.0")
+        from gi.repository import Gio, GLib, Gtk
+
+        result: dict[str, Any] = {"ok": True, "cancelled": True, "path": ""}
+
+        class PickerApp(Gtk.Application):
+            def __init__(self) -> None:
+                super().__init__(application_id=f"io.clarity.FilePicker.p{os.getpid()}")
+
+            def do_activate(self) -> None:
+                win = Gtk.Window(application=self)
+                win.set_default_size(1, 1)
+                win.set_decorated(False)
+                dialog = Gtk.FileDialog()
+                dialog.set_title(title or ("选择目标目录" if kind == "dir" else "选择文件"))
+                dialog.set_initial_folder(Gio.File.new_for_path(str(initial)))
+
+                if kind == "icon":
+                    flt = Gtk.FileFilter()
+                    flt.set_name("图标图片 (SVG, PNG, ICO, WebP)")
+                    for pat in ("*.svg", "*.png", "*.ico", "*.webp", "*.jpg", "*.jpeg"):
+                        flt.add_pattern(pat)
+                    store = Gio.ListStore.new(Gtk.FileFilter)
+                    store.append(flt)
+                    dialog.set_filters(store)
+
+                def on_done(src_dialog: Any, res: Any) -> None:
+                    try:
+                        gfile = (
+                            src_dialog.select_folder_finish(res)
+                            if kind == "dir"
+                            else src_dialog.open_finish(res)
+                        )
+                        if gfile is not None and gfile.get_path():
+                            result["cancelled"] = False
+                            result["path"] = gfile.get_path()
+                    except GLib.Error:
+                        result["cancelled"] = True
+                    finally:
+                        win.close()
+                        self.quit()
+
+                if kind == "dir":
+                    dialog.select_folder(win, None, on_done)
+                else:
+                    dialog.open(win, None, on_done)
+
+        app = PickerApp()
+        app.run([])
+        jprint(result)
+        return
+    except Exception:
+        pass
+
+    # Fallback: zenity or kdialog
+    zenity = shutil.which("zenity")
+    if zenity:
+        cmd = [zenity, "--file-selection", f"--title={title or '选择文件'}", f"--filename={initial}/"]
+        if kind == "dir":
+            cmd.append("--directory")
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode == 0 and proc.stdout.strip():
+            jprint({"ok": True, "cancelled": False, "path": proc.stdout.strip()})
+            return
+        jprint({"ok": True, "cancelled": True, "path": ""})
+        return
+
+    jprint({"ok": False, "error": "当前系统未找到 GTK4 或 zenity 文件选择对话框，请直接输入路径。"}, 1)
+
+
+# ---------------------------------------------------------------------------
+# Install / list / remove managed .desktop entries
+# ---------------------------------------------------------------------------
+
+def desktop_exec_quote(arg: str) -> str:
+    """Quote an executable path per FreeDesktop Desktop Entry Spec."""
+    if not arg or any(ch in arg for ch in ' \t\n"\'\\><~|&;$*?#()`'):
+        escaped = arg.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("`", "\\`")
+        return f'"{escaped}"'
+    return arg
+
+
+def refresh_desktop_caches() -> None:
+    udd = shutil.which("update-desktop-database")
+    if udd and APPS_DIR.is_dir():
+        subprocess.run([udd, str(APPS_DIR)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    gic = shutil.which("gtk-update-icon-cache")
+    if gic and ICONS_HICOLOR.is_dir():
+        subprocess.run([gic, "-f", "-t", str(ICONS_HICOLOR)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+
+def cmd_install(args: argparse.Namespace) -> None:
+    src = Path(os.path.expanduser(args.source)).resolve()
+    if not src.is_file():
+        jprint({"ok": False, "error": f"源二进制文件不存在：{args.source}"}, 1)
+    target_dir = Path(os.path.expanduser(args.target_dir or "~/.local/bin")).resolve()
+    name = (args.name or "").strip() or pretty_name_from_filename(src)
+    slug = sanitize_slug(args.slug or name)
+    desktop_id = f"clarity-app-{slug}"
+    copy_mode = args.copy_mode if args.copy_mode in ("file", "dir") else "file"
+
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        jprint({"ok": False, "error": f"无法创建目标目录 {target_dir}：{exc}"}, 1)
+
+    if not os.access(target_dir, os.W_OK):
+        jprint({"ok": False, "error": f"目标目录不可写：{target_dir}（请选择用户可写目录，如 ~/.local/bin 或 ~/Applications）"}, 1)
+
+    # 1. Copy binary (or whole containing folder in dir mode)
+    installed_root = ""
+    try:
+        if copy_mode == "dir":
+            src_parent = src.parent
+            if src_parent == Path.home() or src_parent.name.lower() in ("downloads", "download", "desktop", "tmp", "bin"):
+                jprint({"ok": False, "error": "源文件直接位于通用目录（如 Downloads），请改用「仅复制二进制文件」模式。"}, 1)
+            dst_root = target_dir / slug
+            if dst_root.resolve() != src_parent.resolve():
+                if dst_root.exists():
+                    shutil.rmtree(dst_root)
+                shutil.copytree(src_parent, dst_root, symlinks=True)
+            dst_bin = dst_root / src.name
+            installed_root = str(dst_root)
+        else:
+            dst_bin = target_dir / src.name
+            if dst_bin.resolve() != src.resolve():
+                shutil.copy2(src, dst_bin)
+            installed_root = str(dst_bin)
+
+        cur_mode = dst_bin.stat().st_mode
+        dst_bin.chmod(cur_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    except OSError as exc:
+        jprint({"ok": False, "error": f"复制二进制文件失败：{exc}"}, 1)
+
+    # 2. Install extracted/chosen icon into hicolor theme
+    icon_name = desktop_id
+    icon_dst_str = ""
+    chosen_icon = Path(os.path.expanduser(args.icon_path)).resolve() if args.icon_path else None
+    if chosen_icon is None or not chosen_icon.is_file():
+        inspected = inspect_binary(str(dst_bin))
+        if inspected.get("ok") and inspected.get("selectedIcon"):
+            chosen_icon = Path(inspected["selectedIcon"])
+
+    if chosen_icon is not None and chosen_icon.is_file():
+        ext = chosen_icon.suffix.lower()
+        actual = chosen_icon
+        if ext not in (".svg", ".png"):
+            tmp_dir = Path(tempfile.mkdtemp(prefix="clarity-icon-conv-"))
+            converted = convert_to_png_if_needed(chosen_icon, tmp_dir, desktop_id)
+            if converted is not None:
+                actual = converted
+                ext = ".png"
+        if ext == ".svg":
+            icon_dir = ICONS_HICOLOR / "scalable" / "apps"
+            icon_dir.mkdir(parents=True, exist_ok=True)
+            icon_dst = icon_dir / f"{desktop_id}.svg"
+            shutil.copy2(actual, icon_dst)
+            icon_dst_str = str(icon_dst)
+        elif ext == ".png":
+            icon_dir = ICONS_HICOLOR / "256x256" / "apps"
+            icon_dir.mkdir(parents=True, exist_ok=True)
+            icon_dst = icon_dir / f"{desktop_id}.png"
+            shutil.copy2(actual, icon_dst)
+            icon_dst_str = str(icon_dst)
+        else:
+            icon_dst_str = str(chosen_icon)
+            icon_name = str(chosen_icon)
+
+    # 3. Write FreeDesktop .desktop entry
+    APPS_DIR.mkdir(parents=True, exist_ok=True)
+    desktop_path = APPS_DIR / f"{desktop_id}.desktop"
+    exec_line = desktop_exec_quote(str(dst_bin))
+    extra_args = (args.exec_args or "").strip()
+    if extra_args:
+        exec_line = f"{exec_line} {extra_args}"
+
+    category = (args.category or "Utility").strip().strip(";") or "Utility"
+    wm_class = (args.wm_class or slug).strip()
+    comment = (args.comment or "").strip()
+    terminal_str = "true" if args.terminal else "false"
+    icon_value = icon_dst_str if icon_dst_str else icon_name
+
+    lines = [
+        "[Desktop Entry]",
+        "Type=Application",
+        "Version=1.0",
+        f"Name={name}",
+    ]
+    if comment:
+        lines.append(f"Comment={comment}")
+    lines.extend([
+        f"Exec={exec_line}",
+        f"TryExec={dst_bin}",
+        f"Icon={icon_value}",
+        f"Terminal={terminal_str}",
+        f"Categories={category};",
+        "StartupNotify=true",
+    ])
+    if wm_class:
+        lines.append(f"StartupWMClass={wm_class}")
+    lines.extend([
+        "X-Clarity-Managed=true",
+        f"X-Clarity-Slug={slug}",
+        f"X-Clarity-Installed-Binary={dst_bin}",
+        f"X-Clarity-Installed-Root={installed_root}",
+        f"X-Clarity-Installed-Icon={icon_dst_str}",
+        f"X-Clarity-Source-Binary={src}",
+    ])
+
+    try:
+        desktop_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        desktop_path.chmod(0o644)
+    except OSError as exc:
+        jprint({"ok": False, "error": f"写入 .desktop 文件失败：{exc}"}, 1)
+
+    refresh_desktop_caches()
+
+    jprint({
+        "ok": True,
+        "entry": {
+            "desktopId": desktop_id,
+            "desktopPath": str(desktop_path),
+            "name": name,
+            "slug": slug,
+            "comment": comment,
+            "exec": exec_line,
+            "binaryPath": str(dst_bin),
+            "installedRoot": installed_root,
+            "iconPath": icon_dst_str,
+            "iconName": icon_name,
+            "wmClass": wm_class,
+            "category": category,
+            "terminal": bool(args.terminal),
+        },
+    })
+
+
+def cmd_list() -> None:
+    entries: list[dict[str, Any]] = []
+    if APPS_DIR.is_dir():
+        for p in sorted(APPS_DIR.glob("*.desktop"), key=lambda x: x.stat().st_mtime, reverse=True):
+            meta = parse_desktop_file(p)
+            if meta.get("X-Clarity-Managed", "").lower() != "true":
+                continue
+            entries.append({
+                "desktopId": p.stem,
+                "desktopPath": str(p),
+                "name": meta.get("Name", p.stem),
+                "slug": meta.get("X-Clarity-Slug", p.stem),
+                "comment": meta.get("Comment", ""),
+                "exec": meta.get("Exec", ""),
+                "binaryPath": meta.get("X-Clarity-Installed-Binary", meta.get("TryExec", "")),
+                "installedRoot": meta.get("X-Clarity-Installed-Root", ""),
+                "iconPath": meta.get("X-Clarity-Installed-Icon", meta.get("Icon", "")),
+                "wmClass": meta.get("StartupWMClass", ""),
+                "category": meta.get("Categories", "Utility;").split(";")[0] or "Utility",
+                "terminal": meta.get("Terminal", "").lower() == "true",
+            })
+    jprint({"ok": True, "entries": entries})
+
+
+def cmd_remove(desktop_path_str: str, delete_binary: bool) -> None:
+    dpath = Path(os.path.expanduser(desktop_path_str)).resolve()
+    try:
+        dpath.relative_to(APPS_DIR.resolve())
+    except ValueError:
+        jprint({"ok": False, "error": "拒绝删除应用目录以外的文件。"}, 1)
+    if not dpath.is_file():
+        jprint({"ok": False, "error": f"找不到 .desktop 文件：{dpath}"}, 1)
+
+    meta = parse_desktop_file(dpath)
+    if meta.get("X-Clarity-Managed", "").lower() != "true":
+        jprint({"ok": False, "error": "该 .desktop 不是由 Clarity 创建的，拒绝删除。"}, 1)
+
+    removed_binary = False
+    icon_str = meta.get("X-Clarity-Installed-Icon", "").strip()
+    if icon_str:
+        icon_p = Path(icon_str)
+        try:
+            icon_p.resolve().relative_to(ICONS_HICOLOR.resolve())
+            if icon_p.is_file():
+                icon_p.unlink()
+        except (ValueError, OSError):
+            pass
+
+    if delete_binary:
+        root_str = meta.get("X-Clarity-Installed-Root", "") or meta.get("X-Clarity-Installed-Binary", "")
+        if root_str:
+            root_p = Path(root_str).resolve()
+            # Safety: only delete inside $HOME, never $HOME itself or system directories
+            try:
+                rel = root_p.relative_to(Path.home().resolve())
+                if len(rel.parts) >= 2:
+                    if root_p.is_file() or root_p.is_symlink():
+                        root_p.unlink()
+                        removed_binary = True
+                    elif root_p.is_dir():
+                        shutil.rmtree(root_p)
+                        removed_binary = True
+            except (ValueError, OSError):
+                pass
+
+    dpath.unlink()
+    refresh_desktop_caches()
+    jprint({"ok": True, "removed": str(dpath), "removedBinary": removed_binary})
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(prog="clarity-desktop-helper")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("scan-downloads")
+
+    p_pick = sub.add_parser("pick-file")
+    p_pick.add_argument("--kind", choices=["binary", "icon", "dir"], default="binary")
+    p_pick.add_argument("--title", default="")
+    p_pick.add_argument("--start-dir", default="")
+
+    p_ins = sub.add_parser("inspect")
+    p_ins.add_argument("binary")
+
+    p_inst = sub.add_parser("install")
+    p_inst.add_argument("--source", required=True)
+    p_inst.add_argument("--target-dir", default="~/.local/bin")
+    p_inst.add_argument("--copy-mode", choices=["file", "dir"], default="file")
+    p_inst.add_argument("--name", required=True)
+    p_inst.add_argument("--slug", default="")
+    p_inst.add_argument("--comment", default="")
+    p_inst.add_argument("--args", dest="exec_args", default="")
+    p_inst.add_argument("--category", default="Utility")
+    p_inst.add_argument("--wm-class", default="")
+    p_inst.add_argument("--terminal", action="store_true")
+    p_inst.add_argument("--icon-path", default="")
+
+    sub.add_parser("list")
+
+    p_rm = sub.add_parser("remove")
+    p_rm.add_argument("--desktop-path", required=True)
+    p_rm.add_argument("--delete-binary", action="store_true")
+
+    args = parser.parse_args()
+    if args.cmd == "scan-downloads":
+        cmd_scan_downloads()
+    elif args.cmd == "pick-file":
+        cmd_pick_file(args.kind, args.title, args.start_dir)
+    elif args.cmd == "inspect":
+        res = inspect_binary(args.binary)
+        jprint(res, 0 if res.get("ok") else 1)
+    elif args.cmd == "install":
+        cmd_install(args)
+    elif args.cmd == "list":
+        cmd_list()
+    elif args.cmd == "remove":
+        cmd_remove(args.desktop_path, args.delete_binary)
+
+
+if __name__ == "__main__":
+    main()

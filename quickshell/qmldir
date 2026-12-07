@@ -21,6 +21,7 @@ singleton IdleState 1.0 IdleState.qml
 singleton SwitcherState 1.0 SwitcherState.qml
 singleton KittyTheme 1.0 KittyTheme.qml
 singleton DockState 1.0 DockState.qml
+singleton DesktopAppConfig 1.0 DesktopAppConfig.qml
 Ipc 1.0 Ipc.qml
 Dock 1.0 panels/Dock.qml
 ControlCenter 1.0 panels/ControlCenter.qml

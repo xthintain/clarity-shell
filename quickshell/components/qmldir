@@ -15,3 +15,4 @@ SettingsField 1.0 SettingsField.qml
 SettingsSegment 1.0 SettingsSegment.qml
 SettingsButton 1.0 SettingsButton.qml
 NetworkSettingsPage 1.0 NetworkSettingsPage.qml
+DesktopAppSettingsPage 1.0 DesktopAppSettingsPage.qml

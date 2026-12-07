@@ -73,6 +73,7 @@ if python3 -m py_compile "$ROOT/apps/clarity-term/clarity-term" 2>/dev/null; the
 if python3 -m py_compile "$ROOT/apps/clarity-monitor/clarity-monitor" 2>/dev/null; then pass "clarity-monitor (python3 py_compile)"; else fail "clarity-monitor syntax"; fi
 if python3 -m py_compile "$ROOT/apps/clarity-files/clarity-files" 2>/dev/null; then pass "clarity-files (python3 py_compile)"; else fail "clarity-files syntax"; fi
 if python3 -m py_compile "$ROOT/apps/clarity-network/clarity-network" 2>/dev/null; then pass "clarity-network (python3 py_compile)"; else fail "clarity-network syntax"; fi
+if python3 -m py_compile "$ROOT/scripts/clarity-desktop-helper" 2>/dev/null; then pass "clarity-desktop-helper (python3 py_compile)"; else fail "clarity-desktop-helper syntax"; fi
 if [[ -f "$ROOT/hyprpm.toml" && -f "$ROOT/plugins/clarity-wm/Makefile" ]]; then
     pass "clarity-wm hyprpm manifest & plugin Makefile present"
 else
@@ -403,6 +404,73 @@ if (
     pass "configure_tty1_autologin: writes systemd drop-in with --autologin and literal \${TERM}"
 else
     fail "configure_tty1_autologin: writes systemd drop-in with --autologin and literal \${TERM}"
+fi
+
+# 6i. clarity-desktop-helper: carves PNG logo from ELF, copies binary to target dir, creates & removes .desktop
+if python3 - "$ROOT/scripts/clarity-desktop-helper" "$UT_DIR/desktop-ut" <<'PYEOF'
+import json, os, struct, subprocess, sys, zlib
+from pathlib import Path
+
+helper, base = Path(sys.argv[1]), Path(sys.argv[2])
+fake_home = base / "home"
+dl_dir = fake_home / "Downloads"
+target_dir = fake_home / "MyApps"
+dl_dir.mkdir(parents=True, exist_ok=True)
+
+def make_png(w: int, h: int) -> bytes:
+    def chunk(ctype: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", zlib.crc32(ctype + data) & 0xFFFFFFFF)
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    raw = b"".join(b"\x00" + b"\x0a\x84\xff" * w for _ in range(h))
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+
+# Build synthetic ELF binary with an embedded 128x128 PNG logo
+png_bytes = make_png(128, 128)
+fake_elf = dl_dir / "DemoTool-1.0-x86_64"
+fake_elf.write_bytes(b"\x7fELF" + b"\x00" * 60 + png_bytes + b"\x00" * 32)
+
+env = {
+    **os.environ,
+    "HOME": str(fake_home),
+    "XDG_DATA_HOME": str(fake_home / ".local" / "share"),
+    "XDG_CACHE_HOME": str(fake_home / ".cache"),
+}
+
+def run_json(*args: str) -> dict:
+    p = subprocess.run([sys.executable, str(helper), *args], env=env, capture_output=True, text=True, check=True)
+    return json.loads(p.stdout)
+
+ins = run_json("inspect", str(fake_elf))
+assert ins["ok"] and ins["binaryKind"] == "elf", ins
+assert ins["selectedIcon"].endswith(".png") and Path(ins["selectedIcon"]).read_bytes() == png_bytes, ins
+
+inst = run_json(
+    "install",
+    "--source", str(fake_elf),
+    "--target-dir", str(target_dir),
+    "--name", "Demo Tool",
+    "--icon-path", ins["selectedIcon"],
+)
+entry = inst["entry"]
+copied_bin = Path(entry["binaryPath"])
+desktop_file = Path(entry["desktopPath"])
+icon_file = Path(entry["iconPath"])
+assert copied_bin.parent == target_dir.resolve() and copied_bin.is_file() and os.access(copied_bin, os.X_OK)
+assert desktop_file.is_file() and icon_file.is_file() and icon_file.read_bytes() == png_bytes
+text = desktop_file.read_text("utf-8")
+assert f"Exec={copied_bin}" in text and "X-Clarity-Managed=true" in text
+
+listed = run_json("list")
+assert any(e["desktopPath"] == str(desktop_file) for e in listed["entries"])
+
+rm = run_json("remove", "--desktop-path", str(desktop_file), "--delete-binary")
+assert rm["ok"] and rm["removedBinary"] is True
+assert not desktop_file.exists() and not copied_bin.exists() and not icon_file.exists()
+PYEOF
+then
+    pass "clarity-desktop-helper: carves ELF PNG logo, copies binary, creates and removes .desktop"
+else
+    fail "clarity-desktop-helper: carves ELF PNG logo, copies binary, creates and removes .desktop"
 fi
 
 echo
