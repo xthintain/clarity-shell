@@ -756,6 +756,95 @@ else
     skip "pkg conversion test (fpm or rpmbuild not installed)"
 fi
 
+# 6n. install.sh: completion snapshot, accurate error diagnostics, auto-retry, and fast resume
+if (
+    export CLARITY_STATE_DIR="$UT_DIR/install-state-ut"
+    export CLARITY_LOG_DIR="$UT_DIR/install-state-ut/logs"
+    # shellcheck disable=SC1091
+    source "$ROOT/install.sh"
+    ASSUME_YES=true
+    DRY_RUN=false
+
+    # Define 3 lightweight synthetic steps to exercise success -> failure -> resume -> auto-retry
+    _ut_trace="$UT_DIR/install-state-ut/trace.log"
+    mkdir -p "$CLARITY_STATE_DIR"
+    ut_step_a() { echo "step_a_ran" >> "$_ut_trace"; }
+    ut_step_b() {
+        echo "step_b_ran" >> "$_ut_trace"
+        if [[ ! -f "$UT_DIR/install-state-ut/allow-b" ]]; then
+            die "simulated config permission failure"
+        fi
+    }
+    ut_step_c() {
+        echo "step_c_ran" >> "$_ut_trace"
+        if [[ ! -f "$UT_DIR/install-state-ut/allow-c" ]]; then
+            touch "$UT_DIR/install-state-ut/allow-c"
+            false
+        fi
+    }
+    INSTALL_STEPS=(
+        "step_a|ut_step_a|Synthetic step A"
+        "step_b|ut_step_b|Synthetic step B"
+        "step_c|ut_step_c|Synthetic step C"
+    )
+
+    # First run: step_a succeeds, step_b fails with explicit die() diagnostics
+    run_step "step_a" "ut_step_a" "Synthetic step A" 1 3 >/dev/null
+    err_out="$UT_DIR/install-state-ut/b-err.txt"
+    if run_step "step_b" "ut_step_b" "Synthetic step B" 2 3 >"$err_out" 2>&1; then
+        exit 1
+    fi
+
+    # Verify accurate error report & snapshot persistence
+    grep -Fq "step_b" "$err_out"
+    grep -Fq "simulated config permission failure" "$err_out"
+    grep -Fq "ut_step_b()" "$err_out"
+    [[ -f "$SNAPSHOT_FILE" && -f "$LAST_LOG_FILE" ]]
+    grep -Fq "OVERALL=failed" "$SNAPSHOT_FILE"
+    grep -Fq "LAST_FAILED_STEP=step_b" "$SNAPSHOT_FILE"
+    grep -Fq "STEP|step_a|done|" "$SNAPSHOT_FILE"
+    grep -Fq "STEP|step_b|failed|" "$SNAPSHOT_FILE"
+
+    # Reload snapshot in a clean memory state and verify resume skips step_a and finishes step_b
+    snapshot_load
+    [[ "${STEP_STATUS[step_a]}" == "done" && "${STEP_STATUS[step_b]}" == "failed" ]]
+    touch "$UT_DIR/install-state-ut/allow-b"
+    run_step "step_b" "ut_step_b" "Synthetic step B" 2 3 >/dev/null
+
+    # Exercise --retries 1 recovering a transient command failure (false -> exit 1) on attempt 2
+    AUTO_RETRIES=1
+    run_step "step_c" "ut_step_c" "Synthetic step C" 3 3 >/dev/null 2>&1
+    SNAPSHOT_OVERALL="completed"
+    snapshot_save
+
+    # Verify final snapshot & trace counts (step_a ran once, step_b ran twice, step_c retried once -> ran twice)
+    [[ "$(grep -c '^step_a_ran$' "$_ut_trace")" -eq 1 ]]
+    [[ "$(grep -c '^step_b_ran$' "$_ut_trace")" -eq 2 ]]
+    [[ "$(grep -c '^step_c_ran$' "$_ut_trace")" -eq 2 ]]
+    grep -Fq "OVERALL=completed" "$SNAPSHOT_FILE"
+    grep -Fq "STEP|step_b|done|" "$SNAPSHOT_FILE"
+    grep -Fq "STEP|step_c|done|" "$SNAPSHOT_FILE"
+); then
+    pass "install.sh: completion snapshot, error diagnostics, local auto-retry, and resume"
+else
+    fail "install.sh: completion snapshot, error diagnostics, local auto-retry, and resume"
+fi
+
+# 6o. install.sh CLI: --list-steps, --status, --dry-run --only
+if (
+    export CLARITY_STATE_DIR="$UT_DIR/install-cli-ut"
+    out_list="$(TMPDIR="$UT_DIR" "$ROOT/install.sh" --list-steps)"
+    out_status="$(TMPDIR="$UT_DIR" "$ROOT/install.sh" --status)"
+    out_only="$(TMPDIR="$UT_DIR" "$ROOT/install.sh" --dry-run --user-only --only deploy_hypr --yes)"
+    grep -Fq "build_wm_plugin" <<<"$out_list" \
+        && grep -Fq "Clarity Shell 安装步骤与快照状态" <<<"$out_status" \
+        && grep -Fq "部署 Hyprland" <<<"$out_only"
+); then
+    pass "install.sh CLI: --list-steps, --status, and --dry-run --only"
+else
+    fail "install.sh CLI: --list-steps, --status, and --dry-run --only"
+fi
+
 echo
 if (( FAIL )); then
     echo "Some checks failed."

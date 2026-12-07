@@ -21,10 +21,40 @@ USER_ONLY=false
 WITH_KEYD=false
 WITH_NMCLI_SUDO=false
 AUTOSTART_HYPRLAND=true
+RESUME=false
+RETRY_FAILED=false
+RESET_STATE=false
+LIST_STEPS=false
+SHOW_STATUS=false
+FROM_STEP=""
+ONLY_STEPS=""
+AUTO_RETRIES=0
 CMD_KEY="SUPER"
 WALLPAPER=""
 MIRROR_MODE="auto"
 TS="$(date +%Y%m%d_%H%M%S)"
+
+STATE_DIR="${CLARITY_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/clarity-shell}"
+SNAPSHOT_FILE="$STATE_DIR/install-snapshot.state"
+LOG_DIR="${CLARITY_LOG_DIR:-$STATE_DIR/logs}"
+LAST_LOG_FILE="$STATE_DIR/last-error.log"
+
+declare -A STEP_STATUS=()
+declare -A STEP_TIME=()
+declare -A STEP_EXIT=()
+declare -A STEP_ERR_SUMMARY=()
+SNAPSHOT_OVERALL=""
+SNAPSHOT_UPDATED_AT=""
+SNAPSHOT_COMMIT=""
+SNAPSHOT_FINGERPRINT=""
+SNAPSHOT_LAST_FAILED=""
+SNAPSHOT_LAST_ERR_LINE=""
+SNAPSHOT_LAST_ERR_FUNC=""
+SNAPSHOT_LAST_ERR_CMD=""
+SNAPSHOT_LAST_ERR_CODE=""
+SNAPSHOT_LAST_ERR_MSG=""
+SNAPSHOT_LAST_LOG=""
+CURRENT_STEP_ID=""
 
 HYPR_MIN="0.57.0"
 QS_MIN="0.3.2"
@@ -94,6 +124,17 @@ Options:
                          network edits or Bluetooth rfkill.
   --no-autostart         Do not configure tty1 auto-login or automatic Hyprland
                          launch in shell login profiles.
+  --resume               Resume from the last completion snapshot, skipping
+                         steps already marked done.
+  --retry-failed         Resume starting at the last failed step (fails if no
+                         failed step is recorded in the snapshot).
+  --from STEP            Start execution from STEP onward (skip earlier steps).
+  --only S1,S2,...       Run only the comma-separated step ID(s) (partial retry).
+  --retries N            Automatically retry a failed step up to N times before
+                         prompting or aborting (default: 0).
+  --reset-state          Clear the saved installation snapshot before running.
+  --list-steps           List all installation step IDs with snapshot status.
+  --status               Show the current installation snapshot & last error.
   -h, --help             Show this help.
 EOF
 }
@@ -118,6 +159,20 @@ parse_args() {
             --with-keyd) WITH_KEYD=true; shift ;;
             --with-nmcli-sudo) WITH_NMCLI_SUDO=true; shift ;;
             --no-autostart) AUTOSTART_HYPRLAND=false; shift ;;
+            --resume) RESUME=true; shift ;;
+            --retry-failed) RETRY_FAILED=true; RESUME=true; shift ;;
+            --from)
+                [[ $# -ge 2 ]] || die "--from requires a step ID (try --list-steps)"
+                FROM_STEP="$2"; shift 2 ;;
+            --only)
+                [[ $# -ge 2 ]] || die "--only requires comma-separated step ID(s) (try --list-steps)"
+                ONLY_STEPS="$2"; shift 2 ;;
+            --retries)
+                [[ $# -ge 2 ]] || die "--retries requires a non-negative integer"
+                AUTO_RETRIES="$2"; shift 2 ;;
+            --reset-state) RESET_STATE=true; shift ;;
+            --list-steps) LIST_STEPS=true; shift ;;
+            --status) SHOW_STATUS=true; shift ;;
             --no-hyprbars) shift ;; # Legacy no-op: native clarity-wm.so replaced hyprbars.
             -h|--help) usage; exit 0 ;;
             *) die "Unknown option: $1 (try --help)" ;;
@@ -128,6 +183,12 @@ parse_args() {
     case "$MIRROR_MODE" in auto|cn|official) ;; *) die "--mirror must be auto, cn or official" ;; esac
     if [[ -n "$WALLPAPER" && "$WALLPAPER" != /* ]]; then
         die "--wallpaper must be an absolute path"
+    fi
+    if [[ ! "$AUTO_RETRIES" =~ ^[0-9]+$ ]]; then
+        die "--retries must be a non-negative integer (got: $AUTO_RETRIES)"
+    fi
+    if [[ -n "$FROM_STEP" && -n "$ONLY_STEPS" ]]; then
+        die "--from and --only cannot be used together"
     fi
 }
 
@@ -1417,8 +1478,10 @@ configure_gtk_decorations() {
             ' "$ini" > "$tmp"
             mv -f "$tmp" "$ini"
         else
+            local need_nl=false
+            [[ -f "$ini" && -s "$ini" ]] && need_nl=true
             {
-                [[ -f "$ini" && -s "$ini" ]] && printf '\n'
+                [[ "$need_nl" == "true" ]] && printf '\n'
                 printf '[Settings]\ngtk-decoration-layout=%s\n' "$layout"
             } >> "$ini"
         fi
@@ -1829,7 +1892,9 @@ retire_legacy_wm_and_watchdog() {
             try hyprctl plugin unload "$HOME/.local/lib/clarity-minimize.so"
         fi
         if grep -q 'hyprbars' <<<"$loaded"; then
-            local hb_so="/var/cache/hyprpm/$(id -un)/hyprland-plugins/hyprbars.so"
+            local hb_user hb_so
+            hb_user="$(id -un)"
+            hb_so="/var/cache/hyprpm/${hb_user}/hyprland-plugins/hyprbars.so"
             if [[ -f "$hb_so" ]]; then
                 log "Unloading legacy hyprbars plugin from Hyprland."
                 try hyprctl plugin unload "$hb_so"
@@ -1850,19 +1915,21 @@ resolve_live_hyprland_env() {
     fi
 
     if [[ -z "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
-        local sock
-        sock="$(ls -t "$rt"/hypr/*/.socket.sock 2>/dev/null | head -n 1 || true)"
+        local sock sig
+        sock="$(find "$rt/hypr" -mindepth 2 -maxdepth 2 -type s -name '.socket.sock' -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n 1 | cut -d' ' -f2- || true)"
         if [[ -n "$sock" && -S "$sock" ]]; then
             export XDG_RUNTIME_DIR="$rt"
-            export HYPRLAND_INSTANCE_SIGNATURE="$(basename "$(dirname "$sock")")"
+            sig="$(basename "$(dirname "$sock")")"
+            export HYPRLAND_INSTANCE_SIGNATURE="$sig"
         fi
     fi
 
     if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" && -z "${WAYLAND_DISPLAY:-}" ]]; then
-        local wd
-        wd="$(ls -t "$rt"/wayland-[0-9]* 2>/dev/null | grep -v '\.lock$' | head -n 1 || true)"
+        local wd wd_name
+        wd="$(find "$rt" -maxdepth 1 -type s -name 'wayland-[0-9]*' -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n 1 | cut -d' ' -f2- || true)"
         if [[ -n "$wd" && -S "$wd" ]]; then
-            export WAYLAND_DISPLAY="$(basename "$wd")"
+            wd_name="$(basename "$wd")"
+            export WAYLAND_DISPLAY="$wd_name"
         fi
     fi
 
@@ -1989,15 +2056,611 @@ start_shell() {
 }
 
 # ---------------------------------------------------------------------------
+# step registry, completion snapshots, diagnostics & local retry
+# ---------------------------------------------------------------------------
+# Ordered installation steps: "step_id|function_name|description"
+INSTALL_STEPS=(
+    "install_deps|step_install_deps|安装系统依赖包"
+    "check_versions|step_check_versions|检查 Hyprland/Quickshell 版本与 QML 模块"
+    "deploy_hypr|deploy_hypr|部署 Hyprland 配置、壁纸与窗口按钮"
+    "deploy_quickshell|deploy_quickshell|部署 Quickshell 配置与面板"
+    "configure_gtk|configure_gtk_decorations|配置 GTK3/GTK4 窗口装饰按钮"
+    "configure_autostart_profile|configure_hyprland_autostart|配置登录 profile 自动启动 Hyprland"
+    "deploy_apps|step_deploy_apps|安装 Clarity 原生应用与默认文件管理器"
+    "deploy_helpers|step_deploy_helpers|安装 desktop/autostart/pkg 辅助工具与 session target"
+    "configure_system_extras|step_configure_system_extras|配置实时环境、udev、keyd、sudoers、tty1 自动登录及清理旧插件"
+    "build_wm_plugin|build_wm_plugin|编译并安装 clarity-wm.so 插件"
+    "activate_services|step_activate_services|启用系统/用户服务、clarity-session.target 与重建钩子"
+    "reload_session|step_reload_session|加载 clarity-wm 插件并启动 Clarity Shell"
+)
+
+step_install_deps() {
+    if [[ "$FAMILY" == "arch" ]]; then
+        install_deps_arch
+    else
+        install_deps_fedora
+    fi
+}
+
+step_check_versions() {
+    check_versions
+    check_qml_modules
+}
+
+step_deploy_apps() {
+    deploy_clarity_term
+    deploy_clarity_monitor
+    deploy_clarity_files
+    configure_default_file_manager
+    deploy_clarity_network
+    deploy_clarity_settings
+}
+
+step_deploy_helpers() {
+    deploy_desktop_helper
+    deploy_autostart_manager
+    deploy_pkg_manager
+}
+
+step_configure_system_extras() {
+    resolve_live_hyprland_env
+    deploy_keyd
+    deploy_udev_rule
+    configure_nmcli_sudo
+    configure_tty1_autologin
+    retire_legacy_wm_and_watchdog
+}
+
+step_activate_services() {
+    enable_services
+    retire_legacy_services
+    activate_autostart_session
+    install_wm_rebuild_hooks
+}
+
+step_reload_session() {
+    resolve_live_hyprland_env
+    ensure_wm_plugin_loaded
+    start_shell
+}
+
+step_exists() {
+    local target="$1" entry sid
+    for entry in "${INSTALL_STEPS[@]}"; do
+        sid="${entry%%|*}"
+        [[ "$sid" == "$target" ]] && return 0
+    done
+    return 1
+}
+
+step_desc() {
+    local target="$1" entry sid rest
+    for entry in "${INSTALL_STEPS[@]}"; do
+        sid="${entry%%|*}"
+        if [[ "$sid" == "$target" ]]; then
+            rest="${entry#*|}"
+            printf '%s' "${rest#*|}"
+            return 0
+        fi
+    done
+    printf '%s' "$target"
+}
+
+step_is_applicable() {
+    local sid="$1"
+    case "$sid" in
+        install_deps)
+            [[ "$SKIP_DEPS" != "true" ]]
+            ;;
+        configure_system_extras|activate_services|reload_session)
+            [[ "$USER_ONLY" != "true" ]]
+            ;;
+        *)
+            return 0
+            ;;
+    esac
+}
+
+snapshot_fingerprint() {
+    printf 'user_only=%s|skip_deps=%s|cmd_key=%s|with_keyd=%s|with_nmcli_sudo=%s|autostart=%s' \
+        "$USER_ONLY" "$SKIP_DEPS" "$CMD_KEY" "$WITH_KEYD" "$WITH_NMCLI_SUDO" "$AUTOSTART_HYPRLAND"
+}
+
+repo_commit() {
+    git -C "$SCRIPT_DIR" rev-parse --short HEAD 2>/dev/null || printf 'unknown'
+}
+
+snapshot_clear_memory() {
+    STEP_STATUS=()
+    STEP_TIME=()
+    STEP_EXIT=()
+    STEP_ERR_SUMMARY=()
+    SNAPSHOT_OVERALL=""
+    SNAPSHOT_UPDATED_AT=""
+    SNAPSHOT_COMMIT=""
+    SNAPSHOT_FINGERPRINT=""
+    SNAPSHOT_LAST_FAILED=""
+    SNAPSHOT_LAST_ERR_LINE=""
+    SNAPSHOT_LAST_ERR_FUNC=""
+    SNAPSHOT_LAST_ERR_CMD=""
+    SNAPSHOT_LAST_ERR_CODE=""
+    SNAPSHOT_LAST_ERR_MSG=""
+    SNAPSHOT_LAST_LOG=""
+}
+
+snapshot_load() {
+    snapshot_clear_memory
+    [[ -f "$SNAPSHOT_FILE" ]] || return 1
+    local line key val sid st ts code msg
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ -z "$line" || "$line" == \#* ]] && continue
+        if [[ "$line" == STEP\|* ]]; then
+            IFS='|' read -r _ sid st ts code msg <<<"$line"
+            [[ -n "$sid" ]] || continue
+            STEP_STATUS["$sid"]="$st"
+            STEP_TIME["$sid"]="$ts"
+            STEP_EXIT["$sid"]="$code"
+            STEP_ERR_SUMMARY["$sid"]="$msg"
+        elif [[ "$line" == *=* ]]; then
+            key="${line%%=*}"
+            val="${line#*=}"
+            case "$key" in
+                OVERALL) SNAPSHOT_OVERALL="$val" ;;
+                UPDATED_AT) SNAPSHOT_UPDATED_AT="$val" ;;
+                COMMIT) SNAPSHOT_COMMIT="$val" ;;
+                FINGERPRINT) SNAPSHOT_FINGERPRINT="$val" ;;
+                LAST_FAILED_STEP) SNAPSHOT_LAST_FAILED="$val" ;;
+                LAST_ERROR_LINE) SNAPSHOT_LAST_ERR_LINE="$val" ;;
+                LAST_ERROR_FUNC) SNAPSHOT_LAST_ERR_FUNC="$val" ;;
+                LAST_ERROR_CMD) SNAPSHOT_LAST_ERR_CMD="$val" ;;
+                LAST_ERROR_CODE) SNAPSHOT_LAST_ERR_CODE="$val" ;;
+                LAST_ERROR_MSG) SNAPSHOT_LAST_ERR_MSG="$val" ;;
+                LAST_LOG) SNAPSHOT_LAST_LOG="$val" ;;
+            esac
+        fi
+    done < "$SNAPSHOT_FILE"
+    return 0
+}
+
+snapshot_save() {
+    [[ "$DRY_RUN" == "true" ]] && return 0
+    mkdir -p "$STATE_DIR"
+    local tmp_snap="$STATE_DIR/.install-snapshot.tmp.$$"
+    local now commit fp entry sid st ts code msg
+    now="$(date -Iseconds)"
+    commit="$(repo_commit)"
+    fp="$(snapshot_fingerprint)"
+    SNAPSHOT_UPDATED_AT="$now"
+    SNAPSHOT_COMMIT="$commit"
+    SNAPSHOT_FINGERPRINT="$fp"
+    {
+        printf '# Clarity Shell installation completion snapshot\n'
+        printf 'VERSION=1\n'
+        printf 'OVERALL=%s\n' "${SNAPSHOT_OVERALL:-in_progress}"
+        printf 'UPDATED_AT=%s\n' "$now"
+        printf 'COMMIT=%s\n' "$commit"
+        printf 'FINGERPRINT=%s\n' "$fp"
+        printf 'LAST_FAILED_STEP=%s\n' "${SNAPSHOT_LAST_FAILED:-}"
+        printf 'LAST_ERROR_LINE=%s\n' "${SNAPSHOT_LAST_ERR_LINE:-}"
+        printf 'LAST_ERROR_FUNC=%s\n' "${SNAPSHOT_LAST_ERR_FUNC:-}"
+        printf 'LAST_ERROR_CMD=%s\n' "${SNAPSHOT_LAST_ERR_CMD//$'\n'/ }"
+        printf 'LAST_ERROR_CODE=%s\n' "${SNAPSHOT_LAST_ERR_CODE:-}"
+        printf 'LAST_ERROR_MSG=%s\n' "${SNAPSHOT_LAST_ERR_MSG//$'\n'/ }"
+        printf 'LAST_LOG=%s\n' "${SNAPSHOT_LAST_LOG:-}"
+        for entry in "${INSTALL_STEPS[@]}"; do
+            sid="${entry%%|*}"
+            st="${STEP_STATUS[$sid]:-}"
+            [[ -n "$st" ]] || continue
+            ts="${STEP_TIME[$sid]:-}"
+            code="${STEP_EXIT[$sid]:-0}"
+            msg="${STEP_ERR_SUMMARY[$sid]:-}"
+            msg="${msg//|/\/}"
+            msg="${msg//$'\n'/ }"
+            printf 'STEP|%s|%s|%s|%s|%s\n' "$sid" "$st" "$ts" "$code" "$msg"
+        done
+    } > "$tmp_snap"
+    mv -f "$tmp_snap" "$SNAPSHOT_FILE"
+}
+
+snapshot_reset() {
+    snapshot_clear_memory
+    if [[ "$DRY_RUN" == "true" ]]; then
+        log "[dry-run] Would clear snapshot: $SNAPSHOT_FILE"
+        return 0
+    fi
+    rm -f "$SNAPSHOT_FILE"
+}
+
+format_resume_cmd() {
+    local mode="${1:-resume}" step_arg="${2:-}"
+    local cmd="./install.sh"
+    [[ "$USER_ONLY" == "true" ]] && cmd+=" --user-only"
+    [[ "$SKIP_DEPS" == "true" && "$USER_ONLY" != "true" ]] && cmd+=" --skip-deps"
+    [[ "$SKIP_VERSION_CHECK" == "true" ]] && cmd+=" --skip-version-check"
+    [[ "$CMD_KEY" != "SUPER" ]] && cmd+=" --cmd-key $CMD_KEY"
+    [[ "$MIRROR_MODE" != "auto" ]] && cmd+=" --mirror $MIRROR_MODE"
+    [[ -n "$WALLPAPER" ]] && cmd+=" --wallpaper $(printf '%q' "$WALLPAPER")"
+    [[ "$WITH_KEYD" == "true" ]] && cmd+=" --with-keyd"
+    [[ "$WITH_NMCLI_SUDO" == "true" ]] && cmd+=" --with-nmcli-sudo"
+    [[ "$AUTOSTART_HYPRLAND" == "false" ]] && cmd+=" --no-autostart"
+    case "$mode" in
+        resume) cmd+=" --resume" ;;
+        only) cmd+=" --only $step_arg" ;;
+        from) cmd+=" --from $step_arg" ;;
+    esac
+    printf '%s' "$cmd"
+}
+
+print_steps_status() {
+    local has_snap=false
+    if snapshot_load; then
+        has_snap=true
+    fi
+    printf '\nClarity Shell 安装步骤与快照状态:\n'
+    if [[ "$has_snap" == "true" ]]; then
+        printf '  快照文件: %s\n' "$SNAPSHOT_FILE"
+        printf '  总体状态: %s  (更新时间: %s, Commit: %s)\n' \
+            "${SNAPSHOT_OVERALL:-unknown}" "${SNAPSHOT_UPDATED_AT:-unknown}" "${SNAPSHOT_COMMIT:-unknown}"
+    else
+        printf '  快照文件: (暂无记录 — %s)\n' "$SNAPSHOT_FILE"
+    fi
+    printf '\n'
+    local idx=0 entry sid rest desc st badge ts
+    for entry in "${INSTALL_STEPS[@]}"; do
+        idx=$((idx + 1))
+        sid="${entry%%|*}"
+        rest="${entry#*|}"
+        desc="${rest#*|}"
+        st="${STEP_STATUS[$sid]:-pending}"
+        ts="${STEP_TIME[$sid]:-}"
+        case "$st" in
+            done)    badge=$'\033[1;32m[DONE   ]\033[0m' ;;
+            failed)  badge=$'\033[1;31m[FAILED ]\033[0m' ;;
+            skipped) badge=$'\033[1;33m[SKIPPED]\033[0m' ;;
+            *)       badge=$'\033[0;90m[PENDING]\033[0m' ;;
+        esac
+        printf '  %2d. %s %-28s %s%s\n' \
+            "$idx" "$badge" "$sid" "$desc" "${ts:+ ($ts)}"
+    done
+    if [[ -n "$SNAPSHOT_LAST_FAILED" ]]; then
+        printf '\n最近一次失败详情:\n'
+        printf '  失败步骤: %s (%s)\n' "$SNAPSHOT_LAST_FAILED" "$(step_desc "$SNAPSHOT_LAST_FAILED")"
+        [[ -n "$SNAPSHOT_LAST_ERR_CODE" ]] && printf '  退出码:   %s\n' "$SNAPSHOT_LAST_ERR_CODE"
+        [[ -n "$SNAPSHOT_LAST_ERR_FUNC" ]] && printf '  位置:     %s() 第 %s 行\n' "$SNAPSHOT_LAST_ERR_FUNC" "${SNAPSHOT_LAST_ERR_LINE:-?}"
+        [[ -n "$SNAPSHOT_LAST_ERR_CMD" ]] && printf '  命令:     %s\n' "$SNAPSHOT_LAST_ERR_CMD"
+        [[ -n "$SNAPSHOT_LAST_ERR_MSG" ]] && printf '  原因:     %s\n' "$SNAPSHOT_LAST_ERR_MSG"
+        [[ -n "$SNAPSHOT_LAST_LOG" ]] && printf '  日志:     %s\n' "$SNAPSHOT_LAST_LOG"
+        printf '\n快速恢复命令:\n'
+        printf '  继续未完成部分: %s\n' "$(format_resume_cmd resume)"
+        printf '  仅重试失败步骤: %s\n' "$(format_resume_cmd only "$SNAPSHOT_LAST_FAILED")"
+    fi
+    printf '\n'
+}
+
+print_step_error_report() {
+    local sid="$1" desc="$2" rc="$3" func="$4" line="$5" cmd="$6" msg="$7" step_log="$8"
+    {
+        printf '\n\033[1;31m========================================================================\033[0m\n'
+        printf '\033[1;31m[Clarity] 步骤执行失败: %s (%s)\033[0m\n' "$sid" "$desc"
+        printf '  退出码: %s\n' "$rc"
+        if [[ -n "$func" || -n "$line" ]]; then
+            printf '  位置:   %s() 第 %s 行\n' "${func:-main}" "${line:-?}"
+        fi
+        if [[ -n "$cmd" && "$cmd" != "die" ]]; then
+            printf '  命令:   %s\n' "$cmd"
+        fi
+        if [[ -n "$msg" ]]; then
+            printf '  原因:   %s\n' "$msg"
+        fi
+        if [[ -n "$step_log" && -f "$step_log" ]]; then
+            printf '  日志:   %s\n' "$step_log"
+        fi
+        if [[ "$DRY_RUN" != "true" ]]; then
+            printf '  快照:   %s\n' "$SNAPSHOT_FILE"
+        fi
+        if [[ -n "$step_log" && -s "$step_log" ]]; then
+            printf '\033[1;33m--- 错误输出摘要 (最后 10 行) ---\033[0m\n'
+            grep -v '^[[:space:]]*$' "$step_log" | tail -n 10 | sed 's/^/  | /' || true
+        fi
+        printf '\033[1;31m========================================================================\033[0m\n'
+    } >&2
+}
+
+execute_step_attempt() {
+    local sid="$1" fn="$2" step_log="$3" meta_file="$4" env_file="$5"
+    rm -f "$meta_file" "$env_file"
+
+    if [[ "$DRY_RUN" == "true" ]]; then
+        "$fn"
+        return $?
+    fi
+
+    mkdir -p "$LOG_DIR"
+    local rc=0
+    set +e
+    (
+        set -Eeuo pipefail
+        _step_meta="$meta_file"
+        # shellcheck disable=SC2329 # invoked indirectly via die() and ERR trap
+        _step_write_meta() {
+            local code="$1" ln="$2" fn_name="$3" cmd_str="$4" err_msg="${5:-}"
+            [[ -f "$_step_meta" ]] && return 0
+            {
+                printf 'CODE=%s\n' "$code"
+                printf 'LINE=%s\n' "$ln"
+                printf 'FUNC=%s\n' "$fn_name"
+                printf 'CMD=%s\n' "${cmd_str//$'\n'/ }"
+                printf 'MSG=%s\n' "${err_msg//$'\n'/ }"
+            } > "$_step_meta"
+        }
+        # shellcheck disable=SC2329 # shadows outer die() for dynamic "$fn" calls
+        die() {
+            local err_msg="$*"
+            local caller_fn="${FUNCNAME[1]:-main}"
+            local caller_ln="${BASH_LINENO[0]:-0}"
+            _step_write_meta 1 "$caller_ln" "$caller_fn" "die" "$err_msg"
+            printf '\033[1;31m[Clarity]\033[0m %s\n' "$err_msg" >&2
+            exit 1
+        }
+        # shellcheck disable=SC2329 # invoked indirectly via ERR trap below
+        _step_on_err() {
+            local err_rc=$?
+            local ln="${1:-0}" fn_name="${2:-main}" cmd_str="${3:-unknown}"
+            _step_write_meta "$err_rc" "$ln" "$fn_name" "$cmd_str" ""
+        }
+        trap '_step_on_err "$LINENO" "${FUNCNAME[0]:-main}" "$BASH_COMMAND"' ERR
+
+        "$fn"
+
+        {
+            local _v
+            for _v in XDG_RUNTIME_DIR HYPRLAND_INSTANCE_SIGNATURE WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE CN_MIRROR; do
+                if [[ -n "${!_v:-}" ]]; then
+                    printf 'export %s=%q\n' "$_v" "${!_v}"
+                fi
+            done
+        } > "$env_file"
+    ) 2>&1 | tee "$step_log"
+    rc="${PIPESTATUS[0]}"
+    set -e
+
+    if [[ "$rc" -eq 0 && -f "$env_file" ]]; then
+        # shellcheck disable=SC1090
+        source "$env_file"
+    fi
+    return "$rc"
+}
+
+run_step() {
+    local sid="$1" fn="$2" desc="$3" step_idx="$4" step_total="$5"
+    CURRENT_STEP_ID="$sid"
+
+    local step_log="$LOG_DIR/step-${sid}.log"
+    local meta_file="$TMP_DIR/step-${sid}.meta"
+    local env_file="$TMP_DIR/step-${sid}.env"
+    local attempt=0 rc=0
+    local err_code err_line err_func err_cmd err_msg line_kv k v now
+
+    while true; do
+        attempt=$((attempt + 1))
+        if [[ "$attempt" -eq 1 ]]; then
+            log "[$step_idx/$step_total] 开始步骤: $sid — $desc"
+        else
+            log "[$step_idx/$step_total] 重试步骤 (第 $attempt 次): $sid — $desc"
+        fi
+
+        if execute_step_attempt "$sid" "$fn" "$step_log" "$meta_file" "$env_file"; then
+            now="$(date -Iseconds)"
+            STEP_STATUS["$sid"]="done"
+            STEP_TIME["$sid"]="$now"
+            STEP_EXIT["$sid"]="0"
+            STEP_ERR_SUMMARY["$sid"]=""
+            if [[ "$SNAPSHOT_LAST_FAILED" == "$sid" ]]; then
+                SNAPSHOT_LAST_FAILED=""
+                SNAPSHOT_LAST_ERR_LINE=""
+                SNAPSHOT_LAST_ERR_FUNC=""
+                SNAPSHOT_LAST_ERR_CMD=""
+                SNAPSHOT_LAST_ERR_CODE=""
+                SNAPSHOT_LAST_ERR_MSG=""
+                SNAPSHOT_LAST_LOG=""
+            fi
+            snapshot_save
+            log "[$step_idx/$step_total] 完成步骤: $sid"
+            CURRENT_STEP_ID=""
+            return 0
+        else
+            rc=$?
+        fi
+
+        err_code="$rc"
+        err_line=""
+        err_func="$fn"
+        err_cmd=""
+        err_msg=""
+        if [[ -f "$meta_file" ]]; then
+            while IFS= read -r line_kv || [[ -n "$line_kv" ]]; do
+                k="${line_kv%%=*}"
+                v="${line_kv#*=}"
+                case "$k" in
+                    CODE) err_code="$v" ;;
+                    LINE) err_line="$v" ;;
+                    FUNC) err_func="$v" ;;
+                    CMD)  err_cmd="$v" ;;
+                    MSG)  err_msg="$v" ;;
+                esac
+            done < "$meta_file"
+        fi
+        if [[ -z "$err_msg" && -f "$step_log" ]]; then
+            err_msg="$(grep -v '^[[:space:]]*$' "$step_log" | tail -n 1 || true)"
+        fi
+        if [[ "$DRY_RUN" != "true" && -f "$step_log" ]]; then
+            cp -f "$step_log" "$LAST_LOG_FILE" 2>/dev/null || true
+        fi
+
+        now="$(date -Iseconds)"
+        SNAPSHOT_OVERALL="failed"
+        STEP_STATUS["$sid"]="failed"
+        STEP_TIME["$sid"]="$now"
+        STEP_EXIT["$sid"]="$err_code"
+        STEP_ERR_SUMMARY["$sid"]="${err_msg:-exit $err_code}"
+        SNAPSHOT_LAST_FAILED="$sid"
+        SNAPSHOT_LAST_ERR_LINE="$err_line"
+        SNAPSHOT_LAST_ERR_FUNC="$err_func"
+        SNAPSHOT_LAST_ERR_CMD="$err_cmd"
+        SNAPSHOT_LAST_ERR_CODE="$err_code"
+        SNAPSHOT_LAST_ERR_MSG="$err_msg"
+        SNAPSHOT_LAST_LOG="$step_log"
+        snapshot_save
+
+        print_step_error_report "$sid" "$desc" "$err_code" "$err_func" "$err_line" "$err_cmd" "$err_msg" "$step_log"
+
+        # Automatic retries if requested via --retries N
+        if (( attempt <= AUTO_RETRIES )); then
+            warn "将在 2 秒后自动重试步骤 '$sid' ($attempt/$AUTO_RETRIES)..."
+            sleep 2
+            continue
+        fi
+
+        # Interactive local retry prompt when running attached to a TTY
+        if [[ -t 0 && "$ASSUME_YES" != "true" && "$DRY_RUN" != "true" ]]; then
+            local choice=""
+            printf '局部处理操作: [r] 重试当前步骤  [s] 跳过并继续  [q] 退出并保留快照 (默认 r): ' >&2
+            read -r choice || choice="q"
+            case "${choice:-r}" in
+                r|R)
+                    continue
+                    ;;
+                s|S)
+                    warn "已跳过失败步骤 '$sid'（快照中标记为 skipped）。"
+                    STEP_STATUS["$sid"]="skipped"
+                    STEP_TIME["$sid"]="$(date -Iseconds)"
+                    SNAPSHOT_OVERALL="in_progress"
+                    snapshot_save
+                    CURRENT_STEP_ID=""
+                    return 0
+                    ;;
+                *)
+                    printf '\n已保留完成快照。修复问题后可执行:\n' >&2
+                    printf '  继续未完成部分: %s\n' "$(format_resume_cmd resume)" >&2
+                    printf '  仅重试当前步骤: %s\n' "$(format_resume_cmd only "$sid")" >&2
+                    printf '  查看快照状态:   ./install.sh --status\n\n' >&2
+                    CURRENT_STEP_ID=""
+                    return "$err_code"
+                    ;;
+            esac
+        fi
+
+        printf '\n已保留完成快照。修复问题后可执行:\n' >&2
+        printf '  继续未完成部分: %s\n' "$(format_resume_cmd resume)" >&2
+        printf '  仅重试当前步骤: %s\n' "$(format_resume_cmd only "$sid")" >&2
+        printf '  查看快照状态:   ./install.sh --status\n\n' >&2
+        CURRENT_STEP_ID=""
+        return "$err_code"
+    done
+}
+
+on_interrupt() {
+    printf '\n' >&2
+    warn "安装被中断${CURRENT_STEP_ID:+ (当前步骤: $CURRENT_STEP_ID)}，已完成步骤的快照已保留。"
+    if [[ "$DRY_RUN" != "true" ]]; then
+        SNAPSHOT_OVERALL="interrupted"
+        snapshot_save
+        printf '下次可运行以下命令从中断处快速继续:\n  %s\n' "$(format_resume_cmd resume)" >&2
+    fi
+    exit 130
+}
+
+# ---------------------------------------------------------------------------
 # main
 # ---------------------------------------------------------------------------
 main() {
     parse_args "$@"
+
+    if [[ "$LIST_STEPS" == "true" || "$SHOW_STATUS" == "true" ]]; then
+        print_steps_status
+        exit 0
+    fi
+
     [[ "${EUID}" -ne 0 ]] || die "Run this script as your desktop user, not with sudo. It calls sudo where needed."
+
+    # Validate --from / --only step IDs upfront before doing any work
+    local -A only_map=()
+    if [[ -n "$FROM_STEP" ]]; then
+        step_exists "$FROM_STEP" || die "Unknown step for --from: '$FROM_STEP' (run ./install.sh --list-steps)"
+    fi
+    if [[ -n "$ONLY_STEPS" ]]; then
+        local _old_ifs="$IFS" _s
+        IFS=','
+        read -r -a _only_arr <<<"$ONLY_STEPS"
+        IFS="$_old_ifs"
+        for _s in "${_only_arr[@]}"; do
+            [[ -n "$_s" ]] || continue
+            step_exists "$_s" || die "Unknown step for --only: '$_s' (run ./install.sh --list-steps)"
+            only_map["$_s"]=1
+        done
+        [[ "${#only_map[@]}" -gt 0 ]] || die "--only requires at least one valid step ID"
+    fi
 
     if [[ "$USER_ONLY" == "true" ]]; then
         [[ "$WITH_KEYD" == "true" ]] && warn "--user-only ignores --with-keyd (root changes are skipped)."
         [[ "$WITH_NMCLI_SUDO" == "true" ]] && warn "--user-only ignores --with-nmcli-sudo (root changes are skipped)."
+    fi
+
+    # Snapshot / resume initialization
+    local has_prev_snap=false
+    if [[ "$RESET_STATE" == "true" ]]; then
+        log "已清除旧的安装快照 (--reset-state)。"
+        snapshot_reset
+    elif snapshot_load; then
+        has_prev_snap=true
+    fi
+
+    if [[ "$RETRY_FAILED" == "true" ]]; then
+        if [[ "$has_prev_snap" != "true" || -z "$SNAPSHOT_LAST_FAILED" ]]; then
+            die "未在快照中找到失败步骤 (--retry-failed)。可运行 ./install.sh --status 查看状态。"
+        fi
+        log "将从上次失败步骤 '$SNAPSHOT_LAST_FAILED' 开始继续恢复..."
+    elif [[ "$RESUME" == "true" ]]; then
+        if [[ "$has_prev_snap" == "true" ]]; then
+            local cur_fp
+            cur_fp="$(snapshot_fingerprint)"
+            if [[ -n "$SNAPSHOT_FINGERPRINT" && "$SNAPSHOT_FINGERPRINT" != "$cur_fp" ]]; then
+                warn "当前安装参数与快照记录不一致，仍按 --resume 跳过已标记 done 的步骤（如需重跑全部步骤请加 --reset-state）。"
+            fi
+            log "已加载完成快照 ($SNAPSHOT_FILE)，将跳过已完成的步骤。"
+        else
+            warn "未找到历史快照，将从头开始执行并记录新快照。"
+        fi
+    elif [[ -z "$ONLY_STEPS" && -z "$FROM_STEP" && "$has_prev_snap" == "true" && "$SNAPSHOT_OVERALL" != "completed" ]]; then
+        # Incomplete snapshot detected from a previous failed/interrupted run
+        local done_cnt=0 total_app=0 _e _sid
+        for _e in "${INSTALL_STEPS[@]}"; do
+            _sid="${_e%%|*}"
+            step_is_applicable "$_sid" || continue
+            total_app=$((total_app + 1))
+            [[ "${STEP_STATUS[$_sid]:-}" == "done" ]] && done_cnt=$((done_cnt + 1))
+        done
+        if (( done_cnt > 0 )); then
+            warn "检测到上次未完成的安装快照（已完成 ${done_cnt}/${total_app} 步${SNAPSHOT_LAST_FAILED:+，失败于: $SNAPSHOT_LAST_FAILED}）。"
+            if [[ -t 0 && "$ASSUME_YES" != "true" && "$DRY_RUN" != "true" ]]; then
+                local resume_ans=""
+                printf '是否从快照继续（跳过已完成步骤）? [Y/n] '
+                read -r resume_ans
+                if [[ -z "$resume_ans" || "$resume_ans" =~ ^[Yy]$ ]]; then
+                    RESUME=true
+                else
+                    snapshot_reset
+                fi
+            else
+                warn "当前为非交互模式，默认全量执行；如需跳过已完成步骤请加上 --resume。"
+                snapshot_reset
+            fi
+        else
+            snapshot_reset
+        fi
+    elif [[ -z "$ONLY_STEPS" && -z "$FROM_STEP" ]]; then
+        # Starting a fresh full run after a previously completed snapshot
+        snapshot_reset
     fi
 
     detect_distro
@@ -2017,49 +2680,78 @@ main() {
         [[ "$answer" =~ ^[Yy]$ ]] || { log "Cancelled."; exit 0; }
     fi
 
-    if [[ "$SKIP_DEPS" != "true" ]]; then
-        if [[ "$FAMILY" == "arch" ]]; then install_deps_arch; else install_deps_fedora; fi
+    # Build the concrete execution plan for this run
+    local -a plan_entries=()
+    local reached_from=false
+    [[ -z "$FROM_STEP" ]] && reached_from=true
+    local entry sid fn desc
+    for entry in "${INSTALL_STEPS[@]}"; do
+        sid="${entry%%|*}"
+        if [[ -n "$ONLY_STEPS" ]]; then
+            [[ -n "${only_map[$sid]:-}" ]] || continue
+        else
+            if [[ "$reached_from" != "true" ]]; then
+                if [[ "$sid" == "$FROM_STEP" ]]; then
+                    reached_from=true
+                else
+                    continue
+                fi
+            fi
+            step_is_applicable "$sid" || continue
+        fi
+        plan_entries+=("$entry")
+    done
+
+    local total_steps="${#plan_entries[@]}"
+    [[ "$total_steps" -gt 0 ]] || die "No applicable steps selected."
+
+    trap on_interrupt INT TERM
+    SNAPSHOT_OVERALL="in_progress"
+    snapshot_save
+
+    local step_idx=0 skipped_done=0 executed_cnt=0 rest
+    for entry in "${plan_entries[@]}"; do
+        step_idx=$((step_idx + 1))
+        sid="${entry%%|*}"
+        rest="${entry#*|}"
+        fn="${rest%%|*}"
+        desc="${rest#*|}"
+
+        if [[ "$RESUME" == "true" && -z "$ONLY_STEPS" && "${STEP_STATUS[$sid]:-}" == "done" ]]; then
+            log "[$step_idx/$total_steps] 跳过已完成步骤 (来自快照): $sid — $desc"
+            skipped_done=$((skipped_done + 1))
+            continue
+        fi
+
+        executed_cnt=$((executed_cnt + 1))
+        if ! run_step "$sid" "$fn" "$desc" "$step_idx" "$total_steps"; then
+            exit $?
+        fi
+    done
+
+    trap - INT TERM
+
+    # Mark snapshot completed if no step remains failed
+    local has_any_failed=false
+    for entry in "${INSTALL_STEPS[@]}"; do
+        sid="${entry%%|*}"
+        if [[ "${STEP_STATUS[$sid]:-}" == "failed" ]]; then
+            has_any_failed=true
+            break
+        fi
+    done
+    if [[ "$has_any_failed" == "false" ]]; then
+        SNAPSHOT_OVERALL="completed"
+        SNAPSHOT_LAST_FAILED=""
     fi
+    snapshot_save
 
-    check_versions
-    check_qml_modules
-
-    deploy_hypr
-    deploy_quickshell
-    configure_gtk_decorations
-    configure_hyprland_autostart
-    deploy_clarity_term
-    deploy_clarity_monitor
-    deploy_clarity_files
-    configure_default_file_manager
-    deploy_clarity_network
-    deploy_desktop_helper
-    deploy_clarity_settings
-    deploy_autostart_manager
-    deploy_pkg_manager
-    if [[ "$USER_ONLY" != "true" ]]; then
-        resolve_live_hyprland_env
-        deploy_keyd
-        deploy_udev_rule
-        configure_nmcli_sudo
-        configure_tty1_autologin
-        retire_legacy_wm_and_watchdog
-    fi
-
-    build_wm_plugin
-    if [[ "$USER_ONLY" != "true" ]]; then
-        enable_services
-        retire_legacy_services
-        activate_autostart_session
-        install_wm_rebuild_hooks
-        ensure_wm_plugin_loaded
-        start_shell
-    else
+    if [[ "$USER_ONLY" == "true" && -z "$ONLY_STEPS" ]]; then
         log "User-only mode: services, udev, keyd, rebuild hooks and shell start skipped."
         warn "If Clarity Shell is currently running, restart it to load the newly deployed QML tree."
     fi
 
-    log "Done."
+    log "Done. (本次执行 ${executed_cnt} 步，跳过快照已完成 ${skipped_done} 步)"
     cat <<EOF
 
 Next steps:
@@ -2072,6 +2764,7 @@ Next steps:
     toggling Bluetooth fails in your session.
   - Fedora: Hyprland and Quickshell come from the pm4rcin/Hyprland COPR.
   - keyd is optional and Arch-only: rerun with --with-keyd.
+  - Check installation snapshot anytime with: ./install.sh --status
 
 Verify with:
   qs -c clarity-shell ipc call core ping     # should print pong
