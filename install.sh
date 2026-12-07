@@ -20,6 +20,7 @@ SKIP_VERSION_CHECK=false
 USER_ONLY=false
 WITH_KEYD=false
 WITH_NMCLI_SUDO=false
+AUTOSTART_HYPRLAND=true
 CMD_KEY="SUPER"
 WALLPAPER=""
 MIRROR_MODE="auto"
@@ -91,6 +92,8 @@ Options:
   --with-nmcli-sudo      Allow the current user to run nmcli/rfkill as root with
                          NOPASSWD sudo as a fallback when Polkit/uaccess denies
                          network edits or Bluetooth rfkill.
+  --no-autostart         Do not configure tty1 auto-login or automatic Hyprland
+                         launch in shell login profiles.
   -h, --help             Show this help.
 EOF
 }
@@ -114,6 +117,7 @@ parse_args() {
                 WALLPAPER="$2"; shift 2 ;;
             --with-keyd) WITH_KEYD=true; shift ;;
             --with-nmcli-sudo) WITH_NMCLI_SUDO=true; shift ;;
+            --no-autostart) AUTOSTART_HYPRLAND=false; shift ;;
             --no-hyprbars) shift ;; # Legacy no-op: native clarity-wm.so replaced hyprbars.
             -h|--help) usage; exit 0 ;;
             *) die "Unknown option: $1 (try --help)" ;;
@@ -1173,6 +1177,147 @@ configure_gtk_decorations() {
     done
 }
 
+upsert_profile_autostart() {
+    # Prepend an idempotent Clarity Shell Hyprland tty1 autostart block at the
+    # top of a login profile file (before any `. ~/.bashrc` that might exec an
+    # interactive subshell like fish).
+    local target="$1" block="$2"
+    local start_mark="# >>> Clarity Shell Hyprland autostart >>>"
+    local end_mark="# <<< Clarity Shell Hyprland autostart <<<"
+
+    if [[ "$DRY_RUN" == "true" ]]; then
+        printf '  [dry-run] update Hyprland tty1 autostart block in %s\n' "$target"
+        return 0
+    fi
+
+    mkdir -p "$(dirname "$target")"
+    local existing="" tmp="$TMP_DIR/profile-autostart.$$"
+    if [[ -f "$target" ]]; then
+        existing="$(awk -v s="$start_mark" -v e="$end_mark" '
+            $0 == s { skip = 1; next }
+            $0 == e { skip = 0; next }
+            !skip { print }
+        ' "$target")"
+        # Trim leading blank lines left behind by a previous block.
+        existing="$(printf '%s\n' "$existing" | awk 'NF { found = 1 } found { print }')"
+    fi
+
+    {
+        printf '%s\n' "$block"
+        if [[ -n "$existing" ]]; then
+            printf '\n%s\n' "$existing"
+        fi
+    } > "$tmp"
+    mv -f "$tmp" "$target"
+}
+
+configure_hyprland_autostart() {
+    [[ "$AUTOSTART_HYPRLAND" == "true" ]] || return 0
+    local home_dir="${CLARITY_PROFILE_HOME:-$HOME}"
+    local login_shell="${CLARITY_LOGIN_SHELL:-}"
+    if [[ -z "$login_shell" ]] && command -v getent >/dev/null 2>&1; then
+        login_shell="$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f7 || true)"
+    fi
+    [[ -n "$login_shell" ]] || login_shell="${SHELL:-/bin/bash}"
+
+    local posix_block
+    posix_block="$(cat <<'EOF'
+# >>> Clarity Shell Hyprland autostart >>>
+if [ -z "${WAYLAND_DISPLAY:-}" ] && [ -z "${DISPLAY:-}" ] && [ -z "${SSH_CONNECTION:-}" ] && [ "${XDG_VTNR:-}" = "1" ]; then
+    export PATH="$HOME/.local/bin:$PATH"
+    if command -v start-hyprland >/dev/null 2>&1; then
+        exec start-hyprland
+    elif command -v Hyprland >/dev/null 2>&1; then
+        exec Hyprland
+    fi
+fi
+# <<< Clarity Shell Hyprland autostart <<<
+EOF
+)"
+
+    log "Configuring tty1 automatic Hyprland launch in login profile"
+    upsert_profile_autostart "$home_dir/.bash_profile" "$posix_block"
+
+    if [[ "$login_shell" == */zsh || -f "$home_dir/.zprofile" ]]; then
+        upsert_profile_autostart "$home_dir/.zprofile" "$posix_block"
+    fi
+
+    if [[ "$login_shell" == */fish ]]; then
+        local fish_block
+        fish_block="$(cat <<'EOF'
+# >>> Clarity Shell Hyprland autostart >>>
+if status is-login; and test -z "$WAYLAND_DISPLAY" -a -z "$DISPLAY" -a -z "$SSH_CONNECTION" -a "$XDG_VTNR" = "1"
+    fish_add_path -p "$HOME/.local/bin"
+    if type -q start-hyprland
+        exec start-hyprland
+    else if type -q Hyprland
+        exec Hyprland
+    end
+end
+# <<< Clarity Shell Hyprland autostart <<<
+EOF
+)"
+        upsert_profile_autostart "$home_dir/.config/fish/config.fish" "$fish_block"
+    fi
+}
+
+configure_tty1_autologin() {
+    [[ "$AUTOSTART_HYPRLAND" == "true" ]] || return 0
+    local dropin_dir="${CLARITY_AUTOLOGIN_DIR:-/etc/systemd/system/getty@tty1.service.d}"
+    local dropin_file="$dropin_dir/clarity-autologin.conf"
+    local user="${CLARITY_AUTOLOGIN_USER:-$(id -un)}"
+    local agetty_bin=""
+
+    # Skip when a display manager is already enabled so tty1 does not conflict.
+    if [[ -z "${CLARITY_AUTOLOGIN_DIR:-}" ]] && command -v systemctl >/dev/null 2>&1; then
+        local dm
+        for dm in sddm.service gdm.service lightdm.service greetd.service ly.service lxdm.service xdm.service; do
+            if systemctl is-enabled "$dm" >/dev/null 2>&1; then
+                log "Display manager $dm is enabled; skipping getty@tty1 autologin (tty1 profile launch is still configured)."
+                return 0
+            fi
+        done
+    fi
+
+    agetty_bin="$(command -v agetty 2>/dev/null || true)"
+    if [[ -z "$agetty_bin" ]]; then
+        local p
+        for p in /usr/sbin/agetty /usr/bin/agetty /sbin/agetty; do
+            [[ -x "$p" ]] && { agetty_bin="$p"; break; }
+        done
+    fi
+    [[ -n "$agetty_bin" ]] || agetty_bin="/usr/sbin/agetty"
+
+    log "Configuring getty@tty1 autologin for $user (protected by Clarity Boot LockScreen)"
+    if [[ "$DRY_RUN" == "true" ]]; then
+        printf '  [dry-run] write %s (agetty=%s, user=%s)\n' "$dropin_file" "$agetty_bin" "$user"
+        return 0
+    fi
+
+    local tmp="$TMP_DIR/clarity-autologin.conf"
+    cat > "$tmp" <<EOF
+# Managed by Clarity Shell install.sh
+# Auto-login on tty1 so boot lands directly in Hyprland with Clarity Shell's
+# frame-1 WlSessionLock PAM LockScreen gate (CLARITY_LOCK_ON_START=1).
+[Service]
+ExecStart=
+ExecStart=-${agetty_bin} --noreset --noclear --autologin ${user} - \${TERM}
+EOF
+
+    if [[ -n "${CLARITY_AUTOLOGIN_DIR:-}" ]]; then
+        mkdir -p "$dropin_dir"
+        install -m 644 "$tmp" "$dropin_file"
+    else
+        as_root mkdir -p "$dropin_dir"
+        as_root install -m 644 "$tmp" "$dropin_file"
+        if command -v systemctl >/dev/null 2>&1; then
+            try_root systemctl daemon-reload
+            try_root systemctl enable getty@tty1.service
+        fi
+    fi
+    rm -f "$tmp"
+}
+
 deploy_keyd() {
     [[ "$WITH_KEYD" == "true" ]] || return 0
     [[ "$FAMILY" == "fedora" ]] && { warn "Skipping keyd on Fedora (not packaged)."; return 0; }
@@ -1578,6 +1723,7 @@ main() {
     deploy_hypr
     deploy_quickshell
     configure_gtk_decorations
+    configure_hyprland_autostart
     deploy_clarity_term
     deploy_clarity_monitor
     deploy_clarity_files
@@ -1586,6 +1732,7 @@ main() {
         deploy_keyd
         deploy_udev_rule
         configure_nmcli_sudo
+        configure_tty1_autologin
         retire_legacy_wm_and_watchdog
     fi
 

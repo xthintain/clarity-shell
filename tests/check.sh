@@ -360,6 +360,51 @@ else
     fail "configure_gtk_decorations: initializes missing gtk-3.0 and gtk-4.0 settings.ini"
 fi
 
+# 6g. configure_hyprland_autostart: prepends before .bashrc and stays idempotent
+mkdir -p "$UT_DIR/home-bash"
+cat > "$UT_DIR/home-bash/.bash_profile" <<'EOF'
+if [ -f ~/.bashrc ]; then
+    . ~/.bashrc
+fi
+EOF
+if (
+    export CLARITY_PROFILE_HOME="$UT_DIR/home-bash"
+    export CLARITY_LOGIN_SHELL="/bin/bash"
+    # shellcheck disable=SC1091
+    source "$ROOT/install.sh"
+    configure_hyprland_autostart >/dev/null 2>&1
+    configure_hyprland_autostart >/dev/null 2>&1
+    start_count="$(grep -Fxc '# >>> Clarity Shell Hyprland autostart >>>' "$UT_DIR/home-bash/.bash_profile")"
+    first_line="$(sed -n '1p' "$UT_DIR/home-bash/.bash_profile")"
+    [[ "$start_count" -eq 1 ]] \
+        && [[ "$first_line" == '# >>> Clarity Shell Hyprland autostart >>>' ]] \
+        && grep -Fq 'exec start-hyprland' "$UT_DIR/home-bash/.bash_profile" \
+        && grep -Fq '. ~/.bashrc' "$UT_DIR/home-bash/.bash_profile" \
+        && bash -n "$UT_DIR/home-bash/.bash_profile"
+); then
+    pass "configure_hyprland_autostart: prepends idempotently before .bashrc"
+else
+    fail "configure_hyprland_autostart: prepends idempotently before .bashrc"
+fi
+
+# 6h. configure_tty1_autologin: writes valid systemd drop-in with literal ${TERM}
+if (
+    export CLARITY_AUTOLOGIN_DIR="$UT_DIR/getty-dropin"
+    export CLARITY_AUTOLOGIN_USER="alice"
+    # shellcheck disable=SC1091
+    source "$ROOT/install.sh"
+    configure_tty1_autologin >/dev/null 2>&1
+    f="$UT_DIR/getty-dropin/clarity-autologin.conf"
+    # shellcheck disable=SC2016
+    [[ -f "$f" ]] \
+        && grep -Fxq 'ExecStart=' "$f" \
+        && grep -Fq -- '--autologin alice - ${TERM}' "$f"
+); then
+    pass "configure_tty1_autologin: writes systemd drop-in with --autologin and literal \${TERM}"
+else
+    fail "configure_tty1_autologin: writes systemd drop-in with --autologin and literal \${TERM}"
+fi
+
 echo
 if (( FAIL )); then
     echo "Some checks failed."
