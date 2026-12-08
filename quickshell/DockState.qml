@@ -194,6 +194,45 @@ Item {
         return null;
     }
 
+    function _buildMatchList(rawMatch, appId, cmd) {
+        var out = [];
+        var seen = {};
+        function addTok(tok) {
+            var s = String(tok || "").trim();
+            if (s === "")
+                return;
+            var low = s.toLowerCase();
+            if (seen[low])
+                return;
+            seen[low] = true;
+            out.push(s);
+        }
+        if (rawMatch && rawMatch.length) {
+            for (var i = 0; i < rawMatch.length; i++)
+                addTok(rawMatch[i]);
+        }
+        var idStr = String(appId || "").trim();
+        addTok(idStr);
+        if (idStr.toLowerCase().indexOf("clarity-app-") === 0)
+            addTok(idStr.slice(12));
+        if (idStr !== "") {
+            var entry = root._desktopEntryFor(idStr);
+            if (entry) {
+                addTok(entry.startupClass);
+                addTok(entry.id);
+            }
+        }
+        var cmdFirst = String(cmd || "").trim().split(/\s+/)[0] || "";
+        if (cmdFirst !== "") {
+            var slash = cmdFirst.lastIndexOf("/");
+            var base = slash >= 0 ? cmdFirst.slice(slash + 1) : cmdFirst;
+            var bLow = base.toLowerCase();
+            if (base !== "" && bLow !== "sh" && bLow !== "bash" && bLow !== "env" && bLow !== "python" && bLow !== "python3")
+                addTok(base);
+        }
+        return out;
+    }
+
     function _pinnedEntryFromStored(e) {
         if (!e || typeof e !== "object")
             return null;
@@ -228,12 +267,16 @@ Item {
             iconName = root.resolveIconNameForAppId(appId);
         if (iconName === "")
             iconName = appId || name;
+        var origMatch = (e.match && e.match.length) ? e.match : [appId || name];
+        var matchList = appId !== "" ? root._buildMatchList(origMatch, appId, cmd) : origMatch;
+        if (matchList.length > origMatch.length)
+            root._pinsMigrated = true;
         return {
             name: name,
             cmd: cmd,
             icon: iconName,
             iconSource: root._resolvePinnedIconSource(iconName, appId, e.iconSource),
-            match: (e.match && e.match.length) ? e.match : [appId || name],
+            match: matchList,
             appId: appId,
             pinned: true
         };
@@ -365,15 +408,17 @@ Item {
         var appId = String(app.appId || (app.match && app.match[0]) || app.name || "");
         if (appId === "")
             return false;
+        var cmd = String(app.cmd || appId);
         var iconName = root.resolveIconNameForAppId(appId);
         if (iconName === "")
             iconName = String(app.icon || appId);
+        var matchList = root._buildMatchList(app.match, appId, cmd);
         root.pinnedApps = root.pinnedApps.concat([{
             name: String(app.name || appId),
-            cmd: String(app.cmd || appId),
+            cmd: cmd,
             icon: iconName,
             iconSource: String(app.iconSource || root.resolveIconForAppId(appId)),
-            match: [appId],
+            match: matchList.length > 0 ? matchList : [appId],
             appId: appId,
             pinned: true
         }]);
@@ -979,31 +1024,46 @@ Item {
         root._iconNameCache = ({});
         root._iconSourceCache = ({});
         var pinnedChanged = false;
+        var matchEnriched = false;
         var nextPinned = [];
         for (var i = 0; i < root.pinnedApps.length; i++) {
             var p = root.pinnedApps[i];
             var curSrc = String(p.iconSource || "");
+            var newSrc = curSrc;
+            var newIcon = p.icon;
             if (curSrc === "" && p.appId) {
                 var resolved = root._resolvePinnedIconSource(p.icon, p.appId, "");
                 if (resolved !== "") {
-                    var iconName = root.resolveIconNameForAppId(p.appId);
-                    nextPinned.push({
-                        name: p.name,
-                        cmd: p.cmd,
-                        icon: iconName || p.icon,
-                        iconSource: resolved,
-                        match: p.match,
-                        appId: p.appId,
-                        pinned: true
-                    });
+                    newSrc = resolved;
+                    newIcon = root.resolveIconNameForAppId(p.appId) || p.icon;
                     pinnedChanged = true;
-                    continue;
                 }
             }
-            nextPinned.push(p);
+            var curMatch = (p.match && p.match.length) ? p.match : [p.appId || p.name];
+            var newMatch = p.appId ? root._buildMatchList(curMatch, p.appId, p.cmd) : curMatch;
+            if (newMatch.length > curMatch.length) {
+                pinnedChanged = true;
+                matchEnriched = true;
+            }
+            if (pinnedChanged && (newSrc !== curSrc || newMatch.length > curMatch.length)) {
+                nextPinned.push({
+                    name: p.name,
+                    cmd: p.cmd,
+                    icon: newIcon,
+                    iconSource: newSrc,
+                    match: newMatch,
+                    appId: p.appId,
+                    pinned: true
+                });
+            } else {
+                nextPinned.push(p);
+            }
         }
-        if (pinnedChanged)
+        if (pinnedChanged) {
             root.pinnedApps = nextPinned;
+            if (matchEnriched)
+                root._persistPinned();
+        }
         root.refreshDynamicApps();
     }
 
