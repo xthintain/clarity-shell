@@ -244,6 +244,19 @@ def _read_proc_tty(pid: int, fd: int) -> str:
         return ""
 
 
+def _has_noninteractive_ssh_flag(args: List[str]) -> bool:
+    for arg in args:
+        if arg == "--":
+            break
+        if arg in _SSH_NONINTERACTIVE_FLAGS:
+            return True
+        if arg.startswith("-") and not arg.startswith("--") and len(arg) > 2:
+            if not arg.startswith(("-o", "-i", "-p", "-l", "-F", "-J", "-L", "-R", "-D", "-S", "-c", "-m", "-b", "-B", "-E", "-I", "-Q", "-w")):
+                if any(ch in arg[1:] for ch in ("T", "N", "O", "W", "s", "n", "f")):
+                    return True
+    return False
+
+
 def _is_interactive_ssh_proc(pid: int, shell_tty: str, parent_comm: str) -> bool:
     """Return True only for an interactive ssh/mosh session attached to this tab's TTY."""
     if parent_comm in _SSH_TRANSPORT_PARENTS or parent_comm.startswith("git"):
@@ -269,16 +282,8 @@ def _is_interactive_ssh_proc(pid: int, shell_tty: str, parent_comm: str) -> bool
         joined = " ".join(argv).lower()
         if any(tok in joined for tok in _SSH_NONINTERACTIVE_TOKENS):
             return False
-        for arg in argv[1:]:
-            if arg == "--":
-                break
-            if arg in _SSH_NONINTERACTIVE_FLAGS:
-                return False
-            # Combined short flags such as -fN, -fnT
-            if arg.startswith("-") and not arg.startswith("--") and len(arg) > 2:
-                if not arg.startswith(("-o", "-i", "-p", "-l", "-F", "-J", "-L", "-R", "-D", "-S", "-c", "-m", "-b", "-B", "-E", "-I", "-Q", "-w")):
-                    if any(ch in arg[1:] for ch in ("T", "N", "O", "W", "s", "n", "f")):
-                        return False
+        if _has_noninteractive_ssh_flag(argv[1:]):
+            return False
 
     return True
 
@@ -332,11 +337,8 @@ def is_ssh_title(title: str) -> bool:
     if t.startswith("ssh "):
         if any(tok in t for tok in _SSH_NONINTERACTIVE_TOKENS):
             return False
-        for arg in raw.split()[1:]:
-            if arg == "--":
-                break
-            if arg in _SSH_NONINTERACTIVE_FLAGS:
-                return False
+        if _has_noninteractive_ssh_flag(raw.split()[1:]):
+            return False
         return True
     m = _SSH_USER_HOST_TITLE_RE.match(t)
     if m:
