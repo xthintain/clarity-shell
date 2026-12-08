@@ -49,6 +49,12 @@ ShellRoot {
         property int keyRepeatRate: 25
         property int keyRepeatDelay: 600
         property bool hasCustomKeyRepeat: false
+        property bool idleEnabled: true
+        property int idleDimTimeout: 1650
+        property int idleLockTimeout: 1770
+        property int idleDpmsTimeout: 1800
+        property int idleSuspendTimeout: 3270
+        property bool idleSuspendOnAc: false
         // Full dock pinned list (JSON); "" keeps DockState's built-in set.
         property string pinnedDockApps: ""
 
@@ -81,6 +87,12 @@ ShellRoot {
     Binding { target: persist; property: "keyRepeatRate";           value: ShellState.keyRepeatRate }
     Binding { target: persist; property: "keyRepeatDelay";          value: ShellState.keyRepeatDelay }
     Binding { target: persist; property: "hasCustomKeyRepeat";      value: ShellState.hasCustomKeyRepeat }
+    Binding { target: persist; property: "idleEnabled";             value: ShellState.idleEnabled }
+    Binding { target: persist; property: "idleDimTimeout";          value: ShellState.idleDimTimeout }
+    Binding { target: persist; property: "idleLockTimeout";         value: ShellState.idleLockTimeout }
+    Binding { target: persist; property: "idleDpmsTimeout";         value: ShellState.idleDpmsTimeout }
+    Binding { target: persist; property: "idleSuspendTimeout";      value: ShellState.idleSuspendTimeout }
+    Binding { target: persist; property: "idleSuspendOnAc";         value: ShellState.idleSuspendOnAc }
     Binding { target: persist; property: "pinnedDockApps";          value: ShellState.pinnedDockApps }
 
     // Settings -> live UI. Theme.dockIconSize drives every dock metric;
@@ -159,6 +171,12 @@ ShellRoot {
             keyRepeatRate: ShellState.keyRepeatRate,
             keyRepeatDelay: ShellState.keyRepeatDelay,
             hasCustomKeyRepeat: ShellState.hasCustomKeyRepeat,
+            idleEnabled: ShellState.idleEnabled,
+            idleDimTimeout: ShellState.idleDimTimeout,
+            idleLockTimeout: ShellState.idleLockTimeout,
+            idleDpmsTimeout: ShellState.idleDpmsTimeout,
+            idleSuspendTimeout: ShellState.idleSuspendTimeout,
+            idleSuspendOnAc: ShellState.idleSuspendOnAc,
             pinnedDockApps: ShellState.pinnedDockApps
         });
     }
@@ -244,11 +262,24 @@ ShellRoot {
             ShellState.keyRepeatDelay = Math.max(100, Math.min(1000, Math.round(data.keyRepeatDelay)));
         if (typeof data.hasCustomKeyRepeat === "boolean")
             ShellState.hasCustomKeyRepeat = data.hasCustomKeyRepeat;
+        if (typeof data.idleEnabled === "boolean")
+            ShellState.idleEnabled = data.idleEnabled;
+        if (typeof data.idleDimTimeout === "number" && isFinite(data.idleDimTimeout))
+            ShellState.idleDimTimeout = Math.max(0, Math.min(86400, Math.round(data.idleDimTimeout)));
+        if (typeof data.idleLockTimeout === "number" && isFinite(data.idleLockTimeout))
+            ShellState.idleLockTimeout = Math.max(0, Math.min(86400, Math.round(data.idleLockTimeout)));
+        if (typeof data.idleDpmsTimeout === "number" && isFinite(data.idleDpmsTimeout))
+            ShellState.idleDpmsTimeout = Math.max(0, Math.min(86400, Math.round(data.idleDpmsTimeout)));
+        if (typeof data.idleSuspendTimeout === "number" && isFinite(data.idleSuspendTimeout))
+            ShellState.idleSuspendTimeout = Math.max(0, Math.min(86400, Math.round(data.idleSuspendTimeout)));
+        if (typeof data.idleSuspendOnAc === "boolean")
+            ShellState.idleSuspendOnAc = data.idleSuspendOnAc;
         if (typeof data.pinnedDockApps === "string")
             ShellState.pinnedDockApps = data.pinnedDockApps;
         root._restoringSettings = false;
         root._diskLoaded = true;
 
+        root.applyIdlePolicy();
         root.applyWallpaper();
         if (ShellState.hasCustomKeyRepeat)
             root.applyKeyRepeat();
@@ -273,6 +304,12 @@ ShellRoot {
         function onFinderViewChanged()       { root.saveSettingsNow(); }
         function onFinderShowHiddenChanged() { root.saveSettingsNow(); }
         function onPinnedDockAppsChanged()   { root.saveSettingsNow(); }
+        function onIdleEnabledChanged()      { root.applyIdlePolicy(); root.saveSettingsNow(); }
+        function onIdleDimTimeoutChanged()   { root.applyIdlePolicy(); root.saveSettingsNow(); }
+        function onIdleLockTimeoutChanged()  { root.applyIdlePolicy(); root.saveSettingsNow(); }
+        function onIdleDpmsTimeoutChanged()  { root.applyIdlePolicy(); root.saveSettingsNow(); }
+        function onIdleSuspendTimeoutChanged() { root.applyIdlePolicy(); root.saveSettingsNow(); }
+        function onIdleSuspendOnAcChanged()  { root.applyIdlePolicy(); root.saveSettingsNow(); }
         function onKeyRepeatRateChanged() {
             if (!root._restoringSettings && root._diskLoaded)
                 ShellState.hasCustomKeyRepeat = true;
@@ -328,10 +365,17 @@ ShellRoot {
         ShellState.keyRepeatRate  = Math.max(10, Math.min(80, persist.keyRepeatRate));
         ShellState.keyRepeatDelay = Math.max(100, Math.min(1000, persist.keyRepeatDelay));
         ShellState.hasCustomKeyRepeat = persist.hasCustomKeyRepeat;
+        ShellState.idleEnabled        = persist.idleEnabled;
+        ShellState.idleDimTimeout     = Math.max(0, Math.min(86400, persist.idleDimTimeout));
+        ShellState.idleLockTimeout    = Math.max(0, Math.min(86400, persist.idleLockTimeout));
+        ShellState.idleDpmsTimeout    = Math.max(0, Math.min(86400, persist.idleDpmsTimeout));
+        ShellState.idleSuspendTimeout = Math.max(0, Math.min(86400, persist.idleSuspendTimeout));
+        ShellState.idleSuspendOnAc    = persist.idleSuspendOnAc;
         ShellState.pinnedDockApps = persist.pinnedDockApps;
         root._restoringSettings = false;
 
         // Restore compositor-side preferences only when explicitly configured.
+        root.applyIdlePolicy();
         root.applyWallpaper();
         if (ShellState.hasCustomKeyRepeat)
             root.applyKeyRepeat();
@@ -340,6 +384,17 @@ ShellRoot {
         // change happened right before reload and missed its timer.
         if (isReload)
             root.scheduleSettingsSave();
+    }
+
+    function applyIdlePolicy() {
+        IdleState.enabled = ShellState.idleEnabled;
+        IdleState.setSuspendOnAc(ShellState.idleSuspendOnAc);
+        IdleState.configure(
+            ShellState.idleDimTimeout,
+            ShellState.idleLockTimeout,
+            ShellState.idleDpmsTimeout,
+            ShellState.idleSuspendTimeout
+        );
     }
 
     // Re-apply a wallpaper picked in Settings (hyprpaper IPC, every monitor).

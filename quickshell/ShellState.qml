@@ -42,6 +42,13 @@ QtObject {
     property int keyRepeatRate: 25       // keys/sec
     property int keyRepeatDelay: 600     // ms before repeat starts
     property bool hasCustomKeyRepeat: false
+    // Idle & sleep policy (seconds; 0 disables that stage)
+    property bool idleEnabled: true
+    property int idleDimTimeout: 1650
+    property int idleLockTimeout: 1770
+    property int idleDpmsTimeout: 1800
+    property int idleSuspendTimeout: 3270
+    property bool idleSuspendOnAc: false
     // JSON array of dock entries; "" = never customized (DockState defaults).
     property string pinnedDockApps: ""
 

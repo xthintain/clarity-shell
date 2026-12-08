@@ -232,6 +232,25 @@ Item {
                 ShellState.hasCustomKeyRepeat = true;
                 return "ok";
             }
+            if (k === "idleEnabled") {
+                ShellState.idleEnabled = (v === "true" || v === "1");
+                return "ok";
+            }
+            if (k === "idleSuspendOnAc") {
+                ShellState.idleSuspendOnAc = (v === "true" || v === "1");
+                return "ok";
+            }
+            if (k === "idleDimTimeout" || k === "idleLockTimeout"
+                    || k === "idleDpmsTimeout" || k === "idleSuspendTimeout") {
+                var secs = Number(v);
+                if (!isFinite(secs)) return "invalid";
+                var clamped = Math.max(0, Math.min(86400, Math.round(secs)));
+                if (k === "idleDimTimeout") ShellState.idleDimTimeout = clamped;
+                else if (k === "idleLockTimeout") ShellState.idleLockTimeout = clamped;
+                else if (k === "idleDpmsTimeout") ShellState.idleDpmsTimeout = clamped;
+                else ShellState.idleSuspendTimeout = clamped;
+                return "ok";
+            }
             return "unknown-key:" + k;
         }
 
@@ -1360,10 +1379,12 @@ Item {
         }
 
         function enable(): void {
+            ShellState.idleEnabled = true;
             IdleState.enabled = true;
         }
 
         function disable(): void {
+            ShellState.idleEnabled = false;
             IdleState.enabled = false;
         }
 
@@ -1374,6 +1395,10 @@ Item {
             var ns = ipcRoot._parseFiniteNumber(suspend);
             if (isNaN(nd) || isNaN(nl) || isNaN(np) || isNaN(ns))
                 return "invalid-args";
+            if (nd >= 0) ShellState.idleDimTimeout = Math.max(0, Math.min(86400, Math.round(nd)));
+            if (nl >= 0) ShellState.idleLockTimeout = Math.max(0, Math.min(86400, Math.round(nl)));
+            if (np >= 0) ShellState.idleDpmsTimeout = Math.max(0, Math.min(86400, Math.round(np)));
+            if (ns >= 0) ShellState.idleSuspendTimeout = Math.max(0, Math.min(86400, Math.round(ns)));
             return IdleState.configure(nd, nl, np, ns);
         }
 
@@ -1386,7 +1411,9 @@ Item {
         }
 
         function suspendOnAc(on: string): string {
-            return IdleState.setSuspendOnAc(on === "true" || on === "1") ? "on" : "off";
+            var val = (on === "true" || on === "1");
+            ShellState.idleSuspendOnAc = val;
+            return IdleState.setSuspendOnAc(val) ? "on" : "off";
         }
     }
 

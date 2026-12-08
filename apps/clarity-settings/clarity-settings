@@ -136,6 +136,7 @@ NAV_GROUPS: List[List[Tuple[str, str, str, str]]] = [
         ("apps", "应用快捷方式", "view-app-grid-symbolic", "#34C759"),
         ("autostart", "启动项与服务", "system-run-symbolic", "#FF9F0A"),
         ("displays", "显示器", "preferences-desktop-display-symbolic", "#5856D6"),
+        ("power", "电源与休眠", "preferences-system-power-symbolic", "#34C759"),
     ],
     [
         ("notifications", "通知", "preferences-system-notifications-symbolic", "#FF3B30"),
@@ -802,6 +803,7 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
             "apps": self._build_apps_page,
             "autostart": self._build_autostart_page,
             "displays": self._build_displays_page,
+            "power": self._build_power_page,
             "notifications": self._build_notifications_page,
             "sound": self._build_sound_page,
             "keyboard": self._build_keyboard_page,
@@ -2559,6 +2561,335 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
             run_cmd(["hyprctl", "keyword", "monitor", f"{mon},preferred,auto,{scale:g}"], timeout=3)
             GLib.idle_add(self._page_refreshers["displays"])
         threading.Thread(target=_bg, daemon=True).start()
+
+    # =========================================================================
+    # Page 8b: Power & Sleep (IdleState dim / lock / dpms / suspend + profiles)
+    # =========================================================================
+    @staticmethod
+    def _format_timeout_label(seconds: int) -> str:
+        s = max(0, int(seconds))
+        if s == 0:
+            return "从不"
+        if s < 60:
+            return f"{s} 秒"
+        mins = s / 60.0
+        if mins >= 60 and s % 3600 == 0:
+            return f"{s // 3600} 小时"
+        if s % 60 == 0:
+            return f"{s // 60} 分钟"
+        return f"{mins:.1f} 分钟"
+
+    def _build_power_page(self) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        s = read_settings()
+
+        # 1. Power status & policies
+        box.append(make_section_label("电源状态与休眠策略"))
+        c1 = make_card()
+
+        self._pwr_status_pill = Gtk.Label(label="检测中…")
+        self._pwr_status_pill.add_css_class("cs-pill-off")
+        self._pwr_profile_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self._pwr_profile_buttons: Dict[str, Gtk.Button] = {}
+        for pkey, plbl in (("power-saver", "省电"), ("balanced", "平衡"), ("performance", "性能")):
+            pb = Gtk.Button(label=plbl)
+            pb.add_css_class("cs-chip")
+            pb.connect("clicked", lambda _b, k=pkey: self._pwr_set_profile(k))
+            self._pwr_profile_buttons[pkey] = pb
+            self._pwr_profile_box.append(pb)
+
+        pwr_right = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        pwr_right.append(self._pwr_status_pill)
+        pwr_right.append(self._pwr_profile_box)
+        c1.append(make_row("当前供电与性能模式", "读取电池状态并通过 powerprofilesctl 切换能耗档位", pwr_right))
+        add_divider(c1)
+
+        self._pwr_idle_sw = Gtk.Switch()
+        self._pwr_idle_sw.set_active(bool(s.get("idleEnabled", True)))
+        self._pwr_idle_sw.connect("state-set", self._on_pwr_idle_switch)
+        c1.append(make_row("启用自动节能与休眠", "关闭后将暂停自动变暗、锁屏、熄屏和休眠（视频播放与投屏期间自动防休眠）", self._pwr_idle_sw))
+        add_divider(c1)
+
+        self._pwr_ac_sw = Gtk.Switch()
+        self._pwr_ac_sw.set_active(bool(s.get("idleSuspendOnAc", False)))
+        self._pwr_ac_sw.connect("state-set", self._on_pwr_ac_switch)
+        c1.append(make_row("接通电源时也自动休眠", "关闭时仅使用电池会休眠，插电只熄屏；开启后插电也会按下方休眠时间休眠", self._pwr_ac_sw))
+        box.append(c1)
+
+        # 2. Timeout controls
+        box.append(make_section_label("电脑休眠与屏幕关闭时间"))
+        c2 = make_card()
+        self._pwr_stage_controls: Dict[str, Dict[str, Any]] = {}
+
+        stages = [
+            (
+                "idleSuspendTimeout",
+                "电脑自动休眠",
+                "无操作达到此时间后进入系统休眠（先自动锁屏）；设为 0 表示从不休眠",
+                int(s.get("idleSuspendTimeout", 3270)),
+                [("10 分钟", 600), ("15 分钟", 900), ("30 分钟", 1800), ("1 小时", 3600), ("2 小时", 7200), ("从不", 0)],
+            ),
+            (
+                "idleDpmsTimeout",
+                "自动关闭显示器",
+                "无操作达到此时间后关闭显示器背光（DPMS Off）",
+                int(s.get("idleDpmsTimeout", 1800)),
+                [("3 分钟", 180), ("5 分钟", 300), ("10 分钟", 600), ("30 分钟", 1800), ("1 小时", 3600), ("从不", 0)],
+            ),
+            (
+                "idleLockTimeout",
+                "自动锁定屏幕",
+                "无操作达到此时间后自动锁定会话",
+                int(s.get("idleLockTimeout", 1770)),
+                [("2 分钟", 120), ("5 分钟", 300), ("10 分钟", 600), ("30 分钟", 1800), ("从不", 0)],
+            ),
+            (
+                "idleDimTimeout",
+                "空闲降低屏幕亮度",
+                "锁屏前短暂降低背光提示，任意键鼠操作立即恢复原亮度",
+                int(s.get("idleDimTimeout", 1650)),
+                [("1 分钟", 60), ("3 分钟", 180), ("5 分钟", 300), ("15 分钟", 900), ("从不", 0)],
+            ),
+        ]
+
+        for idx, (pref_key, title, subtitle, default_sec, presets) in enumerate(stages):
+            if idx > 0:
+                add_divider(c2)
+            row_wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            row_wrap.add_css_class("cs-row")
+
+            top_line = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            left_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            left_col.set_hexpand(True)
+            t_lbl = Gtk.Label(label=title)
+            t_lbl.set_xalign(0.0)
+            t_lbl.add_css_class("cs-row-title")
+            left_col.append(t_lbl)
+            s_lbl = Gtk.Label(label=subtitle)
+            s_lbl.set_xalign(0.0)
+            s_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            s_lbl.add_css_class("cs-muted")
+            left_col.append(s_lbl)
+            top_line.append(left_col)
+
+            val_lbl = Gtk.Label(label=self._format_timeout_label(default_sec))
+            val_lbl.add_css_class("cs-mono")
+            val_lbl.set_valign(Gtk.Align.CENTER)
+            top_line.append(val_lbl)
+
+            spin = Gtk.SpinButton.new_with_range(0, 720, 1)
+            spin.set_value(int(round(default_sec / 60)))
+            spin.set_tooltip_text("自定义分钟数（0 = 从不）")
+            spin.set_size_request(92, -1)
+            spin.connect("value-changed", lambda sp, k=pref_key: self._on_pwr_spin_changed(k, sp))
+            top_line.append(spin)
+
+            unit_lbl = Gtk.Label(label="分钟")
+            unit_lbl.add_css_class("cs-muted")
+            unit_lbl.set_valign(Gtk.Align.CENTER)
+            top_line.append(unit_lbl)
+            row_wrap.append(top_line)
+
+            chip_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            preset_btns: List[Tuple[int, Gtk.Button]] = []
+            for plabel, psec in presets:
+                cb = Gtk.Button(label=plabel)
+                cb.add_css_class("cs-chip")
+                if default_sec == psec:
+                    cb.add_css_class("active")
+                cb.connect("clicked", lambda _b, k=pref_key, sec=psec: self._pwr_apply_timeout(k, sec))
+                preset_btns.append((psec, cb))
+                chip_row.append(cb)
+            row_wrap.append(chip_row)
+            c2.append(row_wrap)
+
+            self._pwr_stage_controls[pref_key] = {
+                "label": val_lbl,
+                "spin": spin,
+                "presets": preset_btns,
+            }
+
+        box.append(c2)
+
+        # 3. Quick actions & inline status bar
+        act_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        act_bar.add_css_class("cs-action-bar")
+
+        self._pwr_msg_lbl = Gtk.Label(label="修改后立即生效并同步到 Clarity 空闲休眠引擎（settings.json）")
+        self._pwr_msg_lbl.set_xalign(0.0)
+        self._pwr_msg_lbl.set_hexpand(True)
+        self._pwr_msg_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        self._pwr_msg_lbl.add_css_class("cs-muted")
+        act_bar.append(self._pwr_msg_lbl)
+
+        reset_btn = Gtk.Button(label="恢复默认")
+        reset_btn.add_css_class("cs-btn")
+        reset_btn.connect("clicked", lambda _b: self._pwr_reset_defaults())
+        act_bar.append(reset_btn)
+
+        lock_btn = Gtk.Button(label="立即锁屏")
+        lock_btn.add_css_class("cs-btn")
+        lock_btn.connect("clicked", lambda _b: self._launch_detached(["qs", "-c", "clarity-shell", "ipc", "call", "lock", "lock"]))
+        act_bar.append(lock_btn)
+
+        susp_btn = Gtk.Button(label="立即休眠")
+        susp_btn.add_css_class("cs-btn-primary")
+        susp_btn.connect("clicked", lambda _b: self._launch_detached(["qs", "-c", "clarity-shell", "ipc", "call", "session", "suspend"]))
+        act_bar.append(susp_btn)
+        box.append(act_bar)
+
+        def _refresh() -> None:
+            def _bg() -> None:
+                # 1. Read live IdleState via Quickshell IPC
+                live_idle: Dict[str, Any] = {}
+                qs = shutil.which("qs")
+                if qs:
+                    rc, out, _ = run_cmd([qs, "-c", "clarity-shell", "ipc", "call", "idle", "state"], timeout=3)
+                    if rc == 0 and out.strip():
+                        try:
+                            live_idle = json.loads(out.strip())
+                        except Exception:
+                            pass
+
+                # 2. Read power supply status
+                bat_pct: Optional[int] = None
+                on_bat = bool(live_idle.get("onBattery", False))
+                ps_root = Path("/sys/class/power_supply")
+                if ps_root.is_dir():
+                    for dev in sorted(ps_root.iterdir()):
+                        try:
+                            dtype = (dev / "type").read_text("utf-8").strip()
+                            if dtype == "Battery" and (dev / "capacity").is_file():
+                                bat_pct = int((dev / "capacity").read_text("utf-8").strip())
+                                status_txt = (dev / "status").read_text("utf-8").strip().lower()
+                                on_bat = (status_txt == "discharging")
+                                break
+                        except Exception:
+                            pass
+
+                # 3. Read power profile
+                cur_prof = ""
+                if shutil.which("powerprofilesctl"):
+                    rc_p, out_p, _ = run_cmd(["powerprofilesctl", "get"], timeout=3)
+                    if rc_p == 0:
+                        cur_prof = out_p.strip()
+
+                disk = read_settings()
+
+                def _apply() -> None:
+                    self._syncing_controls = True
+                    en = bool(live_idle.get("enabled", disk.get("idleEnabled", True)))
+                    ac = bool(live_idle.get("suspendOnAc", disk.get("idleSuspendOnAc", False)))
+                    self._pwr_idle_sw.set_active(en)
+                    self._pwr_ac_sw.set_active(ac)
+
+                    mapping = {
+                        "idleSuspendTimeout": int(round(float(live_idle.get("suspend", disk.get("idleSuspendTimeout", 3270))))),
+                        "idleDpmsTimeout": int(round(float(live_idle.get("dpms", disk.get("idleDpmsTimeout", 1800))))),
+                        "idleLockTimeout": int(round(float(live_idle.get("lock", disk.get("idleLockTimeout", 1770))))),
+                        "idleDimTimeout": int(round(float(live_idle.get("dim", disk.get("idleDimTimeout", 1650))))),
+                    }
+                    for pk, sec in mapping.items():
+                        self._pwr_sync_stage_ui(pk, sec)
+
+                    self._pwr_status_pill.remove_css_class("cs-pill-on")
+                    self._pwr_status_pill.remove_css_class("cs-pill-off")
+                    if bat_pct is not None:
+                        if on_bat:
+                            self._pwr_status_pill.set_text(f"电池供电 · {bat_pct}%")
+                            self._pwr_status_pill.add_css_class("cs-pill-off")
+                        else:
+                            self._pwr_status_pill.set_text(f"交流电源 · {bat_pct}%")
+                            self._pwr_status_pill.add_css_class("cs-pill-on")
+                    else:
+                        self._pwr_status_pill.set_text("交流电源")
+                        self._pwr_status_pill.add_css_class("cs-pill-on")
+
+                    self._pwr_profile_box.set_visible(bool(cur_prof))
+                    for k, btn in self._pwr_profile_buttons.items():
+                        if k == cur_prof:
+                            btn.add_css_class("active")
+                        else:
+                            btn.remove_css_class("active")
+                    self._syncing_controls = False
+
+                GLib.idle_add(_apply)
+
+            threading.Thread(target=_bg, daemon=True).start()
+
+        self._page_refreshers["power"] = _refresh
+        return box
+
+    def _pwr_sync_stage_ui(self, pref_key: str, seconds: int) -> None:
+        ctrl = self._pwr_stage_controls.get(pref_key)
+        if not ctrl:
+            return
+        sec = max(0, int(seconds))
+        ctrl["label"].set_text(self._format_timeout_label(sec))
+        ctrl["spin"].set_value(int(round(sec / 60)))
+        for psec, btn in ctrl["presets"]:
+            if sec == psec:
+                btn.add_css_class("active")
+            else:
+                btn.remove_css_class("active")
+
+    def _pwr_apply_timeout(self, pref_key: str, seconds: int) -> None:
+        sec = max(0, min(86400, int(seconds)))
+        self._syncing_controls = True
+        self._pwr_sync_stage_ui(pref_key, sec)
+        self._syncing_controls = False
+        push_shell_pref(pref_key, sec)
+        self._pwr_msg_lbl.set_text(f"已更新为 {self._format_timeout_label(sec)} 并实时生效")
+
+    def _on_pwr_spin_changed(self, pref_key: str, spin: Gtk.SpinButton) -> None:
+        if self._syncing_controls:
+            return
+        mins = int(round(spin.get_value()))
+        self._pwr_apply_timeout(pref_key, mins * 60)
+
+    def _on_pwr_idle_switch(self, _sw: Gtk.Switch, state: bool) -> bool:
+        if self._syncing_controls:
+            return False
+        push_shell_pref("idleEnabled", state)
+        self._pwr_msg_lbl.set_text("已开启自动节能与休眠" if state else "已暂停所有自动熄屏与休眠")
+        return False
+
+    def _on_pwr_ac_switch(self, _sw: Gtk.Switch, state: bool) -> bool:
+        if self._syncing_controls:
+            return False
+        push_shell_pref("idleSuspendOnAc", state)
+        self._pwr_msg_lbl.set_text("已允许接通电源时自动休眠" if state else "已切换为仅使用电池时自动休眠")
+        return False
+
+    def _pwr_set_profile(self, profile: str) -> None:
+        for k, b in self._pwr_profile_buttons.items():
+            if k == profile:
+                b.add_css_class("active")
+            else:
+                b.remove_css_class("active")
+        def _bg() -> None:
+            run_cmd(["powerprofilesctl", "set", profile], timeout=4)
+        threading.Thread(target=_bg, daemon=True).start()
+        self._pwr_msg_lbl.set_text(f"已切换性能模式为 {profile}")
+
+    def _pwr_reset_defaults(self) -> None:
+        defaults = {
+            "idleEnabled": True,
+            "idleSuspendOnAc": False,
+            "idleDimTimeout": 1650,
+            "idleLockTimeout": 1770,
+            "idleDpmsTimeout": 1800,
+            "idleSuspendTimeout": 3270,
+        }
+        self._syncing_controls = True
+        self._pwr_idle_sw.set_active(True)
+        self._pwr_ac_sw.set_active(False)
+        for pk in ("idleSuspendTimeout", "idleDpmsTimeout", "idleLockTimeout", "idleDimTimeout"):
+            self._pwr_sync_stage_ui(pk, int(defaults[pk]))
+        self._syncing_controls = False
+        for k, v in defaults.items():
+            push_shell_pref(k, v)
+        self._pwr_msg_lbl.set_text("已恢复默认休眠与屏幕节能时间")
 
     # =========================================================================
     # Page 9: Notifications
