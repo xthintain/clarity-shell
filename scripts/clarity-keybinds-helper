@@ -1,0 +1,570 @@
+#!/usr/bin/env python3
+"""clarity-keybinds-helper — Manage Hyprland Lua keybinding overrides & custom shortcuts.
+
+Stores user edits in:
+  ~/.config/clarity-shell/keybinds.json
+Generates Lua override table loaded by hypr/hyprland.lua:
+  ~/.config/hypr/clarity-keybinds.lua
+Reloads Hyprland automatically via `hyprctl reload` (skipped when CLARITY_NO_HYPRCTL=1).
+
+Subcommands (JSON on stdout):
+  list
+  set --id ID --combo COMBO [--enabled true|false] [--force]
+  toggle --id ID --enabled true|false
+  reset [--id ID | --all]
+  add --name NAME --combo COMBO --exec CMD [--category custom] [--force]
+  remove --id ID
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+
+CONFIG_HOME = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+STATE_FILE = CONFIG_HOME / "clarity-shell" / "keybinds.json"
+HYPR_LUA_OVERRIDE = CONFIG_HOME / "hypr" / "clarity-keybinds.lua"
+HYPR_MAIN_LUA = CONFIG_HOME / "hypr" / "hyprland.lua"
+
+CATEGORY_LABELS: dict[str, str] = {
+    "apps": "应用启动",
+    "window": "窗口管理",
+    "workspace": "工作区",
+    "system": "系统与面板",
+    "editing": "文本编辑",
+    "media": "媒体与硬件",
+    "custom": "自定义",
+}
+
+MOD_ORDER = ("CTRL", "SUPER", "ALT", "SHIFT")
+MOD_ALIASES = {
+    "CTRL": "CTRL",
+    "CONTROL": "CTRL",
+    "CONTROL_L": "CTRL",
+    "CONTROL_R": "CTRL",
+    "SUPER": "SUPER",
+    "META": "SUPER",
+    "WIN": "SUPER",
+    "CMD": "SUPER",
+    "MOD4": "SUPER",
+    "ALT": "ALT",
+    "OPT": "ALT",
+    "OPTION": "ALT",
+    "MOD1": "ALT",
+    "SHIFT": "SHIFT",
+}
+
+
+def detect_cmd_key() -> str:
+    """Detect whether hyprland.lua was installed with SUPER or ALT as `cmd`."""
+    try:
+        if HYPR_MAIN_LUA.is_file():
+            for line in HYPR_MAIN_LUA.read_text("utf-8", errors="ignore").splitlines()[:20]:
+                m = re.match(r'^\s*local\s+cmd\s*=\s*"([A-Z0-9_]+)"', line)
+                if m:
+                    return m.group(1)
+    except OSError:
+        pass
+    return "SUPER"
+
+
+def builtin_catalog(cmd: str) -> list[dict[str, str]]:
+    """Ordered catalog of all Clarity Shell built-in bindings matching hyprland.lua IDs."""
+    return [
+        # Apps
+        {"id": "launcher", "name": "打开 Spotlight 应用启动器", "en": "Clarity Spotlight launcher search apps", "category": "apps", "defaultCombo": f"{cmd} + Space", "actionHint": "Clarity Spotlight"},
+        {"id": "launcher_fallback", "name": "打开 Vicinae 启动器（备选）", "en": "Vicinae launcher fallback", "category": "apps", "defaultCombo": f"{cmd} + SHIFT + Space", "actionHint": "vicinae toggle"},
+        {"id": "terminal", "name": "打开终端 (Clarity Terminal)", "en": "Open Terminal clarity-term kitty", "category": "apps", "defaultCombo": f"{cmd} + Return", "actionHint": "clarity-term"},
+        {"id": "files", "name": "打开文件管理器 (Clarity Files)", "en": "Open Files manager clarity-files explorer", "category": "apps", "defaultCombo": f"{cmd} + E", "actionHint": "clarity-files"},
+        {"id": "settings", "name": "打开系统设置 (Clarity Settings)", "en": "Open System Settings clarity-settings preferences", "category": "apps", "defaultCombo": f"{cmd} + comma", "actionHint": "clarity-settings"},
+        {"id": "task_manager", "name": "打开任务管理器 (Clarity Monitor)", "en": "Task Manager system monitor", "category": "apps", "defaultCombo": f"{cmd} + Escape", "actionHint": "clarity-monitor"},
+        {"id": "task_manager_ctrl", "name": "打开任务管理器（Windows 风格）", "en": "Task Manager Ctrl Shift Escape", "category": "apps", "defaultCombo": "CTRL + SHIFT + Escape", "actionHint": "clarity-monitor"},
+        # Window management
+        {"id": "close_window", "name": "关闭当前面板或活动窗口", "en": "Close active panel overlay or window quit", "category": "window", "defaultCombo": f"{cmd} + Q", "actionHint": "closeActiveOverlay / window.close"},
+        {"id": "minimize", "name": "最小化活动窗口到底栏", "en": "Minimize active window to Dock", "category": "window", "defaultCombo": f"{cmd} + M", "actionHint": "clarity-wm minimize"},
+        {"id": "restore_minimized", "name": "还原最近最小化的窗口", "en": "Restore last minimized window", "category": "window", "defaultCombo": f"{cmd} + SHIFT + M", "actionHint": "clarity-wm restore-last"},
+        {"id": "maximize", "name": "最大化 / 还原窗口（保留底栏）", "en": "Maximize window keep dock resizable", "category": "window", "defaultCombo": f"CTRL + {cmd} + F", "actionHint": "clarity-wm maximize"},
+        {"id": "fullscreen", "name": "切换真正全屏", "en": "Toggle true fullscreen", "category": "window", "defaultCombo": f"CTRL + {cmd} + SHIFT + F", "actionHint": "window.fullscreen"},
+        {"id": "switcher_next", "name": "窗口切换器（下一个窗口）", "en": "Window switcher next alt tab", "category": "window", "defaultCombo": f"{cmd} + Tab", "actionHint": "switcher next"},
+        {"id": "switcher_prev", "name": "窗口切换器（上一个窗口）", "en": "Window switcher previous", "category": "window", "defaultCombo": f"{cmd} + SHIFT + Tab", "actionHint": "switcher prev"},
+        {"id": "snap_left", "name": "智能左贴边 / 从右还原", "en": "Aero Snap window left step", "category": "window", "defaultCombo": f"{cmd} + Left", "actionHint": "clarity snap step left"},
+        {"id": "snap_right", "name": "智能右贴边 / 从左还原", "en": "Aero Snap window right step", "category": "window", "defaultCombo": f"{cmd} + Right", "actionHint": "clarity snap step right"},
+        {"id": "snap_up", "name": "智能向上最大化 / 四分之一贴边", "en": "Aero Snap window up maximize quarter", "category": "window", "defaultCombo": f"{cmd} + Up", "actionHint": "clarity snap step up"},
+        {"id": "snap_down", "name": "智能向下还原 / 最小化", "en": "Aero Snap window down restore minimize", "category": "window", "defaultCombo": f"{cmd} + Down", "actionHint": "clarity snap step down"},
+        {"id": "snap_direct_left", "name": "直接左半屏贴边", "en": "Snap window left half direct", "category": "window", "defaultCombo": f"{cmd} + ALT + Left", "actionHint": "clarity snap left"},
+        {"id": "snap_direct_right", "name": "直接右半屏贴边", "en": "Snap window right half direct", "category": "window", "defaultCombo": f"{cmd} + ALT + Right", "actionHint": "clarity snap right"},
+        {"id": "snap_direct_up", "name": "直接窗口最大化", "en": "Snap window maximized direct", "category": "window", "defaultCombo": f"{cmd} + ALT + Up", "actionHint": "clarity snap top"},
+        {"id": "snap_direct_down", "name": "直接恢复贴边前大小", "en": "Restore snapped window direct", "category": "window", "defaultCombo": f"{cmd} + ALT + Down", "actionHint": "clarity snap restore"},
+        # Workspaces
+        {"id": "space_prev", "name": "切换到上一个工作区", "en": "Previous workspace space left", "category": "workspace", "defaultCombo": "CTRL + Left", "actionHint": "workspace m-1"},
+        {"id": "space_next", "name": "切换到下一个工作区", "en": "Next workspace space right", "category": "workspace", "defaultCombo": "CTRL + Right", "actionHint": "workspace m+1"},
+        {"id": "space_1", "name": "切换到工作区 1", "en": "Switch to Space Workspace 1", "category": "workspace", "defaultCombo": f"{cmd} + 1", "actionHint": "workspace 1"},
+        {"id": "space_2", "name": "切换到工作区 2", "en": "Switch to Space Workspace 2", "category": "workspace", "defaultCombo": f"{cmd} + 2", "actionHint": "workspace 2"},
+        {"id": "space_3", "name": "切换到工作区 3", "en": "Switch to Space Workspace 3", "category": "workspace", "defaultCombo": f"{cmd} + 3", "actionHint": "workspace 3"},
+        {"id": "space_4", "name": "切换到工作区 4", "en": "Switch to Space Workspace 4", "category": "workspace", "defaultCombo": f"{cmd} + 4", "actionHint": "workspace 4"},
+        # System & Panels
+        {"id": "screenshot_region", "name": "区域截图（Clarity 覆盖层）", "en": "Region screenshot capture area", "category": "system", "defaultCombo": f"{cmd} + SHIFT + 4", "actionHint": "screenshot start"},
+        {"id": "screenshot_full", "name": "全屏截图到剪贴板", "en": "Full screen screenshot clipboard grim", "category": "system", "defaultCombo": f"{cmd} + SHIFT + 3", "actionHint": "grim - | wl-copy"},
+        {"id": "print_region", "name": "区域截图（Print 键）", "en": "Print screen region screenshot", "category": "system", "defaultCombo": "Print", "actionHint": "screenshot start"},
+        {"id": "print_full", "name": "全屏截图（Shift + Print）", "en": "Shift Print full screenshot", "category": "system", "defaultCombo": "SHIFT + Print", "actionHint": "grim - | wl-copy"},
+        {"id": "clipboard", "name": "打开剪贴板历史面板", "en": "Clipboard history panel cliphist", "category": "system", "defaultCombo": f"{cmd} + SHIFT + V", "actionHint": "clipboard toggle"},
+        {"id": "notifications", "name": "打开通知历史中心", "en": "Notification history center nc", "category": "system", "defaultCombo": f"{cmd} + N", "actionHint": "nc toggle"},
+        {"id": "lock_screen", "name": "锁定屏幕（Clarity 锁屏）", "en": "Lock screen clarity lock", "category": "system", "defaultCombo": f"CTRL + {cmd} + Q", "actionHint": "lock lock"},
+        {"id": "lock_fallback", "name": "锁定屏幕（hyprlock 备选）", "en": "Fallback hyprlock lock screen", "category": "system", "defaultCombo": f"CTRL + {cmd} + SHIFT + Q", "actionHint": "hyprlock --grace 2"},
+        {"id": "logout", "name": "注销当前会话", "en": "Log out session exit", "category": "system", "defaultCombo": "CTRL + ALT + Delete", "actionHint": "session logout"},
+        # macOS In-app editing
+        {"id": "edit_copy", "name": "复制（终端安全 macOS 风格）", "en": "Copy macOS Ctrl Insert", "category": "editing", "defaultCombo": f"{cmd} + C", "actionHint": "CTRL+INSERT"},
+        {"id": "edit_paste", "name": "粘贴（终端安全 macOS 风格）", "en": "Paste macOS Shift Insert", "category": "editing", "defaultCombo": f"{cmd} + V", "actionHint": "SHIFT+INSERT"},
+        {"id": "edit_cut", "name": "剪切", "en": "Cut", "category": "editing", "defaultCombo": f"{cmd} + X", "actionHint": "CTRL+X"},
+        {"id": "edit_undo", "name": "撤销", "en": "Undo", "category": "editing", "defaultCombo": f"{cmd} + Z", "actionHint": "CTRL+Z"},
+        {"id": "edit_redo", "name": "重做", "en": "Redo", "category": "editing", "defaultCombo": f"{cmd} + SHIFT + Z", "actionHint": "CTRL+SHIFT+Z"},
+        {"id": "edit_select_all", "name": "全选", "en": "Select All", "category": "editing", "defaultCombo": f"{cmd} + A", "actionHint": "CTRL+A"},
+        {"id": "edit_save", "name": "保存", "en": "Save", "category": "editing", "defaultCombo": f"{cmd} + S", "actionHint": "CTRL+S"},
+        {"id": "edit_find", "name": "查找", "en": "Find search in app", "category": "editing", "defaultCombo": f"{cmd} + F", "actionHint": "CTRL+F"},
+        {"id": "edit_new_tab", "name": "新建标签页", "en": "New Tab", "category": "editing", "defaultCombo": f"{cmd} + T", "actionHint": "CTRL+T"},
+        {"id": "edit_close_tab", "name": "关闭标签页", "en": "Close Tab", "category": "editing", "defaultCombo": f"{cmd} + W", "actionHint": "CTRL+W"},
+        # Media & Hardware keys
+        {"id": "vol_up", "name": "音量增大", "en": "Volume up audio raise", "category": "media", "defaultCombo": "XF86AudioRaiseVolume", "actionHint": "osd volumeUp"},
+        {"id": "vol_down", "name": "音量减小", "en": "Volume down audio lower", "category": "media", "defaultCombo": "XF86AudioLowerVolume", "actionHint": "osd volumeDown"},
+        {"id": "vol_mute", "name": "静音切换", "en": "Volume mute audio toggle", "category": "media", "defaultCombo": "XF86AudioMute", "actionHint": "osd mute"},
+        {"id": "mic_mute", "name": "麦克风静音切换", "en": "Microphone mute toggle", "category": "media", "defaultCombo": "XF86AudioMicMute", "actionHint": "osd micMute"},
+        {"id": "media_play", "name": "媒体播放 / 暂停", "en": "Media play pause", "category": "media", "defaultCombo": "XF86AudioPlay", "actionHint": "playerctl / media toggle"},
+        {"id": "media_next", "name": "下一曲", "en": "Media next track", "category": "media", "defaultCombo": "XF86AudioNext", "actionHint": "playerctl / media next"},
+        {"id": "media_prev", "name": "上一曲", "en": "Media previous track", "category": "media", "defaultCombo": "XF86AudioPrev", "actionHint": "playerctl / media previous"},
+        {"id": "bright_up", "name": "屏幕亮度提高", "en": "Display brightness up", "category": "media", "defaultCombo": "XF86MonBrightnessUp", "actionHint": "osd brightnessUp"},
+        {"id": "bright_down", "name": "屏幕亮度降低", "en": "Display brightness down", "category": "media", "defaultCombo": "XF86MonBrightnessDown", "actionHint": "osd brightnessDown"},
+        {"id": "kbd_bright_up", "name": "键盘背光提高", "en": "Keyboard backlight up", "category": "media", "defaultCombo": "XF86KbdBrightnessUp", "actionHint": "osd kbdBrightnessUp"},
+        {"id": "kbd_bright_down", "name": "键盘背光降低", "en": "Keyboard backlight down", "category": "media", "defaultCombo": "XF86KbdBrightnessDown", "actionHint": "osd kbdBrightnessDown"},
+        {"id": "kbd_bright_toggle", "name": "切换键盘背光档位", "en": "Keyboard backlight cycle toggle", "category": "media", "defaultCombo": "XF86KbdLightOnOff", "actionHint": "osd kbdBrightnessToggle"},
+        {"id": "fn_refresh", "name": "切换显示器刷新率", "en": "Cycle monitor refresh rate Hz", "category": "media", "defaultCombo": "XF86RefreshRateToggle", "actionHint": "monitor refresh cycle"},
+        {"id": "fn_tp_toggle", "name": "开关触摸板", "en": "Toggle touchpad enable disable", "category": "media", "defaultCombo": "XF86TouchpadToggle", "actionHint": "touchpad-toggle.sh"},
+        {"id": "fn_cc", "name": "打开控制中心 (Fn 键)", "en": "Control Center Launch1", "category": "media", "defaultCombo": "XF86Launch1", "actionHint": "cc toggle"},
+        {"id": "fn_power1", "name": "打开电源面板 (Fn 键)", "en": "Power panel Launch2", "category": "media", "defaultCombo": "XF86Launch2", "actionHint": "power toggle"},
+        {"id": "fn_calculator", "name": "打开计算器", "en": "Calculator", "category": "media", "defaultCombo": "XF86Calculator", "actionHint": "calculator / launcher"},
+    ]
+
+
+def jprint(obj: dict[str, Any], code: int = 0) -> None:
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+    if code != 0:
+        sys.exit(code)
+
+
+def normalize_combo(raw: str) -> tuple[str, list[str], str]:
+    """Normalize a shortcut combo into canonical Hyprland form 'CTRL + SUPER + SHIFT + Key'."""
+    parts = [p.strip() for p in re.split(r"\s*\+\s*", raw.strip()) if p.strip()]
+    if not parts:
+        return ("", [], "")
+    mods_set: set[str] = set()
+    key = ""
+    for tok in parts:
+        up = tok.upper()
+        if up in MOD_ALIASES and tok != parts[-1]:
+            mods_set.add(MOD_ALIASES[up])
+        elif up in MOD_ALIASES and len(parts) > 1:
+            mods_set.add(MOD_ALIASES[up])
+        else:
+            key = tok
+    if not key:
+        return ("", [], "")
+    # Canonicalize single letters to uppercase, preserve named XKB keysyms
+    if len(key) == 1 and key.isalpha():
+        key = key.upper()
+    ordered_mods = [m for m in MOD_ORDER if m in mods_set]
+    canonical = " + ".join(ordered_mods + [key]) if ordered_mods else key
+    return (canonical, ordered_mods, key)
+
+
+def combo_compare_key(combo: str) -> str:
+    canonical, mods, key = normalize_combo(combo)
+    if not canonical:
+        return ""
+    return "+".join(mods + [key.lower()])
+
+
+def load_state() -> dict[str, Any]:
+    if STATE_FILE.is_file():
+        try:
+            data = json.loads(STATE_FILE.read_text("utf-8"))
+            if isinstance(data, dict):
+                return {
+                    "overrides": data.get("overrides") if isinstance(data.get("overrides"), dict) else {},
+                    "custom": data.get("custom") if isinstance(data.get("custom"), list) else [],
+                }
+        except Exception:
+            pass
+    return {"overrides": {}, "custom": []}
+
+
+def lua_escape(s: str) -> str:
+    return (
+        s.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\r", "")
+        .replace("\n", "\\n")
+    )
+
+
+def save_and_reload(state: dict[str, Any]) -> tuple[bool, str]:
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp_json = STATE_FILE.with_suffix(".json.tmp")
+    tmp_json.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp_json.replace(STATE_FILE)
+
+    # Generate valid Lua table loaded by hypr/hyprland.lua
+    HYPR_LUA_OVERRIDE.parent.mkdir(parents=True, exist_ok=True)
+    lines = [
+        "-- Auto-generated by Clarity Settings (clarity-keybinds-helper). Do not edit manually.",
+        "return {",
+        "    overrides = {",
+    ]
+    for bid, ov in sorted(state.get("overrides", {}).items()):
+        if not isinstance(ov, dict):
+            continue
+        en_lua = "true" if ov.get("enabled", True) else "false"
+        combo_s = lua_escape(str(ov.get("combo") or ""))
+        lines.append(f'        ["{lua_escape(str(bid))}"] = {{ combo = "{combo_s}", enabled = {en_lua} }},')
+    lines.append("    },")
+    lines.append("    custom = {")
+    for item in state.get("custom", []):
+        if not isinstance(item, dict):
+            continue
+        en_lua = "true" if item.get("enabled", True) else "false"
+        cid = lua_escape(str(item.get("id") or ""))
+        cname = lua_escape(str(item.get("name") or ""))
+        ccombo = lua_escape(str(item.get("combo") or ""))
+        cexec = lua_escape(str(item.get("exec") or ""))
+        lines.append(
+            f'        {{ id = "{cid}", name = "{cname}", combo = "{ccombo}", exec = "{cexec}", enabled = {en_lua} }},'
+        )
+    lines.append("    },")
+    lines.append("}")
+    tmp_lua = HYPR_LUA_OVERRIDE.with_suffix(".lua.tmp")
+    tmp_lua.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    tmp_lua.replace(HYPR_LUA_OVERRIDE)
+
+    if os.environ.get("CLARITY_NO_HYPRCTL") == "1":
+        return (True, "skipped")
+    hyprctl = shutil.which("hyprctl")
+    if not hyprctl:
+        return (True, "no-hyprctl")
+
+    env = dict(os.environ)
+    if not env.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        rt = Path(env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+        socks = sorted(rt.glob("hypr/*/.socket.sock"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if socks:
+            env["HYPRLAND_INSTANCE_SIGNATURE"] = socks[0].parent.name
+    if not env.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        return (True, "no-live-hyprland")
+
+    proc = subprocess.run([hyprctl, "reload"], env=env, capture_output=True, text=True, timeout=6, check=False)
+    if proc.returncode != 0:
+        return (False, (proc.stderr or proc.stdout or "hyprctl reload failed").strip())
+    return (True, "reloaded")
+
+
+def build_merged_items(state: dict[str, Any]) -> list[dict[str, Any]]:
+    cmd = detect_cmd_key()
+    overrides = state.get("overrides", {})
+    items: list[dict[str, Any]] = []
+
+    for base in builtin_catalog(cmd):
+        bid = base["id"]
+        def_combo, _, _ = normalize_combo(base["defaultCombo"])
+        ov = overrides.get(bid) if isinstance(overrides.get(bid), dict) else None
+        enabled = bool(ov.get("enabled", True)) if ov else True
+        cur_combo = def_combo
+        if ov and isinstance(ov.get("combo"), str) and ov["combo"].strip():
+            norm_c, _, _ = normalize_combo(ov["combo"])
+            if norm_c:
+                cur_combo = norm_c
+        _, mods, key = normalize_combo(cur_combo)
+        modified = (combo_compare_key(cur_combo) != combo_compare_key(def_combo)) or (not enabled)
+        items.append({
+            "id": bid,
+            "name": base["name"],
+            "en": base["en"],
+            "category": base["category"],
+            "categoryLabel": CATEGORY_LABELS.get(base["category"], base["category"]),
+            "defaultCombo": def_combo,
+            "combo": cur_combo,
+            "modifiers": mods,
+            "key": key,
+            "isMediaKey": key.upper().startswith("XF86") or key.lower() == "print",
+            "enabled": enabled,
+            "modified": modified,
+            "custom": False,
+            "exec": "",
+            "actionHint": base["actionHint"],
+            "conflictWith": [],
+        })
+
+    for c in state.get("custom", []):
+        if not isinstance(c, dict):
+            continue
+        cid = str(c.get("id") or "")
+        cname = str(c.get("name") or cid)
+        cexec = str(c.get("exec") or "")
+        ccombo, mods, key = normalize_combo(str(c.get("combo") or ""))
+        if not cid or not ccombo or not cexec:
+            continue
+        cat = str(c.get("category") or "custom")
+        if cat not in CATEGORY_LABELS:
+            cat = "custom"
+        items.append({
+            "id": cid,
+            "name": cname,
+            "en": f"{cname} {cexec} custom",
+            "category": cat,
+            "categoryLabel": CATEGORY_LABELS.get(cat, "自定义"),
+            "defaultCombo": ccombo,
+            "combo": ccombo,
+            "modifiers": mods,
+            "key": key,
+            "isMediaKey": key.upper().startswith("XF86") or key.lower() == "print",
+            "enabled": bool(c.get("enabled", True)),
+            "modified": False,
+            "custom": True,
+            "exec": cexec,
+            "actionHint": cexec,
+            "conflictWith": [],
+        })
+
+    # Annotate duplicate active shortcuts
+    by_key: dict[str, list[dict[str, Any]]] = {}
+    for it in items:
+        if not it["enabled"]:
+            continue
+        ck = combo_compare_key(it["combo"])
+        if ck:
+            by_key.setdefault(ck, []).append(it)
+    for group in by_key.values():
+        if len(group) > 1:
+            for it in group:
+                it["conflictWith"] = [o["name"] for o in group if o["id"] != it["id"]]
+
+    return items
+
+
+def find_combo_conflicts(items: list[dict[str, Any]], combo: str, exclude_id: str = "") -> list[dict[str, str]]:
+    ck = combo_compare_key(combo)
+    if not ck:
+        return []
+    hits: list[dict[str, str]] = []
+    for it in items:
+        if it["id"] == exclude_id or not it["enabled"]:
+            continue
+        if combo_compare_key(it["combo"]) == ck:
+            hits.append({"id": it["id"], "name": it["name"], "combo": it["combo"]})
+    return hits
+
+
+def cmd_list() -> None:
+    state = load_state()
+    items = build_merged_items(state)
+    stats = {
+        "total": len(items),
+        "modified": sum(1 for x in items if x["modified"]),
+        "disabled": sum(1 for x in items if not x["enabled"]),
+        "custom": sum(1 for x in items if x["custom"]),
+        "conflicts": sum(1 for x in items if x["conflictWith"]),
+    }
+    jprint({"ok": True, "items": items, "stats": stats, "categories": CATEGORY_LABELS})
+
+
+def cmd_set(args: argparse.Namespace) -> None:
+    state = load_state()
+    items = build_merged_items(state)
+    target = next((x for x in items if x["id"] == args.id), None)
+    if not target:
+        jprint({"ok": False, "error": f"找不到快捷键 ID：{args.id}"}, 1)
+
+    canonical, _, _ = normalize_combo(args.combo)
+    if not canonical:
+        jprint({"ok": False, "error": "快捷键格式无效，请至少包含一个有效按键（例如 SUPER + Shift + S）"}, 1)
+
+    enabled = target["enabled"] if args.enabled is None else (args.enabled.lower() in ("true", "1", "yes", "on"))
+    if enabled:
+        conflicts = find_combo_conflicts(items, canonical, exclude_id=args.id)
+        if conflicts and not args.force:
+            names = "、".join(c["name"] for c in conflicts[:3])
+            jprint({
+                "ok": False,
+                "conflict": True,
+                "conflicts": conflicts,
+                "error": f"快捷键 {canonical} 与「{names}」冲突",
+            }, 2)
+
+    if target["custom"]:
+        for c in state["custom"]:
+            if isinstance(c, dict) and c.get("id") == args.id:
+                c["combo"] = canonical
+                c["enabled"] = enabled
+                break
+    else:
+        if combo_compare_key(canonical) == combo_compare_key(target["defaultCombo"]) and enabled:
+            state["overrides"].pop(args.id, None)
+        else:
+            state["overrides"][args.id] = {"combo": canonical, "enabled": enabled}
+
+    ok_rel, detail = save_and_reload(state)
+    if not ok_rel:
+        jprint({"ok": False, "error": f"已保存但 Hyprland 重载失败：{detail}"}, 1)
+    jprint({"ok": True, "id": args.id, "combo": canonical, "enabled": enabled, "reload": detail})
+
+
+def cmd_toggle(args: argparse.Namespace) -> None:
+    state = load_state()
+    items = build_merged_items(state)
+    target = next((x for x in items if x["id"] == args.id), None)
+    if not target:
+        jprint({"ok": False, "error": f"找不到快捷键 ID：{args.id}"}, 1)
+
+    enabled = args.enabled.lower() in ("true", "1", "yes", "on")
+    if target["custom"]:
+        for c in state["custom"]:
+            if isinstance(c, dict) and c.get("id") == args.id:
+                c["enabled"] = enabled
+                break
+    else:
+        if enabled and combo_compare_key(target["combo"]) == combo_compare_key(target["defaultCombo"]):
+            state["overrides"].pop(args.id, None)
+        else:
+            state["overrides"][args.id] = {"combo": target["combo"], "enabled": enabled}
+
+    ok_rel, detail = save_and_reload(state)
+    if not ok_rel:
+        jprint({"ok": False, "error": f"已保存但 Hyprland 重载失败：{detail}"}, 1)
+    jprint({"ok": True, "id": args.id, "enabled": enabled, "reload": detail})
+
+
+def cmd_reset(args: argparse.Namespace) -> None:
+    state = load_state()
+    if args.all:
+        state["overrides"] = {}
+    elif args.id:
+        state["overrides"].pop(args.id, None)
+    else:
+        jprint({"ok": False, "error": "请指定 --id 或 --all"}, 1)
+    ok_rel, detail = save_and_reload(state)
+    if not ok_rel:
+        jprint({"ok": False, "error": f"已重置但 Hyprland 重载失败：{detail}"}, 1)
+    jprint({"ok": True, "reset": "all" if args.all else args.id, "reload": detail})
+
+
+def cmd_add(args: argparse.Namespace) -> None:
+    name = (args.name or "").strip()
+    exec_cmd = (args.exec_cmd or "").strip()
+    canonical, _, _ = normalize_combo(args.combo or "")
+    if not name:
+        jprint({"ok": False, "error": "请填写快捷键名称"}, 1)
+    if not canonical:
+        jprint({"ok": False, "error": "请录制或输入有效快捷键"}, 1)
+    if not exec_cmd:
+        jprint({"ok": False, "error": "请填写要执行的命令"}, 1)
+
+    state = load_state()
+    items = build_merged_items(state)
+    conflicts = find_combo_conflicts(items, canonical)
+    if conflicts and not args.force:
+        names = "、".join(c["name"] for c in conflicts[:3])
+        jprint({
+            "ok": False,
+            "conflict": True,
+            "conflicts": conflicts,
+            "error": f"快捷键 {canonical} 与「{names}」冲突",
+        }, 2)
+
+    slug = re.sub(r"[^a-z0-9_-]+", "-", name.lower()).strip("-_") or "shortcut"
+    existing_ids = {x["id"] for x in items}
+    cid = f"custom-{slug}"
+    n = 2
+    while cid in existing_ids:
+        cid = f"custom-{slug}-{n}"
+        n += 1
+
+    cat = args.category if args.category in CATEGORY_LABELS else "custom"
+    entry = {
+        "id": cid,
+        "name": name,
+        "combo": canonical,
+        "exec": exec_cmd,
+        "category": cat,
+        "enabled": True,
+    }
+    state["custom"].append(entry)
+    ok_rel, detail = save_and_reload(state)
+    if not ok_rel:
+        jprint({"ok": False, "error": f"已添加但 Hyprland 重载失败：{detail}"}, 1)
+    jprint({"ok": True, "item": entry, "reload": detail})
+
+
+def cmd_remove(args: argparse.Namespace) -> None:
+    state = load_state()
+    before = len(state["custom"])
+    state["custom"] = [c for c in state["custom"] if not (isinstance(c, dict) and c.get("id") == args.id)]
+    if len(state["custom"]) == before:
+        jprint({"ok": False, "error": f"找不到自定义快捷键：{args.id}"}, 1)
+    ok_rel, detail = save_and_reload(state)
+    if not ok_rel:
+        jprint({"ok": False, "error": f"已删除但 Hyprland 重载失败：{detail}"}, 1)
+    jprint({"ok": True, "removed": args.id, "reload": detail})
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(prog="clarity-keybinds-helper")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("list")
+
+    p_set = sub.add_parser("set")
+    p_set.add_argument("--id", required=True)
+    p_set.add_argument("--combo", required=True)
+    p_set.add_argument("--enabled", default=None)
+    p_set.add_argument("--force", action="store_true")
+
+    p_tog = sub.add_parser("toggle")
+    p_tog.add_argument("--id", required=True)
+    p_tog.add_argument("--enabled", required=True)
+
+    p_rst = sub.add_parser("reset")
+    p_rst.add_argument("--id", default="")
+    p_rst.add_argument("--all", action="store_true")
+
+    p_add = sub.add_parser("add")
+    p_add.add_argument("--name", required=True)
+    p_add.add_argument("--combo", required=True)
+    p_add.add_argument("--exec", dest="exec_cmd", required=True)
+    p_add.add_argument("--category", default="custom")
+    p_add.add_argument("--force", action="store_true")
+
+    p_rm = sub.add_parser("remove")
+    p_rm.add_argument("--id", required=True)
+
+    args = parser.parse_args()
+    if args.cmd == "list":
+        cmd_list()
+    elif args.cmd == "set":
+        cmd_set(args)
+    elif args.cmd == "toggle":
+        cmd_toggle(args)
+    elif args.cmd == "reset":
+        cmd_reset(args)
+    elif args.cmd == "add":
+        cmd_add(args)
+    elif args.cmd == "remove":
+        cmd_remove(args)
+
+
+if __name__ == "__main__":
+    main()

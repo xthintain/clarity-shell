@@ -76,6 +76,7 @@ if python3 -m py_compile "$ROOT/apps/clarity-network/clarity-network" 2>/dev/nul
 if python3 -m py_compile "$ROOT/apps/clarity-settings/clarity-settings" 2>/dev/null; then pass "clarity-settings (python3 py_compile)"; else fail "clarity-settings syntax"; fi
 if python3 -m py_compile "$ROOT/scripts/clarity-desktop-helper" 2>/dev/null; then pass "clarity-desktop-helper (python3 py_compile)"; else fail "clarity-desktop-helper syntax"; fi
 if python3 -m py_compile "$ROOT/scripts/clarity-autostart-helper" 2>/dev/null; then pass "clarity-autostart-helper (python3 py_compile)"; else fail "clarity-autostart-helper syntax"; fi
+if python3 -m py_compile "$ROOT/scripts/clarity-keybinds-helper" 2>/dev/null; then pass "clarity-keybinds-helper (python3 py_compile)"; else fail "clarity-keybinds-helper syntax"; fi
 if python3 -m py_compile "$ROOT/scripts/pkg" 2>/dev/null; then pass "pkg (python3 py_compile)"; else fail "pkg syntax"; fi
 if [[ -f "$ROOT/system/clarity-session.target" ]]; then pass "clarity-session.target present"; else fail "missing system/clarity-session.target"; fi
 if [[ -f "$ROOT/hyprpm.toml" && -f "$ROOT/plugins/clarity-wm/Makefile" ]]; then
@@ -843,6 +844,57 @@ if (
     pass "install.sh CLI: --list-steps, --status, and --dry-run --only"
 else
     fail "install.sh CLI: --list-steps, --status, and --dry-run --only"
+fi
+
+# 6p. clarity-keybinds-helper: lists, overrides, detects conflicts, writes valid Lua, adds/removes custom shortcuts
+if python3 - "$ROOT/scripts/clarity-keybinds-helper" "$UT_DIR/keybinds-ut" <<'PYEOF'
+import json, os, shutil, subprocess, sys
+from pathlib import Path
+
+helper, base = Path(sys.argv[1]), Path(sys.argv[2])
+cfg = base / "config"
+cfg.mkdir(parents=True, exist_ok=True)
+env = {**os.environ, "XDG_CONFIG_HOME": str(cfg), "CLARITY_NO_HYPRCTL": "1"}
+
+def run_json(*args: str, expect_rc: int = 0) -> dict:
+    p = subprocess.run([sys.executable, str(helper), *args], env=env, capture_output=True, text=True, check=False)
+    assert p.returncode == expect_rc, (p.returncode, p.stdout, p.stderr)
+    return json.loads(p.stdout)
+
+lst = run_json("list")
+assert lst["ok"] and lst["stats"]["total"] >= 40, lst["stats"]
+
+# Override built-in terminal shortcut and verify Lua file generation
+res = run_json("set", "--id", "terminal", "--combo", "SUPER + SHIFT + Return")
+assert res["ok"] and res["combo"] == "SUPER + SHIFT + Return", res
+lua_file = cfg / "hypr" / "clarity-keybinds.lua"
+assert lua_file.is_file(), lua_file
+lua_txt = lua_file.read_text("utf-8")
+assert '["terminal"]' in lua_txt and 'SUPER + SHIFT + Return' in lua_txt, lua_txt
+if shutil.which("luac"):
+    subprocess.run(["luac", "-p", str(lua_file)], check=True)
+
+# Conflict detection rejects duplicate combo without --force
+conf = run_json("set", "--id", "files", "--combo", "SUPER + SHIFT + Return", expect_rc=2)
+assert conf["ok"] is False and conf["conflict"] is True, conf
+
+# Add, toggle, and remove custom shortcut
+added = run_json("add", "--name", "My Note", "--combo", "CTRL + ALT + N", "--exec", "clarity-term")
+cid = added["item"]["id"]
+assert added["ok"] and cid.startswith("custom-"), added
+run_json("toggle", "--id", cid, "--enabled", "false")
+after_tog = run_json("list")
+c_item = [x for x in after_tog["items"] if x["id"] == cid][0]
+assert c_item["enabled"] is False, c_item
+run_json("remove", "--id", cid)
+run_json("reset", "--all")
+final = run_json("list")
+assert final["stats"]["modified"] == 0 and final["stats"]["custom"] == 0, final["stats"]
+PYEOF
+then
+    pass "clarity-keybinds-helper: overrides, conflict check, valid Lua output, custom add/remove, reset"
+else
+    fail "clarity-keybinds-helper: overrides, conflict check, valid Lua output, custom add/remove, reset"
 fi
 
 echo

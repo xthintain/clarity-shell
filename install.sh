@@ -1219,6 +1219,11 @@ deploy_clarity_settings() {
             run gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" >/dev/null 2>&1 || true
         fi
     fi
+    local kb_helper="$SCRIPT_DIR/scripts/clarity-keybinds-helper"
+    if [[ -f "$kb_helper" ]]; then
+        log "Installing Clarity Keybinds helper to $HOME/.local/bin/clarity-keybinds-helper"
+        run install -Dm755 "$kb_helper" "$HOME/.local/bin/clarity-keybinds-helper"
+    fi
 }
 
 deploy_autostart_manager() {

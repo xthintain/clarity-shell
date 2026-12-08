@@ -47,6 +47,7 @@ TOUCHPAD_SCRIPT = CONFIG_BASE / "hypr" / "scripts" / "touchpad-toggle.sh"
 TOUCHPAD_STATE = CACHE_BASE / "hypr_touchpad_state"
 DESKTOP_HELPER = Path.home() / ".local" / "bin" / "clarity-desktop-helper"
 AUTOSTART_HELPER = Path.home() / ".local" / "bin" / "clarity-autostart-helper"
+KEYBINDS_HELPER = Path.home() / ".local" / "bin" / "clarity-keybinds-helper"
 NETWORK_APP = Path.home() / ".local" / "bin" / "clarity-network"
 
 CLARITY_THEMES: Dict[str, Dict[str, str]] = {
@@ -144,6 +145,7 @@ NAV_GROUPS: List[List[Tuple[str, str, str, str]]] = [
     ],
     [
         ("keyboard", "键盘", "preferences-desktop-keyboard-symbolic", "#8E8E93"),
+        ("shortcuts", "快捷键", "preferences-desktop-keyboard-shortcuts-symbolic", "#5856D6"),
         ("touchpad", "触摸板", "input-touchpad-symbolic", "#48484A"),
         ("fonts", "字体", "font-x-generic-symbolic", "#AF52DE"),
     ],
@@ -250,6 +252,111 @@ def run_autostart_json(args: List[str], timeout: int = 12) -> Dict[str, Any]:
         return json.loads(out.strip() or "{}")
     except Exception:
         return {"ok": False, "error": err.strip() or f"helper exited with code {rc}"}
+
+
+def run_keybinds_json(args: List[str], timeout: int = 12) -> Dict[str, Any]:
+    helper = str(KEYBINDS_HELPER) if KEYBINDS_HELPER.is_file() else (shutil.which("clarity-keybinds-helper") or "")
+    if not helper:
+        return {"ok": False, "error": "未找到 clarity-keybinds-helper（请重新运行 install.sh）"}
+    rc, out, err = run_cmd([sys.executable, helper, *args], timeout=timeout)
+    try:
+        return json.loads(out.strip() or "{}")
+    except Exception:
+        return {"ok": False, "error": err.strip() or f"helper exited with code {rc}"}
+
+
+_GDK_MOD_KEYS = {
+    "Control_L", "Control_R", "Shift_L", "Shift_R", "Alt_L", "Alt_R",
+    "Super_L", "Super_R", "Meta_L", "Meta_R", "Hyper_L", "Hyper_R",
+    "ISO_Level3_Shift", "Caps_Lock", "Num_Lock",
+}
+
+_GDK_KEY_MAP = {
+    "space": "Space",
+    "Return": "Return",
+    "KP_Enter": "Return",
+    "Escape": "Escape",
+    "Tab": "Tab",
+    "ISO_Left_Tab": "Tab",
+    "BackSpace": "BackSpace",
+    "Delete": "Delete",
+    "Insert": "Insert",
+    "Home": "Home",
+    "End": "End",
+    "Page_Up": "Page_Up",
+    "Page_Down": "Page_Down",
+    "Left": "Left",
+    "Right": "Right",
+    "Up": "Up",
+    "Down": "Down",
+    "Print": "Print",
+    "comma": "comma",
+    "period": "period",
+    "slash": "slash",
+    "backslash": "backslash",
+    "minus": "minus",
+    "equal": "equal",
+    "grave": "grave",
+    "semicolon": "semicolon",
+    "apostrophe": "apostrophe",
+    "bracketleft": "bracketleft",
+    "bracketright": "bracketright",
+}
+
+_KEYCAP_DISPLAY = {
+    "SUPER": "⌘ Super",
+    "CTRL": "⌃ Ctrl",
+    "ALT": "⌥ Alt",
+    "SHIFT": "⇧ Shift",
+    "Space": "Space",
+    "Return": "↵ Enter",
+    "Escape": "Esc",
+    "Left": "←",
+    "Right": "→",
+    "Up": "↑",
+    "Down": "↓",
+    "comma": ",",
+    "period": ".",
+    "BackSpace": "⌫",
+    "Delete": "Del",
+}
+
+
+def gdk_event_to_hypr_combo(keyval: int, state: Gdk.ModifierType) -> str:
+    """Convert a GTK4 key-pressed event into a canonical Hyprland combo string."""
+    raw_name = Gdk.keyval_name(keyval) or ""
+    if not raw_name or raw_name in _GDK_MOD_KEYS:
+        return ""
+    key = _GDK_KEY_MAP.get(raw_name, raw_name)
+    if len(key) == 1 and key.isalpha():
+        key = key.upper()
+    elif key.startswith("KP_") and len(key) == 4 and key[3].isdigit():
+        key = key[3]
+    mods: List[str] = []
+    if state & Gdk.ModifierType.CONTROL_MASK:
+        mods.append("CTRL")
+    if (state & Gdk.ModifierType.SUPER_MASK) or (state & Gdk.ModifierType.META_MASK):
+        mods.append("SUPER")
+    if state & Gdk.ModifierType.ALT_MASK:
+        mods.append("ALT")
+    if state & Gdk.ModifierType.SHIFT_MASK:
+        mods.append("SHIFT")
+    return " + ".join(mods + [key]) if mods else key
+
+
+def build_keycap_box(combo: str) -> Gtk.Box:
+    row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+    row.set_valign(Gtk.Align.CENTER)
+    tokens = [t.strip() for t in re.split(r"\s*\+\s*", str(combo or "").strip()) if t.strip()]
+    for idx, tok in enumerate(tokens):
+        if idx > 0:
+            plus = Gtk.Label(label="+")
+            plus.add_css_class("cs-muted")
+            row.append(plus)
+        cap = Gtk.Label(label=_KEYCAP_DISPLAY.get(tok, _KEYCAP_DISPLAY.get(tok.upper(), tok)))
+        cap.add_css_class("cs-keycap")
+        row.append(cap)
+    return row
 
 
 def format_size(size_bytes: int) -> str:
@@ -400,6 +507,13 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
         self._as_icon = "system-run-symbolic"
         self._as_delay_buttons: Dict[int, Gtk.Button] = {}
         self._as_installed_apps: List[Dict[str, str]] = []
+
+        # Shortcuts manager state
+        self._kb_items: List[Dict[str, Any]] = []
+        self._kb_cat_filter = "all"
+        self._kb_mod_filter = "all"
+        self._kb_cat_buttons: Dict[str, Gtk.Button] = {}
+        self._kb_mod_buttons: Dict[str, Gtk.Button] = {}
 
         self._build_ui()
         self._apply_theme(self._theme_name)
@@ -661,6 +775,39 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
             font-size: 11px;
             font-weight: 600;
         }}
+        .cs-keycap {{
+            background-color: {t["surface_alt"]};
+            color: {t["text"]};
+            border: 1px solid {t["card_border"]};
+            border-bottom-width: 2px;
+            border-radius: 6px;
+            padding: 2px 7px;
+            font-family: "JetBrains Mono", monospace;
+            font-size: 11px;
+            font-weight: 600;
+        }}
+        .cs-badge-mod {{
+            background-color: rgba(255, 159, 10, 0.18);
+            color: #ff9f0a;
+            border-radius: 999px;
+            padding: 1px 7px;
+            font-size: 10.5px;
+            font-weight: 600;
+        }}
+        .cs-badge-custom {{
+            background-color: {t["accent_soft"]};
+            color: {t["accent"]};
+            border-radius: 999px;
+            padding: 1px 7px;
+            font-size: 10.5px;
+            font-weight: 600;
+        }}
+        .cs-recorder-box {{
+            background-color: {t["surface_alt"]};
+            border: 2px dashed {t["accent"]};
+            border-radius: 12px;
+            padding: 18px 14px;
+        }}
         entry {{
             background-color: {t["surface_alt"]};
             color: {t["text"]};
@@ -700,7 +847,10 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
             self.close()
             return True
         if (state & Gdk.ModifierType.CONTROL_MASK) and keyval == Gdk.KEY_f:
-            self._search_entry.grab_focus()
+            if self._current_page == "shortcuts" and hasattr(self, "_kb_search_entry"):
+                self._kb_search_entry.grab_focus()
+            else:
+                self._search_entry.grab_focus()
             return True
         return False
 
@@ -807,6 +957,7 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
             "notifications": self._build_notifications_page,
             "sound": self._build_sound_page,
             "keyboard": self._build_keyboard_page,
+            "shortcuts": self._build_shortcuts_page,
             "touchpad": self._build_touchpad_page,
             "fonts": self._build_fonts_page,
             "language": self._build_language_page,
@@ -3045,8 +3196,636 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
         rc2.append(delay_sc)
         rc2.append(delay_lbl)
         card.append(make_row("重复前延迟", "长按多久后开始连续重复输入", rc2))
+        add_divider(card)
+
+        go_kb = Gtk.Button(label="打开快捷键管理 →")
+        go_kb.add_css_class("cs-btn-primary")
+        go_kb.connect("clicked", lambda _b: self.select_page("shortcuts"))
+        card.append(make_row("全局快捷键", "搜索、筛选、录制修改系统快捷键或新增自定义热键", go_kb))
         box.append(card)
         return box
+
+    # =========================================================================
+    # Page 11b: Keyboard Shortcuts (Search, Filter, Record & Custom Bindings)
+    # =========================================================================
+    def _build_shortcuts_page(self) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+
+        # 1. Search & multi-dimensional filter card
+        top_card = make_card()
+        search_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        search_row.add_css_class("cs-row")
+
+        self._kb_search_entry = Gtk.SearchEntry()
+        self._kb_search_entry.set_placeholder_text("搜索快捷键功能、英文关键词或按键组合（如：截图 / 终端 / SUPER+Space / Tab）…")
+        self._kb_search_entry.set_hexpand(True)
+        self._kb_search_entry.connect("search-changed", lambda _e: self._kb_render_list())
+        search_row.append(self._kb_search_entry)
+
+        self._kb_count_pill = Gtk.Label(label="0 项")
+        self._kb_count_pill.add_css_class("cs-pill-off")
+        search_row.append(self._kb_count_pill)
+
+        add_btn = Gtk.Button(label="+ 新增自定义")
+        add_btn.add_css_class("cs-btn-primary")
+        add_btn.connect("clicked", lambda _b: self._kb_open_add_dialog())
+        search_row.append(add_btn)
+
+        reset_all_btn = Gtk.Button(label="全部恢复默认")
+        reset_all_btn.add_css_class("cs-btn")
+        reset_all_btn.connect("clicked", lambda _b: self._kb_reset_all())
+        search_row.append(reset_all_btn)
+        top_card.append(search_row)
+
+        add_divider(top_card)
+
+        # Category filter chips
+        cat_wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        cat_wrap.add_css_class("cs-row")
+        cat_flow = Gtk.FlowBox()
+        cat_flow.set_selection_mode(Gtk.SelectionMode.NONE)
+        cat_flow.set_column_spacing(6)
+        cat_flow.set_row_spacing(6)
+        self._kb_cat_buttons.clear()
+        for ckey, clabel in (
+            ("all", "全部分类"),
+            ("apps", "应用启动"),
+            ("window", "窗口管理"),
+            ("workspace", "工作区"),
+            ("system", "系统与面板"),
+            ("editing", "文本编辑"),
+            ("media", "媒体与硬件"),
+            ("custom", "自定义"),
+        ):
+            cb = Gtk.Button(label=clabel)
+            cb.add_css_class("cs-chip")
+            if ckey == self._kb_cat_filter:
+                cb.add_css_class("active")
+            cb.connect("clicked", lambda _b, k=ckey: self._kb_set_cat_filter(k))
+            self._kb_cat_buttons[ckey] = cb
+            cat_flow.append(cb)
+        cat_wrap.append(cat_flow)
+
+        # Modifier & status filter chips
+        mod_flow = Gtk.FlowBox()
+        mod_flow.set_selection_mode(Gtk.SelectionMode.NONE)
+        mod_flow.set_column_spacing(6)
+        mod_flow.set_row_spacing(6)
+        self._kb_mod_buttons.clear()
+        for mkey, mlabel in (
+            ("all", "不限修饰键/状态"),
+            ("SUPER", "⌘ SUPER"),
+            ("CTRL", "⌃ CTRL"),
+            ("ALT", "⌥ ALT"),
+            ("SHIFT", "⇧ SHIFT"),
+            ("MEDIA", "媒体 / Print 键"),
+            ("MODIFIED", "已修改"),
+            ("DISABLED", "已禁用"),
+            ("CONFLICT", "仅冲突"),
+        ):
+            mb = Gtk.Button(label=mlabel)
+            mb.add_css_class("cs-chip")
+            if mkey == self._kb_mod_filter:
+                mb.add_css_class("active")
+            mb.connect("clicked", lambda _b, k=mkey: self._kb_set_mod_filter(k))
+            self._kb_mod_buttons[mkey] = mb
+            mod_flow.append(mb)
+        cat_wrap.append(mod_flow)
+        top_card.append(cat_wrap)
+        box.append(top_card)
+
+        # 2. Inline status bar
+        self._kb_status_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self._kb_status_bar.add_css_class("cs-action-bar")
+        self._kb_status_lbl = Gtk.Label(label="点击任意条目右侧「修改」即可按下键盘组合键录制新热键，保存后立即热重载 Hyprland 生效")
+        self._kb_status_lbl.set_xalign(0.0)
+        self._kb_status_lbl.set_hexpand(True)
+        self._kb_status_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        self._kb_status_lbl.add_css_class("cs-muted")
+        self._kb_status_bar.append(self._kb_status_lbl)
+
+        ref_btn = Gtk.Button(label="刷新")
+        ref_btn.add_css_class("cs-btn")
+        ref_btn.connect("clicked", lambda _b: self._kb_refresh())
+        self._kb_status_bar.append(ref_btn)
+        box.append(self._kb_status_bar)
+
+        # 3. Shortcut list card
+        self._kb_list_card = make_card()
+        box.append(self._kb_list_card)
+
+        self._page_refreshers["shortcuts"] = self._kb_refresh
+        return box
+
+    def _kb_set_status(self, kind: str, text: str) -> None:
+        self._kb_status_bar.remove_css_class("success")
+        self._kb_status_bar.remove_css_class("error")
+        self._kb_status_lbl.remove_css_class("cs-muted")
+        self._kb_status_lbl.remove_css_class("cs-ok-text")
+        self._kb_status_lbl.remove_css_class("cs-err-text")
+        if kind == "success":
+            self._kb_status_bar.add_css_class("success")
+            self._kb_status_lbl.add_css_class("cs-ok-text")
+        elif kind == "error":
+            self._kb_status_bar.add_css_class("error")
+            self._kb_status_lbl.add_css_class("cs-err-text")
+        else:
+            self._kb_status_lbl.add_css_class("cs-muted")
+        self._kb_status_lbl.set_text(text)
+
+    def _kb_set_cat_filter(self, key: str) -> None:
+        self._kb_cat_filter = key
+        for k, b in self._kb_cat_buttons.items():
+            if k == key:
+                b.add_css_class("active")
+            else:
+                b.remove_css_class("active")
+        self._kb_render_list()
+
+    def _kb_set_mod_filter(self, key: str) -> None:
+        self._kb_mod_filter = key
+        for k, b in self._kb_mod_buttons.items():
+            if k == key:
+                b.add_css_class("active")
+            else:
+                b.remove_css_class("active")
+        self._kb_render_list()
+
+    def _kb_refresh(self) -> None:
+        def _bg() -> None:
+            res = run_keybinds_json(["list"], timeout=10)
+            def _apply() -> None:
+                if not res.get("ok"):
+                    self._kb_set_status("error", str(res.get("error", "无法读取快捷键列表")))
+                    return
+                self._kb_items = list(res.get("items", []))
+                stats = res.get("stats", {})
+                if stats.get("conflicts", 0) > 0:
+                    self._kb_set_status("error", f"检测到 {stats['conflicts']} 条存在按键冲突的快捷键，可点「仅冲突」筛选查看")
+                self._kb_render_list()
+            GLib.idle_add(_apply)
+        threading.Thread(target=_bg, daemon=True).start()
+
+    def _kb_matches_filter(self, it: Dict[str, Any], q: str) -> bool:
+        if self._kb_cat_filter != "all" and it.get("category") != self._kb_cat_filter:
+            return False
+        mf = self._kb_mod_filter
+        mods = [str(m).upper() for m in it.get("modifiers", [])]
+        if mf in ("SUPER", "CTRL", "ALT", "SHIFT"):
+            if mf not in mods:
+                return False
+        elif mf == "MEDIA":
+            if not it.get("isMediaKey"):
+                return False
+        elif mf == "MODIFIED":
+            if not it.get("modified"):
+                return False
+        elif mf == "DISABLED":
+            if it.get("enabled", True):
+                return False
+        elif mf == "CONFLICT":
+            if not it.get("conflictWith"):
+                return False
+        if not q:
+            return True
+        hay = " ".join([
+            str(it.get("name", "")),
+            str(it.get("en", "")),
+            str(it.get("categoryLabel", "")),
+            str(it.get("combo", "")),
+            str(it.get("combo", "")).replace(" ", ""),
+            str(it.get("defaultCombo", "")),
+            str(it.get("actionHint", "")),
+            str(it.get("exec", "")),
+        ]).lower()
+        # Support multi-token space-separated queries (all tokens must match)
+        tokens = [t for t in q.split() if t]
+        return all(tok in hay for tok in tokens)
+
+    def _kb_render_list(self) -> None:
+        self._clear_box(self._kb_list_card)
+        q = self._kb_search_entry.get_text().strip().lower() if hasattr(self, "_kb_search_entry") else ""
+        filtered = [it for it in self._kb_items if self._kb_matches_filter(it, q)]
+        self._kb_count_pill.set_text(f"显示 {len(filtered)} / {len(self._kb_items)} 项")
+
+        if not filtered:
+            clear_btn = Gtk.Button(label="清除筛选条件")
+            clear_btn.add_css_class("cs-btn")
+            clear_btn.connect("clicked", lambda _b: self._kb_clear_filters())
+            self._kb_list_card.append(make_row("没有匹配的快捷键", "尝试更换搜索关键词或重置分类与修饰键筛选", clear_btn))
+            return
+
+        for idx, it in enumerate(filtered):
+            if idx > 0:
+                add_divider(self._kb_list_card)
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            row.add_css_class("cs-row")
+
+            left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+            left.set_hexpand(True)
+            left.set_valign(Gtk.Align.CENTER)
+
+            title_line = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            t_lbl = Gtk.Label(label=str(it.get("name", "")))
+            t_lbl.set_xalign(0.0)
+            t_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            t_lbl.add_css_class("cs-row-title")
+            if not it.get("enabled", True):
+                t_lbl.set_opacity(0.55)
+            title_line.append(t_lbl)
+
+            cat_pill = Gtk.Label(label=str(it.get("categoryLabel", "")))
+            cat_pill.add_css_class("cs-pill-off")
+            title_line.append(cat_pill)
+
+            if it.get("custom"):
+                cp = Gtk.Label(label="自定义")
+                cp.add_css_class("cs-badge-custom")
+                title_line.append(cp)
+            elif it.get("modified"):
+                mp = Gtk.Label(label="已修改")
+                mp.add_css_class("cs-badge-mod")
+                title_line.append(mp)
+
+            conflicts = it.get("conflictWith") or []
+            if conflicts:
+                cf = Gtk.Label(label=f"冲突: {conflicts[0]}")
+                cf.add_css_class("cs-pill-err")
+                title_line.append(cf)
+
+            left.append(title_line)
+
+            sub_parts = [str(it.get("actionHint", ""))]
+            if it.get("modified") and not it.get("custom"):
+                sub_parts.append(f"默认：{it.get('defaultCombo', '')}")
+            sub_lbl = Gtk.Label(label=" · ".join(p for p in sub_parts if p))
+            sub_lbl.set_xalign(0.0)
+            sub_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            sub_lbl.add_css_class("cs-muted")
+            left.append(sub_lbl)
+            row.append(left)
+
+            right = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            right.set_valign(Gtk.Align.CENTER)
+
+            caps = build_keycap_box(str(it.get("combo", "")))
+            if not it.get("enabled", True):
+                caps.set_opacity(0.45)
+            right.append(caps)
+
+            edit_btn = Gtk.Button(label="修改")
+            edit_btn.add_css_class("cs-btn")
+            edit_btn.connect("clicked", lambda _b, item=it: self._kb_open_editor(item))
+            right.append(edit_btn)
+
+            if it.get("modified") and not it.get("custom"):
+                rst_btn = Gtk.Button(label="还原")
+                rst_btn.add_css_class("cs-btn")
+                rst_btn.connect("clicked", lambda _b, bid=str(it["id"]), nm=str(it["name"]): self._kb_reset_one(bid, nm))
+                right.append(rst_btn)
+
+            if it.get("custom"):
+                del_btn = Gtk.Button(label="删除")
+                del_btn.add_css_class("cs-btn-danger")
+                del_btn.connect("clicked", lambda _b, bid=str(it["id"]), nm=str(it["name"]): self._kb_remove_custom(bid, nm))
+                right.append(del_btn)
+
+            sw = Gtk.Switch()
+            sw.set_active(bool(it.get("enabled", True)))
+            sw.set_valign(Gtk.Align.CENTER)
+            sw.connect("state-set", lambda _s, st, bid=str(it["id"]), nm=str(it["name"]): self._kb_toggle(bid, nm, st))
+            right.append(sw)
+
+            row.append(right)
+            self._kb_list_card.append(row)
+
+    def _kb_clear_filters(self) -> None:
+        self._kb_search_entry.set_text("")
+        self._kb_set_cat_filter("all")
+        self._kb_set_mod_filter("all")
+
+    def _kb_toggle(self, bid: str, name: str, enabled: bool) -> bool:
+        def _bg() -> None:
+            res = run_keybinds_json(["toggle", "--id", bid, "--enabled", "true" if enabled else "false"], timeout=10)
+            def _apply() -> None:
+                if res.get("ok"):
+                    self._kb_set_status("success", f"已{'启用' if enabled else '禁用'}「{name}」并重载 Hyprland")
+                    self._kb_refresh()
+                else:
+                    self._kb_set_status("error", str(res.get("error", "切换失败")))
+                    self._kb_refresh()
+            GLib.idle_add(_apply)
+        threading.Thread(target=_bg, daemon=True).start()
+        return False
+
+    def _kb_reset_one(self, bid: str, name: str) -> None:
+        def _bg() -> None:
+            res = run_keybinds_json(["reset", "--id", bid], timeout=10)
+            def _apply() -> None:
+                if res.get("ok"):
+                    self._kb_set_status("success", f"已将「{name}」恢复为默认快捷键")
+                    self._kb_refresh()
+                else:
+                    self._kb_set_status("error", str(res.get("error", "恢复失败")))
+            GLib.idle_add(_apply)
+        threading.Thread(target=_bg, daemon=True).start()
+
+    def _kb_reset_all(self) -> None:
+        def _bg() -> None:
+            res = run_keybinds_json(["reset", "--all"], timeout=10)
+            def _apply() -> None:
+                if res.get("ok"):
+                    self._kb_set_status("success", "已将全部内置快捷键恢复默认并重载 Hyprland")
+                    self._kb_refresh()
+                else:
+                    self._kb_set_status("error", str(res.get("error", "重置失败")))
+            GLib.idle_add(_apply)
+        threading.Thread(target=_bg, daemon=True).start()
+
+    def _kb_remove_custom(self, bid: str, name: str) -> None:
+        def _bg() -> None:
+            res = run_keybinds_json(["remove", "--id", bid], timeout=10)
+            def _apply() -> None:
+                if res.get("ok"):
+                    self._kb_set_status("success", f"已删除自定义快捷键「{name}」")
+                    self._kb_refresh()
+                else:
+                    self._kb_set_status("error", str(res.get("error", "删除失败")))
+            GLib.idle_add(_apply)
+        threading.Thread(target=_bg, daemon=True).start()
+
+    def _kb_open_editor(self, item: Dict[str, Any]) -> None:
+        win = Adw.Window(transient_for=self, modal=True, title=f"修改快捷键 — {item.get('name', '')}")
+        win.set_default_size(500, 340)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        root.set_margin_top(18)
+        root.set_margin_bottom(18)
+        root.set_margin_start(20)
+        root.set_margin_end(20)
+
+        t_lbl = Gtk.Label(label=str(item.get("name", "")))
+        t_lbl.set_xalign(0.0)
+        t_lbl.add_css_class("cs-page-title")
+        root.append(t_lbl)
+
+        sub = Gtk.Label(label=f"当前：{item.get('combo', '')}  ·  默认：{item.get('defaultCombo', '')}")
+        sub.set_xalign(0.0)
+        sub.add_css_class("cs-muted")
+        root.append(sub)
+
+        # Interactive key recording area
+        rec_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        rec_box.add_css_class("cs-recorder-box")
+        rec_box.set_focusable(True)
+
+        rec_hint = Gtk.Label(label="点击下方「开始录制」或直接在此按下新的组合键（按 Esc 取消录制）")
+        rec_hint.set_wrap(True)
+        rec_hint.add_css_class("cs-muted")
+        rec_box.append(rec_hint)
+
+        cap_holder = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        cap_holder.set_halign(Gtk.Align.CENTER)
+        cap_holder.append(build_keycap_box(str(item.get("combo", ""))))
+        rec_box.append(cap_holder)
+        root.append(rec_box)
+
+        manual_entry = Gtk.Entry()
+        manual_entry.set_text(str(item.get("combo", "")))
+        manual_entry.set_placeholder_text("也可以手动输入，例如：SUPER + SHIFT + S 或 XF86Launch1")
+        manual_entry.add_css_class("cs-mono")
+        root.append(manual_entry)
+
+        err_lbl = Gtk.Label(label="")
+        err_lbl.set_xalign(0.0)
+        err_lbl.set_wrap(True)
+        err_lbl.add_css_class("cs-err-text")
+        err_lbl.set_visible(False)
+        root.append(err_lbl)
+
+        recording = {"active": True}
+
+        def _update_preview(combo_str: str) -> None:
+            self._clear_box(cap_holder)
+            if combo_str.strip():
+                cap_holder.append(build_keycap_box(combo_str.strip()))
+
+        manual_entry.connect("changed", lambda e: _update_preview(e.get_text()))
+
+        rec_ctrl = Gtk.EventControllerKey()
+
+        def _on_rec_key(_c: Gtk.EventControllerKey, keyval: int, _keycode: int, state: Gdk.ModifierType) -> bool:
+            if not recording["active"]:
+                return False
+            if keyval == Gdk.KEY_Escape and not (state & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SUPER_MASK | Gdk.ModifierType.ALT_MASK | Gdk.ModifierType.SHIFT_MASK)):
+                recording["active"] = False
+                rec_hint.set_text("已暂停录制，可点击「重新录制」或直接编辑下方文本")
+                return True
+            combo = gdk_event_to_hypr_combo(keyval, state)
+            if not combo:
+                return True
+            manual_entry.set_text(combo)
+            recording["active"] = False
+            rec_hint.set_text(f"已捕获：{combo}（点击「保存并生效」应用，或点「重新录制」）")
+            err_lbl.set_visible(False)
+            return True
+
+        rec_ctrl.connect("key-pressed", _on_rec_key)
+        rec_box.add_controller(rec_ctrl)
+
+        btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        btn_row.set_halign(Gtk.Align.END)
+
+        rec_btn = Gtk.Button(label="重新录制")
+        rec_btn.add_css_class("cs-btn")
+
+        def _start_rec(_b: Gtk.Button) -> None:
+            recording["active"] = True
+            rec_hint.set_text("正在录制… 请直接按下键盘组合键")
+            rec_box.grab_focus()
+
+        rec_btn.connect("clicked", _start_rec)
+        btn_row.append(rec_btn)
+
+        force_btn = Gtk.Button(label="忽略冲突并保存")
+        force_btn.add_css_class("cs-btn-danger")
+        force_btn.set_visible(False)
+        btn_row.append(force_btn)
+
+        cancel_btn = Gtk.Button(label="取消")
+        cancel_btn.add_css_class("cs-btn")
+        cancel_btn.connect("clicked", lambda _b: win.close())
+        btn_row.append(cancel_btn)
+
+        save_btn = Gtk.Button(label="保存并生效")
+        save_btn.add_css_class("cs-btn-primary")
+        btn_row.append(save_btn)
+        root.append(btn_row)
+
+        def _do_save(force: bool) -> None:
+            combo = manual_entry.get_text().strip()
+            if not combo:
+                err_lbl.set_text("请输入或录制有效快捷键")
+                err_lbl.set_visible(True)
+                return
+            save_btn.set_sensitive(False)
+            force_btn.set_sensitive(False)
+            cmd = ["set", "--id", str(item["id"]), "--combo", combo]
+            if force:
+                cmd.append("--force")
+
+            def _bg() -> None:
+                res = run_keybinds_json(cmd, timeout=10)
+                def _apply() -> None:
+                    save_btn.set_sensitive(True)
+                    force_btn.set_sensitive(True)
+                    if res.get("ok"):
+                        win.close()
+                        self._kb_set_status("success", f"已将「{item.get('name', '')}」修改为 {res.get('combo', combo)} 并重载生效")
+                        self._kb_refresh()
+                        return
+                    err_lbl.set_text(str(res.get("error", "保存失败")))
+                    err_lbl.set_visible(True)
+                    if res.get("conflict"):
+                        force_btn.set_visible(True)
+                GLib.idle_add(_apply)
+
+            threading.Thread(target=_bg, daemon=True).start()
+
+        save_btn.connect("clicked", lambda _b: _do_save(False))
+        force_btn.connect("clicked", lambda _b: _do_save(True))
+
+        win.set_content(root)
+        win.present()
+        GLib.idle_add(lambda: (rec_box.grab_focus(), False)[1])
+
+    def _kb_open_add_dialog(self) -> None:
+        win = Adw.Window(transient_for=self, modal=True, title="新增自定义快捷键")
+        win.set_default_size(520, 420)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        root.set_margin_top(18)
+        root.set_margin_bottom(18)
+        root.set_margin_start(20)
+        root.set_margin_end(20)
+
+        t_lbl = Gtk.Label(label="新增自定义快捷键")
+        t_lbl.set_xalign(0.0)
+        t_lbl.add_css_class("cs-page-title")
+        root.append(t_lbl)
+
+        name_entry = Gtk.Entry()
+        name_entry.set_placeholder_text("快捷键名称，例如：打开浏览器 / 打开笔记")
+        root.append(name_entry)
+
+        cmd_entry = Gtk.Entry()
+        cmd_entry.set_placeholder_text("执行命令，例如：google-chrome 或 clarity-term")
+        cmd_entry.add_css_class("cs-mono")
+        root.append(cmd_entry)
+
+        rec_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        rec_box.add_css_class("cs-recorder-box")
+        rec_box.set_focusable(True)
+        rec_hint = Gtk.Label(label="点击此处并按下组合键进行录制，或在下方手动输入")
+        rec_hint.add_css_class("cs-muted")
+        rec_box.append(rec_hint)
+        cap_holder = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        cap_holder.set_halign(Gtk.Align.CENTER)
+        rec_box.append(cap_holder)
+        root.append(rec_box)
+
+        combo_entry = Gtk.Entry()
+        combo_entry.set_placeholder_text("快捷键组合，例如：SUPER + SHIFT + B")
+        combo_entry.add_css_class("cs-mono")
+        root.append(combo_entry)
+
+        err_lbl = Gtk.Label(label="")
+        err_lbl.set_xalign(0.0)
+        err_lbl.set_wrap(True)
+        err_lbl.add_css_class("cs-err-text")
+        err_lbl.set_visible(False)
+        root.append(err_lbl)
+
+        def _update_caps(val: str) -> None:
+            self._clear_box(cap_holder)
+            if val.strip():
+                cap_holder.append(build_keycap_box(val.strip()))
+
+        combo_entry.connect("changed", lambda e: _update_caps(e.get_text()))
+
+        rec_click = Gtk.GestureClick()
+        rec_click.connect("pressed", lambda _g, _n, _x, _y: (rec_box.grab_focus(), rec_hint.set_text("正在录制… 请直接按下键盘组合键")))
+        rec_box.add_controller(rec_click)
+
+        rec_ctrl = Gtk.EventControllerKey()
+
+        def _on_key(_c: Gtk.EventControllerKey, keyval: int, _kc: int, state: Gdk.ModifierType) -> bool:
+            combo = gdk_event_to_hypr_combo(keyval, state)
+            if not combo:
+                return True
+            combo_entry.set_text(combo)
+            rec_hint.set_text(f"已捕获：{combo}")
+            err_lbl.set_visible(False)
+            return True
+
+        rec_ctrl.connect("key-pressed", _on_key)
+        rec_box.add_controller(rec_ctrl)
+
+        btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        btn_row.set_halign(Gtk.Align.END)
+
+        force_btn = Gtk.Button(label="忽略冲突并添加")
+        force_btn.add_css_class("cs-btn-danger")
+        force_btn.set_visible(False)
+        btn_row.append(force_btn)
+
+        cancel_btn = Gtk.Button(label="取消")
+        cancel_btn.add_css_class("cs-btn")
+        cancel_btn.connect("clicked", lambda _b: win.close())
+        btn_row.append(cancel_btn)
+
+        add_btn = Gtk.Button(label="添加并生效")
+        add_btn.add_css_class("cs-btn-primary")
+        btn_row.append(add_btn)
+        root.append(btn_row)
+
+        def _do_add(force: bool) -> None:
+            nm = name_entry.get_text().strip()
+            ex = cmd_entry.get_text().strip()
+            cb = combo_entry.get_text().strip()
+            if not nm or not ex or not cb:
+                err_lbl.set_text("请完整填写名称、执行命令与快捷键组合")
+                err_lbl.set_visible(True)
+                return
+            add_btn.set_sensitive(False)
+            force_btn.set_sensitive(False)
+            cmd = ["add", "--name", nm, "--combo", cb, "--exec", ex]
+            if force:
+                cmd.append("--force")
+
+            def _bg() -> None:
+                res = run_keybinds_json(cmd, timeout=10)
+                def _apply() -> None:
+                    add_btn.set_sensitive(True)
+                    force_btn.set_sensitive(True)
+                    if res.get("ok"):
+                        win.close()
+                        self._kb_set_status("success", f"已添加自定义快捷键「{nm}」({cb}) 并重载生效")
+                        self._kb_refresh()
+                        return
+                    err_lbl.set_text(str(res.get("error", "添加失败")))
+                    err_lbl.set_visible(True)
+                    if res.get("conflict"):
+                        force_btn.set_visible(True)
+                GLib.idle_add(_apply)
+
+            threading.Thread(target=_bg, daemon=True).start()
+
+        add_btn.connect("clicked", lambda _b: _do_add(False))
+        force_btn.connect("clicked", lambda _b: _do_add(True))
+
+        win.set_content(root)
+        win.present()
 
     # =========================================================================
     # Page 12: Touchpad

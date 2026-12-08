@@ -415,27 +415,50 @@ hl.layer_rule({
 })
 
 -- ============================================================================
--- macOS Shortcut Suite
+-- macOS Shortcut Suite (with user override layer: ~/.config/hypr/clarity-keybinds.lua)
 -- ============================================================================
+local _kb_overrides = {}
+local _kb_custom = {}
+if home ~= "" then
+    local _kb_ok, _kb_data = pcall(dofile, home .. "/.config/hypr/clarity-keybinds.lua")
+    if _kb_ok and type(_kb_data) == "table" then
+        if type(_kb_data.overrides) == "table" then _kb_overrides = _kb_data.overrides end
+        if type(_kb_data.custom) == "table" then _kb_custom = _kb_data.custom end
+    end
+end
+
+local function bind_entry(id, default_combo, action, opts)
+    local ov = _kb_overrides[id]
+    if type(ov) == "table" then
+        if ov.enabled == false then
+            return
+        end
+        if type(ov.combo) == "string" and ov.combo ~= "" then
+            default_combo = ov.combo
+        end
+    end
+    hl.bind(default_combo, action, opts)
+end
+
 -- SUPER+Space is the Clarity launcher (DesktopEntries); vicinae stays on
 -- SUPER+SHIFT+Space as a fallback backend.
-hl.bind(cmd .. " + Space", hl.dsp.exec_cmd("qs -c clarity-shell ipc call launcher toggle"), { description = "Clarity Spotlight launcher" })
-hl.bind(cmd .. " + SHIFT + Space", hl.dsp.exec_cmd(launcher), { description = "Vicinae launcher (fallback)" })
-hl.bind(cmd .. " + Return", hl.dsp.exec_cmd(terminal), { description = "Open Terminal" })
-hl.bind("CTRL + SHIFT + Escape", hl.dsp.exec_cmd(monitor), { description = "Clarity Task Manager" })
-hl.bind(cmd .. " + Escape",      hl.dsp.exec_cmd(monitor), { description = "Clarity Task Manager" })
-hl.bind(cmd .. " + E",      hl.dsp.exec_cmd(files), { description = "Clarity Files" })
+bind_entry("launcher",          cmd .. " + Space",         hl.dsp.exec_cmd("qs -c clarity-shell ipc call launcher toggle"), { description = "Clarity Spotlight launcher" })
+bind_entry("launcher_fallback", cmd .. " + SHIFT + Space", hl.dsp.exec_cmd(launcher), { description = "Vicinae launcher (fallback)" })
+bind_entry("terminal",          cmd .. " + Return",        hl.dsp.exec_cmd(terminal), { description = "Open Terminal" })
+bind_entry("task_manager_ctrl", "CTRL + SHIFT + Escape",   hl.dsp.exec_cmd(monitor),  { description = "Clarity Task Manager" })
+bind_entry("task_manager",      cmd .. " + Escape",        hl.dsp.exec_cmd(monitor),  { description = "Clarity Task Manager" })
+bind_entry("files",             cmd .. " + E",             hl.dsp.exec_cmd(files),    { description = "Clarity Files" })
 
 -- ⌘ , : Clarity settings native independent window (macOS System Settings shortcut).
-hl.bind(cmd .. " + comma", hl.dsp.exec_cmd(settings), { description = "Clarity Settings" })
+bind_entry("settings", cmd .. " + comma", hl.dsp.exec_cmd(settings), { description = "Clarity Settings" })
 
 -- ⌘ + N : Notification history center (Clarity Shell v4)
-hl.bind(cmd .. " + N", hl.dsp.exec_cmd("qs -c clarity-shell ipc call nc toggle"), { description = "Notification history" })
+bind_entry("notifications", cmd .. " + N", hl.dsp.exec_cmd("qs -c clarity-shell ipc call nc toggle"), { description = "Notification history" })
 
 -- ⌘ + Q : Graceful Close — dismiss open Clarity Shell panel/overlay first
 -- (Settings, Finder, Launcher, Clipboard, Control Center, etc.), otherwise
 -- close the active application window (matches CSD ×).
-hl.bind(cmd .. " + Q", hl.dsp.exec_cmd(
+bind_entry("close_window", cmd .. " + Q", hl.dsp.exec_cmd(
     "sh -c 'res=$(qs -c clarity-shell ipc call core closeActiveOverlay 2>/dev/null); "
     .. "case \"$res\" in closed|locked) exit 0 ;; esac; "
     .. "hyprctl dispatch \"hl.dsp.window.close()\"'"
@@ -443,7 +466,7 @@ hl.bind(cmd .. " + Q", hl.dsp.exec_cmd(
 
 -- ⌘ + M : Minimize active window in place via clarity-wm (CWindow::setHidden),
 -- then bounce its Dock icon. Never moves the window to special:minimized.
-hl.bind(cmd .. " + M", function()
+bind_entry("minimize", cmd .. " + M", function()
     local win = hl.get_active_window()
     if not win then return end
     local cls = win.class or ""
@@ -458,7 +481,7 @@ hl.bind(cmd .. " + M", function()
 end, { description = "Minimize active window to Dock" })
 
 -- ⌘ + Shift + M : Restore last minimized window on the active workspace
-hl.bind(cmd .. " + SHIFT + M", function()
+bind_entry("restore_minimized", cmd .. " + SHIFT + M", function()
     if hl.plugin and hl.plugin.clarity and hl.plugin.clarity.restore_last then
         pcall(hl.plugin.clarity.restore_last)
     else
@@ -467,7 +490,7 @@ hl.bind(cmd .. " + SHIFT + M", function()
 end, { description = "Restore last minimized window" })
 
 -- ⌃ + ⌘ + F : Resizable geometry maximize keeping bottom Dock visible (matches CSD □)
-hl.bind("CTRL + " .. cmd .. " + F", function()
+bind_entry("maximize", "CTRL + " .. cmd .. " + F", function()
     if hl.plugin and hl.plugin.clarity and hl.plugin.clarity.maximize then
         pcall(hl.plugin.clarity.maximize)
     else
@@ -476,14 +499,14 @@ hl.bind("CTRL + " .. cmd .. " + F", function()
 end, { description = "Maximize window (resizable, keep Dock)" })
 
 -- ⌃ + ⌘ + Shift + F : True Fullscreen
-hl.bind("CTRL + " .. cmd .. " + SHIFT + F", hl.dsp.window.fullscreen({ mode = "fullscreen", action = "toggle" }), {
+bind_entry("fullscreen", "CTRL + " .. cmd .. " + SHIFT + F", hl.dsp.window.fullscreen({ mode = "fullscreen", action = "toggle" }), {
     description = "True Fullscreen",
 })
 
 -- ⌘ + Arrow : Windows-style Aero Snap state machine (left/right split,
 -- quarter snap on left/right + up/down, maximize on up, restore/minimize on down)
-local function bind_snap_step(key, fn_name, dir, desc)
-    hl.bind(cmd .. " + " .. key, function()
+local function bind_snap_step(id, key, fn_name, dir, desc)
+    bind_entry(id, cmd .. " + " .. key, function()
         if hl.plugin and hl.plugin.clarity and hl.plugin.clarity[fn_name] then
             pcall(hl.plugin.clarity[fn_name])
         else
@@ -491,69 +514,69 @@ local function bind_snap_step(key, fn_name, dir, desc)
         end
     end, { description = desc })
 end
-bind_snap_step("Left",  "snap_left",  "left",  "Snap window left / restore from right")
-bind_snap_step("Right", "snap_right", "right", "Snap window right / restore from left")
-bind_snap_step("Up",    "snap_up",    "up",    "Maximize or quarter-snap up")
-bind_snap_step("Down",  "snap_down",  "down",  "Quarter-snap down, restore, or minimize")
+bind_snap_step("snap_left",  "Left",  "snap_left",  "left",  "Snap window left / restore from right")
+bind_snap_step("snap_right", "Right", "snap_right", "right", "Snap window right / restore from left")
+bind_snap_step("snap_up",    "Up",    "snap_up",    "up",    "Maximize or quarter-snap up")
+bind_snap_step("snap_down",  "Down",  "snap_down",  "down",  "Quarter-snap down, restore, or minimize")
 
 -- ⌘ + Option + Arrow : Direct Aero Snap (left / right / maximize / restore)
-hl.bind(cmd .. " + ALT + Left",  hl.dsp.exec_cmd("hyprctl clarity snap left"),    { description = "Snap window left half" })
-hl.bind(cmd .. " + ALT + Right", hl.dsp.exec_cmd("hyprctl clarity snap right"),   { description = "Snap window right half" })
-hl.bind(cmd .. " + ALT + Up",    hl.dsp.exec_cmd("hyprctl clarity snap top"),     { description = "Snap window maximized" })
-hl.bind(cmd .. " + ALT + Down",  hl.dsp.exec_cmd("hyprctl clarity snap restore"), { description = "Restore snapped window" })
+bind_entry("snap_direct_left",  cmd .. " + ALT + Left",  hl.dsp.exec_cmd("hyprctl clarity snap left"),    { description = "Snap window left half" })
+bind_entry("snap_direct_right", cmd .. " + ALT + Right", hl.dsp.exec_cmd("hyprctl clarity snap right"),   { description = "Snap window right half" })
+bind_entry("snap_direct_up",    cmd .. " + ALT + Up",    hl.dsp.exec_cmd("hyprctl clarity snap top"),     { description = "Snap window maximized" })
+bind_entry("snap_direct_down",  cmd .. " + ALT + Down",  hl.dsp.exec_cmd("hyprctl clarity snap restore"), { description = "Restore snapped window" })
 
 -- ⌘ + Tab : Clarity window switcher (thumbnail grid over toplevels).
 -- Hold ⌘ and tap Tab to advance; Return focuses; Esc cancels.
-hl.bind(cmd .. " + Tab", hl.dsp.exec_cmd("qs -c clarity-shell ipc call switcher next"), {
+bind_entry("switcher_next", cmd .. " + Tab", hl.dsp.exec_cmd("qs -c clarity-shell ipc call switcher next"), {
     description = "Clarity window switcher (next)",
 })
-hl.bind(cmd .. " + SHIFT + Tab", hl.dsp.exec_cmd("qs -c clarity-shell ipc call switcher prev"), {
+bind_entry("switcher_prev", cmd .. " + SHIFT + Tab", hl.dsp.exec_cmd("qs -c clarity-shell ipc call switcher prev"), {
     description = "Clarity window switcher (prev)",
 })
 
 -- ⌃ + ← / → : macOS Spaces (workspaces on current monitor)
-hl.bind("CTRL + Left",  hl.dsp.focus({ workspace = "m-1" }), { description = "Previous Space" })
-hl.bind("CTRL + Right", hl.dsp.focus({ workspace = "m+1" }), { description = "Next Space" })
+bind_entry("space_prev", "CTRL + Left",  hl.dsp.focus({ workspace = "m-1" }), { description = "Previous Space" })
+bind_entry("space_next", "CTRL + Right", hl.dsp.focus({ workspace = "m+1" }), { description = "Next Space" })
 
 for i = 1, 4 do
-    hl.bind(cmd .. " + " .. tostring(i), hl.dsp.focus({ workspace = tostring(i) }), {
+    bind_entry("space_" .. tostring(i), cmd .. " + " .. tostring(i), hl.dsp.focus({ workspace = tostring(i) }), {
         description = "Switch to Space " .. tostring(i),
     })
 end
 
 -- ⌘ + Shift + 3 / 4 : macOS Screenshots
-hl.bind(cmd .. " + SHIFT + 3", hl.dsp.exec_cmd("grim - | wl-copy"), { description = "Full screenshot to clipboard" })
+bind_entry("screenshot_full",   cmd .. " + SHIFT + 3", hl.dsp.exec_cmd("grim - | wl-copy"), { description = "Full screenshot to clipboard" })
 -- Region screenshots go through the Clarity overlay (frozen frame + drag +
 -- size label) instead of bare slurp; SUPER+S inside the overlay saves a file.
-hl.bind(cmd .. " + SHIFT + 4", hl.dsp.exec_cmd("qs -c clarity-shell ipc call screenshot start"), { description = "Region screenshot (Clarity overlay)" })
+bind_entry("screenshot_region", cmd .. " + SHIFT + 4", hl.dsp.exec_cmd("qs -c clarity-shell ipc call screenshot start"), { description = "Region screenshot (Clarity overlay)" })
 
 -- ⌘ + Shift + V : Clarity clipboard history panel
-hl.bind(cmd .. " + SHIFT + V", hl.dsp.exec_cmd("qs -c clarity-shell ipc call clipboard toggle"), { description = "Clipboard history" })
+bind_entry("clipboard", cmd .. " + SHIFT + V", hl.dsp.exec_cmd("qs -c clarity-shell ipc call clipboard toggle"), { description = "Clipboard history" })
 
 -- ⌃ + ⌘ + Q : Lock Screen
-hl.bind("CTRL + " .. cmd .. " + Q", hl.dsp.exec_cmd("qs -c clarity-shell ipc call lock lock"), { description = "Clarity lock screen" })
+bind_entry("lock_screen",   "CTRL + " .. cmd .. " + Q",         hl.dsp.exec_cmd("qs -c clarity-shell ipc call lock lock"), { description = "Clarity lock screen" })
 -- Fallback if the QML shell is not running: hyprlock still locks the session.
-hl.bind("CTRL + " .. cmd .. " + SHIFT + Q", hl.dsp.exec_cmd("hyprlock --grace 2"), { description = "hyprlock (fallback lock screen)" })
+bind_entry("lock_fallback", "CTRL + " .. cmd .. " + SHIFT + Q", hl.dsp.exec_cmd("hyprlock --grace 2"), { description = "hyprlock (fallback lock screen)" })
 
 -- Session: log out to SDDM. The Control Center's bottom "Log Out" button
 -- uses the same IPC action, so the UI and the shortcut cannot drift apart.
-hl.bind("CTRL + ALT + Delete", hl.dsp.exec_cmd("qs -c clarity-shell ipc call session logout"), { description = "Log out" })
+bind_entry("logout", "CTRL + ALT + Delete", hl.dsp.exec_cmd("qs -c clarity-shell ipc call session logout"), { description = "Log out" })
 
 -- Mouse Drag & Resize
 hl.bind(cmd .. " + mouse:272", hl.dsp.window.drag(),   { mouse = true, description = "Move/drag window" })
 hl.bind(cmd .. " + mouse:273", hl.dsp.window.resize(), { mouse = true, description = "Resize window" })
 
 -- --- macOS In-App Editing Shortcuts (Terminal-Safe, preserves Ctrl+C) -------
-hl.bind(cmd .. " + C", hl.dsp.send_shortcut({ mods = "CTRL",  key = "INSERT" }), { repeating = true })
-hl.bind(cmd .. " + V", hl.dsp.send_shortcut({ mods = "SHIFT", key = "INSERT" }), { repeating = true })
-hl.bind(cmd .. " + X", hl.dsp.send_shortcut({ mods = "CTRL",  key = "X" }),      { repeating = true })
-hl.bind(cmd .. " + Z", hl.dsp.send_shortcut({ mods = "CTRL",  key = "Z" }),      { repeating = true })
-hl.bind(cmd .. " + SHIFT + Z", hl.dsp.send_shortcut({ mods = "CTRL SHIFT", key = "Z" }), { repeating = true })
-hl.bind(cmd .. " + A", hl.dsp.send_shortcut({ mods = "CTRL",  key = "A" }),      { repeating = true })
-hl.bind(cmd .. " + S", hl.dsp.send_shortcut({ mods = "CTRL",  key = "S" }),      { repeating = true })
-hl.bind(cmd .. " + F", hl.dsp.send_shortcut({ mods = "CTRL",  key = "F" }),      { repeating = true })
-hl.bind(cmd .. " + T", hl.dsp.send_shortcut({ mods = "CTRL",  key = "T" }),      { repeating = true })
-hl.bind(cmd .. " + W", hl.dsp.send_shortcut({ mods = "CTRL",  key = "W" }),      { repeating = true })
+bind_entry("edit_copy",       cmd .. " + C",         hl.dsp.send_shortcut({ mods = "CTRL",  key = "INSERT" }),     { repeating = true, description = "Copy (macOS style)" })
+bind_entry("edit_paste",      cmd .. " + V",         hl.dsp.send_shortcut({ mods = "SHIFT", key = "INSERT" }),     { repeating = true, description = "Paste (macOS style)" })
+bind_entry("edit_cut",        cmd .. " + X",         hl.dsp.send_shortcut({ mods = "CTRL",  key = "X" }),          { repeating = true, description = "Cut" })
+bind_entry("edit_undo",       cmd .. " + Z",         hl.dsp.send_shortcut({ mods = "CTRL",  key = "Z" }),          { repeating = true, description = "Undo" })
+bind_entry("edit_redo",       cmd .. " + SHIFT + Z", hl.dsp.send_shortcut({ mods = "CTRL SHIFT", key = "Z" }),     { repeating = true, description = "Redo" })
+bind_entry("edit_select_all", cmd .. " + A",         hl.dsp.send_shortcut({ mods = "CTRL",  key = "A" }),          { repeating = true, description = "Select All" })
+bind_entry("edit_save",       cmd .. " + S",         hl.dsp.send_shortcut({ mods = "CTRL",  key = "S" }),          { repeating = true, description = "Save" })
+bind_entry("edit_find",       cmd .. " + F",         hl.dsp.send_shortcut({ mods = "CTRL",  key = "F" }),          { repeating = true, description = "Find" })
+bind_entry("edit_new_tab",    cmd .. " + T",         hl.dsp.send_shortcut({ mods = "CTRL",  key = "T" }),          { repeating = true, description = "New Tab" })
+bind_entry("edit_close_tab",  cmd .. " + W",         hl.dsp.send_shortcut({ mods = "CTRL",  key = "W" }),          { repeating = true, description = "Close Tab" })
 
 -- ============================================================================
 -- Fn / Hardware / Media Function Keys
@@ -562,35 +585,35 @@ hl.bind(cmd .. " + W", hl.dsp.send_shortcut({ mods = "CTRL",  key = "W" }),     
 -- ============================================================================
 
 -- Audio Volume & Microphone Mute (Fn+F1~F4)
-hl.bind("XF86AudioRaiseVolume",  hl.dsp.exec_cmd("qs -c clarity-shell ipc call osd volumeUp"),   { repeating = true, locked = true, description = "Volume up" })
-hl.bind("XF86AudioLowerVolume",  hl.dsp.exec_cmd("qs -c clarity-shell ipc call osd volumeDown"), { repeating = true, locked = true, description = "Volume down" })
-hl.bind("XF86AudioMute",         hl.dsp.exec_cmd("qs -c clarity-shell ipc call osd mute"),       { locked = true, description = "Toggle mute" })
-hl.bind("XF86AudioMicMute",      hl.dsp.exec_cmd("qs -c clarity-shell ipc call osd micMute"),    { locked = true, description = "Toggle microphone mute" })
+bind_entry("vol_up",   "XF86AudioRaiseVolume", hl.dsp.exec_cmd("qs -c clarity-shell ipc call osd volumeUp"),   { repeating = true, locked = true, description = "Volume up" })
+bind_entry("vol_down", "XF86AudioLowerVolume", hl.dsp.exec_cmd("qs -c clarity-shell ipc call osd volumeDown"), { repeating = true, locked = true, description = "Volume down" })
+bind_entry("vol_mute", "XF86AudioMute",        hl.dsp.exec_cmd("qs -c clarity-shell ipc call osd mute"),       { locked = true, description = "Toggle mute" })
+bind_entry("mic_mute", "XF86AudioMicMute",     hl.dsp.exec_cmd("qs -c clarity-shell ipc call osd micMute"),    { locked = true, description = "Toggle microphone mute" })
 
 -- Media Transport (playerctl with Clarity MPRIS IPC fallback)
-hl.bind("XF86AudioPlay",  hl.dsp.exec_cmd("sh -c 'playerctl play-pause 2>/dev/null || qs -c clarity-shell ipc call media toggle'"),   { locked = true, description = "Media play/pause" })
-hl.bind("XF86AudioPause", hl.dsp.exec_cmd("sh -c 'playerctl pause 2>/dev/null || qs -c clarity-shell ipc call media toggle'"),        { locked = true, description = "Media pause" })
-hl.bind("XF86AudioNext",  hl.dsp.exec_cmd("sh -c 'playerctl next 2>/dev/null || qs -c clarity-shell ipc call media next'"),           { locked = true, description = "Media next track" })
-hl.bind("XF86AudioPrev",  hl.dsp.exec_cmd("sh -c 'playerctl previous 2>/dev/null || qs -c clarity-shell ipc call media previous'"),   { locked = true, description = "Media previous track" })
-hl.bind("XF86AudioStop",  hl.dsp.exec_cmd("playerctl stop"),                                                                           { locked = true, description = "Media stop" })
+bind_entry("media_play",  "XF86AudioPlay",  hl.dsp.exec_cmd("sh -c 'playerctl play-pause 2>/dev/null || qs -c clarity-shell ipc call media toggle'"),   { locked = true, description = "Media play/pause" })
+bind_entry("media_pause", "XF86AudioPause", hl.dsp.exec_cmd("sh -c 'playerctl pause 2>/dev/null || qs -c clarity-shell ipc call media toggle'"),        { locked = true, description = "Media pause" })
+bind_entry("media_next",  "XF86AudioNext",  hl.dsp.exec_cmd("sh -c 'playerctl next 2>/dev/null || qs -c clarity-shell ipc call media next'"),           { locked = true, description = "Media next track" })
+bind_entry("media_prev",  "XF86AudioPrev",  hl.dsp.exec_cmd("sh -c 'playerctl previous 2>/dev/null || qs -c clarity-shell ipc call media previous'"),   { locked = true, description = "Media previous track" })
+bind_entry("media_stop",  "XF86AudioStop",  hl.dsp.exec_cmd("playerctl stop"),                                                                           { locked = true, description = "Media stop" })
 
 -- Display Brightness (Fn+F5 / Fn+F6)
-hl.bind("XF86MonBrightnessUp",   hl.dsp.exec_cmd("qs -c clarity-shell ipc call osd brightnessUp"),   { repeating = true, locked = true, description = "Brightness up" })
-hl.bind("XF86MonBrightnessDown", hl.dsp.exec_cmd("qs -c clarity-shell ipc call osd brightnessDown"), { repeating = true, locked = true, description = "Brightness down" })
+bind_entry("bright_up",   "XF86MonBrightnessUp",   hl.dsp.exec_cmd("qs -c clarity-shell ipc call osd brightnessUp"),   { repeating = true, locked = true, description = "Brightness up" })
+bind_entry("bright_down", "XF86MonBrightnessDown", hl.dsp.exec_cmd("qs -c clarity-shell ipc call osd brightnessDown"), { repeating = true, locked = true, description = "Brightness down" })
 
 -- Keyboard Backlight (Fn+Space / external kbd backlight keys)
-hl.bind("XF86KbdBrightnessUp",   hl.dsp.exec_cmd("qs -c clarity-shell ipc call osd kbdBrightnessUp"),     { repeating = true, locked = true, description = "Keyboard backlight up" })
-hl.bind("XF86KbdBrightnessDown", hl.dsp.exec_cmd("qs -c clarity-shell ipc call osd kbdBrightnessDown"),   { repeating = true, locked = true, description = "Keyboard backlight down" })
-hl.bind("XF86KbdLightOnOff",     hl.dsp.exec_cmd("qs -c clarity-shell ipc call osd kbdBrightnessToggle"), { locked = true, description = "Cycle keyboard backlight" })
+bind_entry("kbd_bright_up",     "XF86KbdBrightnessUp",   hl.dsp.exec_cmd("qs -c clarity-shell ipc call osd kbdBrightnessUp"),     { repeating = true, locked = true, description = "Keyboard backlight up" })
+bind_entry("kbd_bright_down",   "XF86KbdBrightnessDown", hl.dsp.exec_cmd("qs -c clarity-shell ipc call osd kbdBrightnessDown"),   { repeating = true, locked = true, description = "Keyboard backlight down" })
+bind_entry("kbd_bright_toggle", "XF86KbdLightOnOff",     hl.dsp.exec_cmd("qs -c clarity-shell ipc call osd kbdBrightnessToggle"), { locked = true, description = "Cycle keyboard backlight" })
 
 -- Screenshot (Print / Fn+Print / Selective Screenshot)
-hl.bind("Print",                   hl.dsp.exec_cmd("qs -c clarity-shell ipc call screenshot start"), { description = "Region screenshot (Clarity overlay)" })
-hl.bind("SHIFT + Print",           hl.dsp.exec_cmd("grim - | wl-copy"),                              { description = "Full screenshot to clipboard" })
-hl.bind("XF86SelectiveScreenshot", hl.dsp.exec_cmd("qs -c clarity-shell ipc call screenshot start"), { description = "Selective screenshot (Clarity overlay)" })
+bind_entry("print_region",    "Print",                   hl.dsp.exec_cmd("qs -c clarity-shell ipc call screenshot start"), { description = "Region screenshot (Clarity overlay)" })
+bind_entry("print_full",      "SHIFT + Print",           hl.dsp.exec_cmd("grim - | wl-copy"),                              { description = "Full screenshot to clipboard" })
+bind_entry("print_selective", "XF86SelectiveScreenshot", hl.dsp.exec_cmd("qs -c clarity-shell ipc call screenshot start"), { description = "Selective screenshot (Clarity overlay)" })
 
 -- Display Output & Refresh Rate (Fn+F7 / Fn+R)
-hl.bind("XF86Display", hl.dsp.exec_cmd("qs -c clarity-shell ipc call settings toggle"), { description = "Display / System settings" })
-hl.bind("XF86RefreshRateToggle", hl.dsp.exec_cmd(
+bind_entry("fn_display", "XF86Display", hl.dsp.exec_cmd("qs -c clarity-shell ipc call settings toggle"), { description = "Display / System settings" })
+bind_entry("fn_refresh", "XF86RefreshRateToggle", hl.dsp.exec_cmd(
     "sh -c 'mon=$(hyprctl monitors -j | jq -r \"first(.[] | select(.focused == true)) | .name // empty\"); "
     .. "[ -n \"$mon\" ] || exit 0; "
     .. "cur_w=$(hyprctl monitors -j | jq -r --arg m \"$mon\" \".[] | select(.name==\\$m) | .width\"); "
@@ -605,21 +628,21 @@ hl.bind("XF86RefreshRateToggle", hl.dsp.exec_cmd(
 
 -- Wireless Airplane Mode & Camera Hardware Switches (kernel toggles hardware;
 -- Clarity reads the resulting state and displays OSD without double-toggling).
-hl.bind("XF86RFKill", hl.dsp.exec_cmd("qs -c clarity-shell ipc call osd rfkillStatus"), { locked = true, description = "Airplane mode status OSD" })
-hl.bind("XF86WLAN",   hl.dsp.exec_cmd("qs -c clarity-shell ipc call osd rfkillStatus"), { locked = true, description = "Wireless status OSD" })
-hl.bind("XF86WebCam", hl.dsp.exec_cmd("qs -c clarity-shell ipc call osd cameraStatus"), { locked = true, description = "Camera hardware switch OSD" })
+bind_entry("fn_rfkill", "XF86RFKill", hl.dsp.exec_cmd("qs -c clarity-shell ipc call osd rfkillStatus"), { locked = true, description = "Airplane mode status OSD" })
+bind_entry("fn_wlan",   "XF86WLAN",   hl.dsp.exec_cmd("qs -c clarity-shell ipc call osd rfkillStatus"), { locked = true, description = "Wireless status OSD" })
+bind_entry("fn_webcam", "XF86WebCam", hl.dsp.exec_cmd("qs -c clarity-shell ipc call osd cameraStatus"), { locked = true, description = "Camera hardware switch OSD" })
 
 -- Lock, Settings, Control Center, Power, Search, Files, Calculator
-hl.bind("XF86ScreenSaver", hl.dsp.exec_cmd("qs -c clarity-shell ipc call lock lock"),     { locked = true, description = "Lock screen" })
-hl.bind("XF86Tools",       hl.dsp.exec_cmd(settings),                                       { description = "Clarity Settings" })
-hl.bind("XF86Launch1",     hl.dsp.exec_cmd("qs -c clarity-shell ipc call cc toggle"),       { description = "Control Center" })
-hl.bind("XF86Launch2",     hl.dsp.exec_cmd("qs -c clarity-shell ipc call power toggle"),    { description = "Power panel" })
-hl.bind("XF86Launch3",     hl.dsp.exec_cmd("qs -c clarity-shell ipc call power toggle"),    { description = "Power panel" })
-hl.bind("XF86Favorites",   hl.dsp.exec_cmd("qs -c clarity-shell ipc call power toggle"),    { description = "Power panel" })
-hl.bind("XF86Search",      hl.dsp.exec_cmd("qs -c clarity-shell ipc call launcher toggle"), { description = "Clarity Spotlight launcher" })
-hl.bind("XF86Explorer",    hl.dsp.exec_cmd(files),                                        { description = "Clarity Files" })
-hl.bind("XF86MyComputer",  hl.dsp.exec_cmd(files),                                        { description = "Clarity Files" })
-hl.bind("XF86Calculator",  hl.dsp.exec_cmd(
+bind_entry("fn_lock",       "XF86ScreenSaver", hl.dsp.exec_cmd("qs -c clarity-shell ipc call lock lock"),     { locked = true, description = "Lock screen" })
+bind_entry("fn_settings",   "XF86Tools",       hl.dsp.exec_cmd(settings),                                       { description = "Clarity Settings" })
+bind_entry("fn_cc",         "XF86Launch1",     hl.dsp.exec_cmd("qs -c clarity-shell ipc call cc toggle"),       { description = "Control Center" })
+bind_entry("fn_power1",     "XF86Launch2",     hl.dsp.exec_cmd("qs -c clarity-shell ipc call power toggle"),    { description = "Power panel" })
+bind_entry("fn_power2",     "XF86Launch3",     hl.dsp.exec_cmd("qs -c clarity-shell ipc call power toggle"),    { description = "Power panel" })
+bind_entry("fn_favorites",  "XF86Favorites",   hl.dsp.exec_cmd("qs -c clarity-shell ipc call power toggle"),    { description = "Power panel" })
+bind_entry("fn_search",     "XF86Search",      hl.dsp.exec_cmd("qs -c clarity-shell ipc call launcher toggle"), { description = "Clarity Spotlight launcher" })
+bind_entry("fn_explorer",   "XF86Explorer",    hl.dsp.exec_cmd(files),                                        { description = "Clarity Files" })
+bind_entry("fn_mycomputer", "XF86MyComputer",  hl.dsp.exec_cmd(files),                                        { description = "Clarity Files" })
+bind_entry("fn_calculator", "XF86Calculator",  hl.dsp.exec_cmd(
     "sh -c 'for c in gnome-calculator kcalc qalculate-gtk galculator speedcrunch; do "
     .. "if command -v \"$c\" >/dev/null 2>&1; then exec \"$c\"; fi; done; "
     .. "qs -c clarity-shell ipc call launcher toggle'"
@@ -633,7 +656,18 @@ hl.bind("XF86Calculator",  hl.dsp.exec_cmd(
 -- ID_INPUT_KEYBOARD so the event reaches the compositor at all.
 -- ============================================================================
 if tpScript then
-    hl.bind("XF86TouchpadToggle", hl.dsp.exec_cmd("sh " .. shell_quote(tpScript)),           { locked = true, description = "Toggle touchpad" })
-    hl.bind("XF86TouchpadOn",     hl.dsp.exec_cmd("sh " .. shell_quote(tpScript) .. " --on"),  { locked = true, description = "Enable touchpad" })
-    hl.bind("XF86TouchpadOff",    hl.dsp.exec_cmd("sh " .. shell_quote(tpScript) .. " --off"), { locked = true, description = "Disable touchpad" })
+    bind_entry("fn_tp_toggle", "XF86TouchpadToggle", hl.dsp.exec_cmd("sh " .. shell_quote(tpScript)),           { locked = true, description = "Toggle touchpad" })
+    bind_entry("fn_tp_on",     "XF86TouchpadOn",     hl.dsp.exec_cmd("sh " .. shell_quote(tpScript) .. " --on"),  { locked = true, description = "Enable touchpad" })
+    bind_entry("fn_tp_off",    "XF86TouchpadOff",    hl.dsp.exec_cmd("sh " .. shell_quote(tpScript) .. " --off"), { locked = true, description = "Disable touchpad" })
+end
+
+-- User-defined custom shortcuts managed via Clarity Settings (Shortcuts page)
+for _, item in ipairs(_kb_custom) do
+    if type(item) == "table" and item.enabled ~= false
+            and type(item.combo) == "string" and item.combo ~= ""
+            and type(item.exec) == "string" and item.exec ~= "" then
+        hl.bind(item.combo, hl.dsp.exec_cmd(item.exec), {
+            description = (type(item.name) == "string" and item.name ~= "") and item.name or item.exec,
+        })
+    end
 end
