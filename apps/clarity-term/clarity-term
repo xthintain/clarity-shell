@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shlex
 import shutil
 import socket
@@ -208,20 +209,99 @@ _LOCAL_HOSTS = {
     socket.gethostname().split(".", 1)[0].lower(),
 }
 
+_SSH_TRANSPORT_PARENTS = {
+    "git",
+    "git-fetch",
+    "git-pull",
+    "git-push",
+    "git-clone",
+    "git-submodule",
+    "git-remote-ssh",
+    "rsync",
+    "scp",
+    "sftp",
+    "sshfs",
+    "rclone",
+    "ansible",
+    "ansible-playbook",
+}
+
+_SSH_NONINTERACTIVE_FLAGS = {"-T", "-N", "-O", "-W", "-s", "-n", "-f"}
+_SSH_NONINTERACTIVE_TOKENS = (
+    "git-upload-pack",
+    "git-receive-pack",
+    "git-upload-archive",
+    "sftp-server",
+    "[mux]",
+)
+_SSH_USER_HOST_TITLE_RE = re.compile(r"^[a-z0-9._-]+@([a-z0-9._-]+):")
+
+
+def _read_proc_tty(pid: int, fd: int) -> str:
+    try:
+        return os.readlink(f"/proc/{pid}/fd/{fd}")
+    except OSError:
+        return ""
+
+
+def _is_interactive_ssh_proc(pid: int, shell_tty: str, parent_comm: str) -> bool:
+    """Return True only for an interactive ssh/mosh session attached to this tab's TTY."""
+    if parent_comm in _SSH_TRANSPORT_PARENTS or parent_comm.startswith("git"):
+        return False
+
+    # Non-interactive transport ssh (git pull/push/fetch, rsync, scp, tunnels, mux)
+    # binds stdin/stdout to pipes, sockets, or /dev/null rather than the tab's PTY.
+    fd0 = _read_proc_tty(pid, 0)
+    fd1 = _read_proc_tty(pid, 1)
+    if not (fd0.startswith("/dev/pts/") and fd1.startswith("/dev/pts/")):
+        return False
+    if shell_tty.startswith("/dev/pts/") and (fd0 != shell_tty or fd1 != shell_tty):
+        return False
+
+    try:
+        raw_cmd = Path(f"/proc/{pid}/cmdline").read_bytes()
+        argv = [a.decode("utf-8", errors="ignore") for a in raw_cmd.split(b"\0") if a]
+    except OSError:
+        argv = []
+
+    if argv:
+        # Reject mux master ("ssh: ... [mux]") and non-interactive git/sftp/tunnel args
+        joined = " ".join(argv).lower()
+        if any(tok in joined for tok in _SSH_NONINTERACTIVE_TOKENS):
+            return False
+        for arg in argv[1:]:
+            if arg == "--":
+                break
+            if arg in _SSH_NONINTERACTIVE_FLAGS:
+                return False
+            # Combined short flags such as -fN, -fnT
+            if arg.startswith("-") and not arg.startswith("--") and len(arg) > 2:
+                if not arg.startswith(("-o", "-i", "-p", "-l", "-F", "-J", "-L", "-R", "-D", "-S", "-c", "-m", "-b", "-B", "-E", "-I", "-Q", "-w")):
+                    if any(ch in arg[1:] for ch in ("T", "N", "O", "W", "s", "n", "f")):
+                        return False
+
+    return True
+
 
 def has_ssh_descendant(pid: int, max_depth: int = 4) -> bool:
-    """Check whether `pid` or a shallow descendant is an active ssh/mosh client."""
+    """Check whether `pid` or a shallow descendant is an interactive ssh/mosh client."""
     if pid <= 0:
         return False
-    queue: List[tuple[int, int]] = [(pid, 0)]
+    shell_tty = _read_proc_tty(pid, 0)
+    queue: List[tuple[int, int, str]] = [(pid, 0, "")]
     seen = {pid}
     while queue:
-        cur, depth = queue.pop(0)
+        cur, depth, parent_comm = queue.pop(0)
         try:
             comm = Path(f"/proc/{cur}/comm").read_text("utf-8", errors="ignore").strip().lower()
-            if comm in {"ssh", "slogin", "mosh-client"}:
-                return True
         except OSError:
+            continue
+        if comm in {"ssh", "slogin", "mosh-client"}:
+            if _is_interactive_ssh_proc(cur, shell_tty, parent_comm):
+                return True
+            continue
+        # Never descend into non-interactive transport wrappers (git pull/push, scp, rsync, ...)
+        if depth > 0 and (comm in _SSH_TRANSPORT_PARENTS or comm.startswith("git")):
             continue
         if depth >= max_depth:
             continue
@@ -238,20 +318,30 @@ def has_ssh_descendant(pid: int, max_depth: int = 4) -> bool:
                         cpid = int(tok)
                         if cpid not in seen:
                             seen.add(cpid)
-                            queue.append((cpid, depth + 1))
+                            queue.append((cpid, depth + 1, comm))
         except OSError:
             continue
     return False
 
 
 def is_ssh_title(title: str) -> bool:
-    t = title.strip().lower()
-    if t == "ssh" or t.startswith("ssh "):
+    raw = title.strip()
+    t = raw.lower()
+    if t == "ssh":
         return True
-    if "@" in t and ":" in t:
-        after_at = t.split("@", 1)[1]
-        host = after_at.split(":", 1)[0].strip()
-        if host and " " not in host and host not in _LOCAL_HOSTS:
+    if t.startswith("ssh "):
+        if any(tok in t for tok in _SSH_NONINTERACTIVE_TOKENS):
+            return False
+        for arg in raw.split()[1:]:
+            if arg == "--":
+                break
+            if arg in _SSH_NONINTERACTIVE_FLAGS:
+                return False
+        return True
+    m = _SSH_USER_HOST_TITLE_RE.match(t)
+    if m:
+        host = m.group(1).strip()
+        if host and host not in _LOCAL_HOSTS:
             return True
     return False
 
