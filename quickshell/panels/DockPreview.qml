@@ -109,7 +109,7 @@ PanelWindow {
 
     Process {
         id: cursorWatch
-        command: ["sh", "-c", "while :; do hyprctl cursorpos; sleep 0.25; done"]
+        command: ["sh", "-c", "while :; do hyprctl cursorpos; sleep 0.15; done"]
         running: false
         stdout: SplitParser {
             onRead: function (line) { preview.checkCursor(line); }

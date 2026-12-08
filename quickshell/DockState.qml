@@ -1445,7 +1445,7 @@ Item {
 
     Timer {
         id: previewHideTimer
-        interval: 260
+        interval: 220
         repeat: false
         onTriggered: {
             if (root.previewCardHovered || root.previewCursorKeep)
@@ -1457,7 +1457,8 @@ Item {
     }
 
     function scheduleClearPreview() {
-        previewHideTimer.restart();
+        if (!previewHideTimer.running)
+            previewHideTimer.start();
     }
 
     function cancelClearPreview() {
