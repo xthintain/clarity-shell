@@ -514,6 +514,10 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
         self._kb_mod_filter = "all"
         self._kb_cat_buttons: Dict[str, Gtk.Button] = {}
         self._kb_mod_buttons: Dict[str, Gtk.Button] = {}
+        self._kb_keycap_btns: Dict[str, Gtk.Button] = {}
+        self._kb_recording_id = ""
+        self._kb_recording_item: Optional[Dict[str, Any]] = None
+        self._kb_pending_conflict: Optional[Tuple[Dict[str, Any], str]] = None
 
         self._build_ui()
         self._apply_theme(self._theme_name)
@@ -786,6 +790,28 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
             font-size: 11px;
             font-weight: 600;
         }}
+        .cs-keycap-btn {{
+            background-color: transparent;
+            border: 1px solid transparent;
+            border-radius: 9px;
+            padding: 4px 8px;
+            min-height: 30px;
+        }}
+        .cs-keycap-btn:hover {{
+            background-color: {t["hover"]};
+            border-color: {t["card_border"]};
+        }}
+        .cs-keycap-btn.recording {{
+            background-color: {t["accent_soft"]};
+            border: 1.5px solid {t["accent"]};
+            color: {t["accent"]};
+        }}
+        .cs-keycap-rec-lbl {{
+            color: {t["accent"]};
+            font-size: 12px;
+            font-weight: 600;
+            padding: 0 4px;
+        }}
         .cs-badge-mod {{
             background-color: rgba(255, 159, 10, 0.18);
             color: #ff9f0a;
@@ -835,11 +861,22 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
             self._toggle_maximize()
 
     def _install_shortcuts(self) -> None:
+        # Capture-phase controller exclusively for inline shortcut recording so
+        # Space / Return / Tab / Arrows / Esc / Ctrl+W are intercepted before
+        # any focused widget or window shortcut can consume them.
+        rec_ctrl = Gtk.EventControllerKey()
+        rec_ctrl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        rec_ctrl.connect("key-pressed", self._on_kb_capture_key_pressed)
+        rec_ctrl.connect("key-released", self._on_kb_capture_key_released)
+        self.add_controller(rec_ctrl)
+
         ctrl = Gtk.EventControllerKey()
         ctrl.connect("key-pressed", self._on_key_pressed)
         self.add_controller(ctrl)
 
     def _on_key_pressed(self, _ctrl: Gtk.EventControllerKey, keyval: int, _keycode: int, state: Gdk.ModifierType) -> bool:
+        if self._kb_recording_id:
+            return True
         if keyval == Gdk.KEY_Escape:
             self.close()
             return True
@@ -891,6 +928,9 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
         self._search_entry.set_placeholder_text("搜索设置项…")
         self._search_entry.set_size_request(210, -1)
         self._search_entry.connect("search-changed", self._on_search_changed)
+        hdr_s_focus = Gtk.EventControllerFocus()
+        hdr_s_focus.connect("enter", lambda _c: self._kb_cancel_recording(show_hint=False))
+        self._search_entry.add_controller(hdr_s_focus)
         hbar.append(self._search_entry)
 
         dbl = Gtk.GestureClick()
@@ -1011,6 +1051,8 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
     def select_page(self, key: str) -> None:
         if key not in self._page_builders:
             key = "appearance"
+        if self._kb_recording_id and key != "shortcuts":
+            self._kb_cancel_recording(show_hint=False)
         self._current_page = key
         for k, b in self._nav_buttons.items():
             if k == key:
@@ -3220,6 +3262,9 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
         self._kb_search_entry.set_placeholder_text("搜索快捷键功能、英文关键词或按键组合（如：截图 / 终端 / SUPER+Space / Tab）…")
         self._kb_search_entry.set_hexpand(True)
         self._kb_search_entry.connect("search-changed", lambda _e: self._kb_render_list())
+        kb_s_focus = Gtk.EventControllerFocus()
+        kb_s_focus.connect("enter", lambda _c: self._kb_cancel_recording(show_hint=False))
+        self._kb_search_entry.add_controller(kb_s_focus)
         search_row.append(self._kb_search_entry)
 
         self._kb_count_pill = Gtk.Label(label="0 项")
@@ -3297,12 +3342,18 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
         # 2. Inline status bar
         self._kb_status_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self._kb_status_bar.add_css_class("cs-action-bar")
-        self._kb_status_lbl = Gtk.Label(label="点击任意条目右侧「修改」即可按下键盘组合键录制新热键，保存后立即热重载 Hyprland 生效")
+        self._kb_status_lbl = Gtk.Label(label="直接点击任意快捷键的按键区域即可监听键盘录入新组合键（Esc 取消），按下即保存并热重载生效")
         self._kb_status_lbl.set_xalign(0.0)
         self._kb_status_lbl.set_hexpand(True)
         self._kb_status_lbl.set_ellipsize(Pango.EllipsizeMode.END)
         self._kb_status_lbl.add_css_class("cs-muted")
         self._kb_status_bar.append(self._kb_status_lbl)
+
+        self._kb_force_btn = Gtk.Button(label="忽略冲突并覆盖")
+        self._kb_force_btn.add_css_class("cs-btn-danger")
+        self._kb_force_btn.set_visible(False)
+        self._kb_force_btn.connect("clicked", lambda _b: self._kb_apply_pending_conflict())
+        self._kb_status_bar.append(self._kb_force_btn)
 
         ref_btn = Gtk.Button(label="刷新")
         ref_btn.add_css_class("cs-btn")
@@ -3333,7 +3384,14 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
             self._kb_status_lbl.add_css_class("cs-muted")
         self._kb_status_lbl.set_text(text)
 
+    def _kb_clear_conflict_action(self) -> None:
+        self._kb_pending_conflict = None
+        if hasattr(self, "_kb_force_btn"):
+            self._kb_force_btn.set_visible(False)
+            self._kb_force_btn.set_sensitive(True)
+
     def _kb_set_cat_filter(self, key: str) -> None:
+        self._kb_cancel_recording(show_hint=False)
         self._kb_cat_filter = key
         for k, b in self._kb_cat_buttons.items():
             if k == key:
@@ -3343,6 +3401,7 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
         self._kb_render_list()
 
     def _kb_set_mod_filter(self, key: str) -> None:
+        self._kb_cancel_recording(show_hint=False)
         self._kb_mod_filter = key
         for k, b in self._kb_mod_buttons.items():
             if k == key:
@@ -3352,6 +3411,7 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
         self._kb_render_list()
 
     def _kb_refresh(self) -> None:
+        self._kb_cancel_recording(show_hint=False)
         def _bg() -> None:
             res = run_keybinds_json(["list"], timeout=10)
             def _apply() -> None:
@@ -3402,8 +3462,23 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
         tokens = [t for t in q.split() if t]
         return all(tok in hay for tok in tokens)
 
+    def _kb_sync_keycap_btn(self, btn: Gtk.Button, item: Dict[str, Any], rec_text: str = "") -> None:
+        bid = str(item.get("id", ""))
+        if self._kb_recording_id == bid:
+            btn.add_css_class("recording")
+            lbl = Gtk.Label(label=rec_text or "按下新组合键… (Esc 取消)")
+            lbl.add_css_class("cs-keycap-rec-lbl")
+            btn.set_child(lbl)
+        else:
+            btn.remove_css_class("recording")
+            caps = build_keycap_box(str(item.get("combo", "")))
+            if not item.get("enabled", True):
+                caps.set_opacity(0.45)
+            btn.set_child(caps)
+
     def _kb_render_list(self) -> None:
         self._clear_box(self._kb_list_card)
+        self._kb_keycap_btns.clear()
         q = self._kb_search_entry.get_text().strip().lower() if hasattr(self, "_kb_search_entry") else ""
         filtered = [it for it in self._kb_items if self._kb_matches_filter(it, q)]
         self._kb_count_pill.set_text(f"显示 {len(filtered)} / {len(self._kb_items)} 项")
@@ -3468,43 +3543,188 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
             right = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
             right.set_valign(Gtk.Align.CENTER)
 
-            caps = build_keycap_box(str(it.get("combo", "")))
-            if not it.get("enabled", True):
-                caps.set_opacity(0.45)
-            right.append(caps)
-
-            edit_btn = Gtk.Button(label="修改")
-            edit_btn.add_css_class("cs-btn")
-            edit_btn.connect("clicked", lambda _b, item=it: self._kb_open_editor(item))
-            right.append(edit_btn)
+            bid = str(it["id"])
+            cap_btn = Gtk.Button()
+            cap_btn.add_css_class("cs-keycap-btn")
+            cap_btn.set_tooltip_text("点击后直接按下新快捷键组合（Esc 取消）")
+            self._kb_sync_keycap_btn(cap_btn, it)
+            cap_btn.connect("clicked", lambda _b, item=it: self._kb_toggle_record(item))
+            self._kb_keycap_btns[bid] = cap_btn
+            right.append(cap_btn)
 
             if it.get("modified") and not it.get("custom"):
                 rst_btn = Gtk.Button(label="还原")
                 rst_btn.add_css_class("cs-btn")
-                rst_btn.connect("clicked", lambda _b, bid=str(it["id"]), nm=str(it["name"]): self._kb_reset_one(bid, nm))
+                rst_btn.connect("clicked", lambda _b, bid=bid, nm=str(it["name"]): self._kb_reset_one(bid, nm))
                 right.append(rst_btn)
 
             if it.get("custom"):
                 del_btn = Gtk.Button(label="删除")
                 del_btn.add_css_class("cs-btn-danger")
-                del_btn.connect("clicked", lambda _b, bid=str(it["id"]), nm=str(it["name"]): self._kb_remove_custom(bid, nm))
+                del_btn.connect("clicked", lambda _b, bid=bid, nm=str(it["name"]): self._kb_remove_custom(bid, nm))
                 right.append(del_btn)
 
             sw = Gtk.Switch()
             sw.set_active(bool(it.get("enabled", True)))
             sw.set_valign(Gtk.Align.CENTER)
-            sw.connect("state-set", lambda _s, st, bid=str(it["id"]), nm=str(it["name"]): self._kb_toggle(bid, nm, st))
+            sw.connect("state-set", lambda _s, st, bid=bid, nm=str(it["name"]): self._kb_toggle(bid, nm, st))
             right.append(sw)
 
             row.append(right)
             self._kb_list_card.append(row)
 
+    def _kb_toggle_record(self, item: Dict[str, Any]) -> None:
+        bid = str(item.get("id", ""))
+        if self._kb_recording_id == bid:
+            self._kb_cancel_recording(show_hint=True)
+            return
+        if self._kb_recording_id:
+            self._kb_cancel_recording(show_hint=False)
+        self._kb_clear_conflict_action()
+        self._kb_recording_id = bid
+        self._kb_recording_item = item
+        btn = self._kb_keycap_btns.get(bid)
+        if btn is not None:
+            self._kb_sync_keycap_btn(btn, item)
+            btn.grab_focus()
+        self._kb_set_status("normal", f"正在监听「{item.get('name', '')}」的新快捷键，请直接按下组合键（按 Esc 取消）")
+
+    def _kb_cancel_recording(self, show_hint: bool = False) -> None:
+        if not self._kb_recording_id:
+            return
+        old_id = self._kb_recording_id
+        old_item = self._kb_recording_item
+        self._kb_recording_id = ""
+        self._kb_recording_item = None
+        btn = self._kb_keycap_btns.get(old_id)
+        if btn is not None and old_item is not None:
+            self._kb_sync_keycap_btn(btn, old_item)
+        if show_hint:
+            self._kb_set_status("normal", "已取消键盘录入")
+
+    def _kb_held_mods_label(self, state: Gdk.ModifierType, extra_key: str = "", drop_key: str = "") -> str:
+        mod_by_key = {
+            "Control_L": "CTRL", "Control_R": "CTRL",
+            "Super_L": "SUPER", "Super_R": "SUPER", "Meta_L": "SUPER", "Meta_R": "SUPER",
+            "Alt_L": "ALT", "Alt_R": "ALT",
+            "Shift_L": "SHIFT", "Shift_R": "SHIFT",
+        }
+        held = set()
+        if state & Gdk.ModifierType.CONTROL_MASK:
+            held.add("CTRL")
+        if (state & Gdk.ModifierType.SUPER_MASK) or (state & Gdk.ModifierType.META_MASK):
+            held.add("SUPER")
+        if state & Gdk.ModifierType.ALT_MASK:
+            held.add("ALT")
+        if state & Gdk.ModifierType.SHIFT_MASK:
+            held.add("SHIFT")
+        if extra_key in mod_by_key:
+            held.add(mod_by_key[extra_key])
+        if drop_key in mod_by_key:
+            held.discard(mod_by_key[drop_key])
+        ordered = [m for m in ("CTRL", "SUPER", "ALT", "SHIFT") if m in held]
+        if not ordered:
+            return ""
+        return " + ".join(_KEYCAP_DISPLAY.get(m, m) for m in ordered) + " + …"
+
+    def _on_kb_capture_key_pressed(self, _ctrl: Gtk.EventControllerKey, keyval: int, _keycode: int, state: Gdk.ModifierType) -> bool:
+        if not self._kb_recording_id or self._kb_recording_item is None:
+            return False
+        has_mod = bool(state & (
+            Gdk.ModifierType.CONTROL_MASK
+            | Gdk.ModifierType.SUPER_MASK
+            | Gdk.ModifierType.META_MASK
+            | Gdk.ModifierType.ALT_MASK
+            | Gdk.ModifierType.SHIFT_MASK
+        ))
+        if keyval == Gdk.KEY_Escape and not has_mod:
+            self._kb_cancel_recording(show_hint=True)
+            return True
+
+        raw_name = Gdk.keyval_name(keyval) or ""
+        if raw_name in _GDK_MOD_KEYS:
+            hint = self._kb_held_mods_label(state, extra_key=raw_name)
+            btn = self._kb_keycap_btns.get(self._kb_recording_id)
+            if btn is not None and hint:
+                self._kb_sync_keycap_btn(btn, self._kb_recording_item, rec_text=hint)
+            return True
+
+        combo = gdk_event_to_hypr_combo(keyval, state)
+        if not combo:
+            return True
+
+        item = self._kb_recording_item
+        self._kb_recording_id = ""
+        self._kb_recording_item = None
+        self._kb_save_inline(item, combo, force=False)
+        return True
+
+    def _on_kb_capture_key_released(self, _ctrl: Gtk.EventControllerKey, keyval: int, _keycode: int, state: Gdk.ModifierType) -> None:
+        if not self._kb_recording_id or self._kb_recording_item is None:
+            return
+        raw_name = Gdk.keyval_name(keyval) or ""
+        if raw_name in _GDK_MOD_KEYS:
+            hint = self._kb_held_mods_label(state, drop_key=raw_name)
+            btn = self._kb_keycap_btns.get(self._kb_recording_id)
+            if btn is not None:
+                self._kb_sync_keycap_btn(btn, self._kb_recording_item, rec_text=hint)
+
+    def _kb_save_inline(self, item: Dict[str, Any], combo: str, force: bool = False) -> None:
+        bid = str(item.get("id", ""))
+        name = str(item.get("name", ""))
+        btn = self._kb_keycap_btns.get(bid)
+        if btn is not None:
+            btn.remove_css_class("recording")
+            btn.set_sensitive(False)
+            btn.set_child(build_keycap_box(combo))
+        if force and hasattr(self, "_kb_force_btn"):
+            self._kb_force_btn.set_sensitive(False)
+        self._kb_set_status("normal", f"正在保存「{name}」为 {combo} 并重载 Hyprland…")
+
+        cmd = ["set", "--id", bid, "--combo", combo]
+        if force:
+            cmd.append("--force")
+
+        def _bg() -> None:
+            res = run_keybinds_json(cmd, timeout=10)
+            def _apply() -> None:
+                cur_btn = self._kb_keycap_btns.get(bid)
+                if cur_btn is not None:
+                    cur_btn.set_sensitive(True)
+                if res.get("ok"):
+                    self._kb_clear_conflict_action()
+                    self._kb_set_status("success", f"已将「{name}」修改为 {res.get('combo', combo)} 并热重载生效")
+                    self._kb_refresh()
+                    return
+                if cur_btn is not None:
+                    self._kb_sync_keycap_btn(cur_btn, item)
+                if res.get("conflict"):
+                    self._kb_pending_conflict = (item, combo)
+                    if hasattr(self, "_kb_force_btn"):
+                        self._kb_force_btn.set_sensitive(True)
+                        self._kb_force_btn.set_visible(True)
+                else:
+                    self._kb_clear_conflict_action()
+                self._kb_set_status("error", str(res.get("error", "保存失败")))
+            GLib.idle_add(_apply)
+
+        threading.Thread(target=_bg, daemon=True).start()
+
+    def _kb_apply_pending_conflict(self) -> None:
+        if not self._kb_pending_conflict:
+            return
+        item, combo = self._kb_pending_conflict
+        self._kb_save_inline(item, combo, force=True)
+
     def _kb_clear_filters(self) -> None:
+        self._kb_cancel_recording(show_hint=False)
         self._kb_search_entry.set_text("")
         self._kb_set_cat_filter("all")
         self._kb_set_mod_filter("all")
 
     def _kb_toggle(self, bid: str, name: str, enabled: bool) -> bool:
+        self._kb_cancel_recording(show_hint=False)
+        self._kb_clear_conflict_action()
         def _bg() -> None:
             res = run_keybinds_json(["toggle", "--id", bid, "--enabled", "true" if enabled else "false"], timeout=10)
             def _apply() -> None:
@@ -3519,6 +3739,8 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
         return False
 
     def _kb_reset_one(self, bid: str, name: str) -> None:
+        self._kb_cancel_recording(show_hint=False)
+        self._kb_clear_conflict_action()
         def _bg() -> None:
             res = run_keybinds_json(["reset", "--id", bid], timeout=10)
             def _apply() -> None:
@@ -3531,6 +3753,8 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
         threading.Thread(target=_bg, daemon=True).start()
 
     def _kb_reset_all(self) -> None:
+        self._kb_cancel_recording(show_hint=False)
+        self._kb_clear_conflict_action()
         def _bg() -> None:
             res = run_keybinds_json(["reset", "--all"], timeout=10)
             def _apply() -> None:
@@ -3543,6 +3767,8 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
         threading.Thread(target=_bg, daemon=True).start()
 
     def _kb_remove_custom(self, bid: str, name: str) -> None:
+        self._kb_cancel_recording(show_hint=False)
+        self._kb_clear_conflict_action()
         def _bg() -> None:
             res = run_keybinds_json(["remove", "--id", bid], timeout=10)
             def _apply() -> None:
@@ -3554,152 +3780,9 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
             GLib.idle_add(_apply)
         threading.Thread(target=_bg, daemon=True).start()
 
-    def _kb_open_editor(self, item: Dict[str, Any]) -> None:
-        win = Adw.Window(transient_for=self, modal=True, title=f"修改快捷键 — {item.get('name', '')}")
-        win.set_default_size(500, 340)
-
-        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        root.set_margin_top(18)
-        root.set_margin_bottom(18)
-        root.set_margin_start(20)
-        root.set_margin_end(20)
-
-        t_lbl = Gtk.Label(label=str(item.get("name", "")))
-        t_lbl.set_xalign(0.0)
-        t_lbl.add_css_class("cs-page-title")
-        root.append(t_lbl)
-
-        sub = Gtk.Label(label=f"当前：{item.get('combo', '')}  ·  默认：{item.get('defaultCombo', '')}")
-        sub.set_xalign(0.0)
-        sub.add_css_class("cs-muted")
-        root.append(sub)
-
-        # Interactive key recording area
-        rec_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        rec_box.add_css_class("cs-recorder-box")
-        rec_box.set_focusable(True)
-
-        rec_hint = Gtk.Label(label="点击下方「开始录制」或直接在此按下新的组合键（按 Esc 取消录制）")
-        rec_hint.set_wrap(True)
-        rec_hint.add_css_class("cs-muted")
-        rec_box.append(rec_hint)
-
-        cap_holder = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        cap_holder.set_halign(Gtk.Align.CENTER)
-        cap_holder.append(build_keycap_box(str(item.get("combo", ""))))
-        rec_box.append(cap_holder)
-        root.append(rec_box)
-
-        manual_entry = Gtk.Entry()
-        manual_entry.set_text(str(item.get("combo", "")))
-        manual_entry.set_placeholder_text("也可以手动输入，例如：SUPER + SHIFT + S 或 XF86Launch1")
-        manual_entry.add_css_class("cs-mono")
-        root.append(manual_entry)
-
-        err_lbl = Gtk.Label(label="")
-        err_lbl.set_xalign(0.0)
-        err_lbl.set_wrap(True)
-        err_lbl.add_css_class("cs-err-text")
-        err_lbl.set_visible(False)
-        root.append(err_lbl)
-
-        recording = {"active": True}
-
-        def _update_preview(combo_str: str) -> None:
-            self._clear_box(cap_holder)
-            if combo_str.strip():
-                cap_holder.append(build_keycap_box(combo_str.strip()))
-
-        manual_entry.connect("changed", lambda e: _update_preview(e.get_text()))
-
-        rec_ctrl = Gtk.EventControllerKey()
-
-        def _on_rec_key(_c: Gtk.EventControllerKey, keyval: int, _keycode: int, state: Gdk.ModifierType) -> bool:
-            if not recording["active"]:
-                return False
-            if keyval == Gdk.KEY_Escape and not (state & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SUPER_MASK | Gdk.ModifierType.ALT_MASK | Gdk.ModifierType.SHIFT_MASK)):
-                recording["active"] = False
-                rec_hint.set_text("已暂停录制，可点击「重新录制」或直接编辑下方文本")
-                return True
-            combo = gdk_event_to_hypr_combo(keyval, state)
-            if not combo:
-                return True
-            manual_entry.set_text(combo)
-            recording["active"] = False
-            rec_hint.set_text(f"已捕获：{combo}（点击「保存并生效」应用，或点「重新录制」）")
-            err_lbl.set_visible(False)
-            return True
-
-        rec_ctrl.connect("key-pressed", _on_rec_key)
-        rec_box.add_controller(rec_ctrl)
-
-        btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        btn_row.set_halign(Gtk.Align.END)
-
-        rec_btn = Gtk.Button(label="重新录制")
-        rec_btn.add_css_class("cs-btn")
-
-        def _start_rec(_b: Gtk.Button) -> None:
-            recording["active"] = True
-            rec_hint.set_text("正在录制… 请直接按下键盘组合键")
-            rec_box.grab_focus()
-
-        rec_btn.connect("clicked", _start_rec)
-        btn_row.append(rec_btn)
-
-        force_btn = Gtk.Button(label="忽略冲突并保存")
-        force_btn.add_css_class("cs-btn-danger")
-        force_btn.set_visible(False)
-        btn_row.append(force_btn)
-
-        cancel_btn = Gtk.Button(label="取消")
-        cancel_btn.add_css_class("cs-btn")
-        cancel_btn.connect("clicked", lambda _b: win.close())
-        btn_row.append(cancel_btn)
-
-        save_btn = Gtk.Button(label="保存并生效")
-        save_btn.add_css_class("cs-btn-primary")
-        btn_row.append(save_btn)
-        root.append(btn_row)
-
-        def _do_save(force: bool) -> None:
-            combo = manual_entry.get_text().strip()
-            if not combo:
-                err_lbl.set_text("请输入或录制有效快捷键")
-                err_lbl.set_visible(True)
-                return
-            save_btn.set_sensitive(False)
-            force_btn.set_sensitive(False)
-            cmd = ["set", "--id", str(item["id"]), "--combo", combo]
-            if force:
-                cmd.append("--force")
-
-            def _bg() -> None:
-                res = run_keybinds_json(cmd, timeout=10)
-                def _apply() -> None:
-                    save_btn.set_sensitive(True)
-                    force_btn.set_sensitive(True)
-                    if res.get("ok"):
-                        win.close()
-                        self._kb_set_status("success", f"已将「{item.get('name', '')}」修改为 {res.get('combo', combo)} 并重载生效")
-                        self._kb_refresh()
-                        return
-                    err_lbl.set_text(str(res.get("error", "保存失败")))
-                    err_lbl.set_visible(True)
-                    if res.get("conflict"):
-                        force_btn.set_visible(True)
-                GLib.idle_add(_apply)
-
-            threading.Thread(target=_bg, daemon=True).start()
-
-        save_btn.connect("clicked", lambda _b: _do_save(False))
-        force_btn.connect("clicked", lambda _b: _do_save(True))
-
-        win.set_content(root)
-        win.present()
-        GLib.idle_add(lambda: (rec_box.grab_focus(), False)[1])
-
     def _kb_open_add_dialog(self) -> None:
+        self._kb_cancel_recording(show_hint=False)
+        self._kb_clear_conflict_action()
         win = Adw.Window(transient_for=self, modal=True, title="新增自定义快捷键")
         win.set_default_size(520, 420)
 
@@ -3758,6 +3841,7 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
         rec_box.add_controller(rec_click)
 
         rec_ctrl = Gtk.EventControllerKey()
+        rec_ctrl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
 
         def _on_key(_c: Gtk.EventControllerKey, keyval: int, _kc: int, state: Gdk.ModifierType) -> bool:
             combo = gdk_event_to_hypr_combo(keyval, state)
