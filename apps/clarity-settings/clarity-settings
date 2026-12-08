@@ -484,6 +484,7 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
         self._current_page = initial_page
         self._nav_buttons: Dict[str, Gtk.Button] = {}
         self._nav_items: List[Tuple[str, str, Gtk.Button]] = []
+        self._nav_groups_ui: List[Tuple[Optional[Gtk.Separator], List[Tuple[str, str, Gtk.Button]]]] = []
         self._page_builders: Dict[str, Callable[[], Gtk.Widget]] = {}
         self._built_pages: set[str] = set()
         self._page_refreshers: Dict[str, Callable[[], None]] = {}
@@ -928,6 +929,7 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
         self._search_entry.set_placeholder_text("搜索设置项…")
         self._search_entry.set_size_request(210, -1)
         self._search_entry.connect("search-changed", self._on_search_changed)
+        self._search_entry.connect("activate", self._on_search_activate)
         hdr_s_focus = Gtk.EventControllerFocus()
         hdr_s_focus.connect("enter", lambda _c: self._kb_cancel_recording(show_hint=False))
         self._search_entry.add_controller(hdr_s_focus)
@@ -960,6 +962,7 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
         side_box.set_margin_bottom(12)
 
         for gi_idx, group in enumerate(NAV_GROUPS):
+            sep: Optional[Gtk.Separator] = None
             if gi_idx > 0:
                 sep = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
                 sep.set_margin_top(5)
@@ -967,11 +970,22 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
                 sep.set_margin_start(14)
                 sep.set_margin_end(14)
                 side_box.append(sep)
+            group_items: List[Tuple[str, str, Gtk.Button]] = []
             for key, label, icon_name, badge_hex in group:
                 btn = self._make_nav_button(key, label, icon_name, badge_hex)
                 self._nav_buttons[key] = btn
-                self._nav_items.append((key, label, btn))
+                entry_tuple = (key, label, btn)
+                self._nav_items.append(entry_tuple)
+                group_items.append(entry_tuple)
                 side_box.append(btn)
+            self._nav_groups_ui.append((sep, group_items))
+
+        self._nav_empty_lbl = Gtk.Label(label="未找到匹配的设置项")
+        self._nav_empty_lbl.add_css_class("cs-muted")
+        self._nav_empty_lbl.set_margin_top(24)
+        self._nav_empty_lbl.set_halign(Gtk.Align.CENTER)
+        self._nav_empty_lbl.set_visible(False)
+        side_box.append(self._nav_empty_lbl)
 
         side_scroll.set_child(side_box)
         paned.set_start_child(side_scroll)
@@ -1045,8 +1059,27 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
 
     def _on_search_changed(self, entry: Gtk.SearchEntry) -> None:
         q = entry.get_text().strip().lower()
-        for key, label, btn in self._nav_items:
-            btn.set_visible(q == "" or q in label.lower() or q in key.lower())
+        seen_visible_group = False
+        total_visible = 0
+        for sep, items in self._nav_groups_ui:
+            group_has_visible = False
+            for key, label, btn in items:
+                vis = q == "" or q in label.lower() or q in key.lower()
+                btn.set_visible(vis)
+                if vis:
+                    group_has_visible = True
+                    total_visible += 1
+            if sep is not None:
+                sep.set_visible(group_has_visible and seen_visible_group)
+            if group_has_visible:
+                seen_visible_group = True
+        self._nav_empty_lbl.set_visible(total_visible == 0)
+
+    def _on_search_activate(self, _entry: Gtk.SearchEntry) -> None:
+        for key, _label, btn in self._nav_items:
+            if btn.get_visible():
+                self.select_page(key)
+                break
 
     def select_page(self, key: str) -> None:
         if key not in self._page_builders:
