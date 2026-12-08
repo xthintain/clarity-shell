@@ -24,26 +24,39 @@ PanelWindow {
     readonly property int maxVisibleCards: 8
 
     readonly property bool hasActiveWindows: DockState.previewWindows.length > 0
-    readonly property bool isOtherWorkspace: !preview.hasActiveWindows && DockState.previewOtherWs > 0
+    readonly property bool hasMinimizedWindows: DockState.previewMinimized.length > 0
+    readonly property bool isOtherWorkspace: !preview.hasActiveWindows && !preview.hasMinimizedWindows && DockState.previewOtherWs > 0
     readonly property var displayedWindows: preview.hasActiveWindows
         ? DockState.previewWindows.slice(0, preview.maxVisibleCards)
         : []
-    readonly property int overflowCount: Math.max(0, DockState.previewWindows.length - preview.displayedWindows.length)
+    readonly property var displayedMinimized: preview.hasMinimizedWindows
+        ? DockState.previewMinimized.slice(0, Math.max(1, preview.maxVisibleCards - preview.displayedWindows.length))
+        : []
+    readonly property int overflowCount: Math.max(0,
+        (DockState.previewWindows.length + DockState.previewMinimized.length)
+        - (preview.displayedWindows.length + preview.displayedMinimized.length))
 
-    readonly property int cols: preview.hasActiveWindows
-        ? Math.max(1, Math.min(4, preview.displayedWindows.length))
+    readonly property int totalVisibleCount: preview.displayedWindows.length + preview.displayedMinimized.length
+    readonly property int cols: preview.totalVisibleCount > 0
+        ? Math.max(1, Math.min(4, preview.totalVisibleCount))
         : 1
-    readonly property int rows: preview.hasActiveWindows
-        ? Math.max(1, Math.ceil(preview.displayedWindows.length / preview.cols))
-        : 1
-    readonly property int panelW: preview.hasActiveWindows
+    readonly property int activeRows: preview.hasActiveWindows
+        ? Math.ceil(preview.displayedWindows.length / preview.cols)
+        : 0
+    readonly property int minRows: preview.hasMinimizedWindows
+        ? Math.ceil(preview.displayedMinimized.length / preview.cols)
+        : 0
+    readonly property int panelW: preview.totalVisibleCount > 0
         ? (preview.cols * preview.cardW + (preview.cols - 1) * preview.gap + Theme.spaceLg * 2)
         : 268
-    readonly property int panelH: preview.hasActiveWindows
-        ? (preview.rows * preview.cardH + (preview.rows - 1) * preview.gap + 36 + Theme.spaceLg * 2)
+    readonly property int panelH: preview.totalVisibleCount > 0
+        ? ((preview.hasActiveWindows ? (preview.activeRows * preview.cardH + Math.max(0, preview.activeRows - 1) * preview.gap) : 0)
+           + (preview.hasActiveWindows && preview.hasMinimizedWindows ? preview.gap : 0)
+           + (preview.hasMinimizedWindows ? (preview.minRows * 74 + Math.max(0, preview.minRows - 1) * preview.gap) : 0)
+           + 36 + Theme.spaceLg * 2)
         : (78 + 36 + Theme.spaceLg * 2)
 
-    visible: (preview.hasActiveWindows || preview.isOtherWorkspace) && DockState.menuKey === ""
+    visible: (preview.hasActiveWindows || preview.hasMinimizedWindows || preview.isOtherWorkspace) && DockState.menuKey === ""
     WlrLayershell.namespace: "clarity-dock-preview"
     WlrLayershell.layer: WlrLayer.Overlay
     WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
@@ -79,9 +92,9 @@ PanelWindow {
         var dockTop = preview.screenY + preview.screenH - preview.dockZone;
         var inCardOrSlope = cx >= left - 14 && cx <= left + preview.panelW + 14
                             && cy >= top - 14 && cy <= dockTop + 24;
-        var inSlot = cy >= dockTop - 24
-                     && Math.abs(cx - (preview.screenX + DockState.anchorCenter)) <= 30;
-        var keep = inCardOrSlope || inSlot;
+        var inSlot = cy >= dockTop - 28
+                     && Math.abs(cx - (preview.screenX + DockState.anchorCenter)) <= 38;
+        var keep = inCardOrSlope || inSlot || DockState.previewCardHovered || DockState.hoveredKey !== "";
         DockState.previewCursorKeep = keep;
         if (keep)
             DockState.cancelClearPreview();
@@ -122,9 +135,10 @@ PanelWindow {
         HoverHandler {
             id: previewHover
             onHoveredChanged: {
+                DockState.previewCardHovered = previewHover.hovered;
                 if (previewHover.hovered) {
                     DockState.cancelClearPreview();
-                    if (preview.displayedWindows.length === 1)
+                    if (preview.displayedWindows.length === 1 && !preview.hasMinimizedWindows)
                         DockState.startPeek(preview.displayedWindows[0]);
                 } else {
                     DockState.scheduleClearPreview();
@@ -144,8 +158,8 @@ PanelWindow {
                 SectionHeader { section: DockState.previewName }
 
                 Text {
-                    text: preview.hasActiveWindows
-                          ? DockState.previewWindows.length
+                    text: (preview.hasActiveWindows || preview.hasMinimizedWindows)
+                          ? (DockState.previewWindows.length + DockState.previewMinimized.length)
                           : DockState.previewOtherCount
                     color: Theme.textMuted
                     font.family: Theme.monoFamily
@@ -174,7 +188,9 @@ PanelWindow {
                 Item { Layout.fillWidth: true }
 
                 Text {
-                    text: preview.isOtherWorkspace ? "Click to switch" : "Click to focus"
+                    text: preview.isOtherWorkspace
+                          ? "Click to switch"
+                          : (!preview.hasActiveWindows && preview.hasMinimizedWindows ? "Click to restore" : "Click to focus")
                     color: Theme.textMuted
                     font.family: Theme.fontFamily
                     font.pixelSize: Theme.fontXs
@@ -261,6 +277,68 @@ PanelWindow {
                                 DockState.clearPeek();
                                 DockState.activateWindow(modelData);
                                 DockState.clearPreview();
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Minimized-window restore cards on the active workspace
+            GridLayout {
+                visible: preview.hasMinimizedWindows
+                Layout.fillWidth: true
+                columns: preview.cols
+                rowSpacing: preview.gap
+                columnSpacing: preview.gap
+
+                Repeater {
+                    model: preview.displayedMinimized
+
+                    Rectangle {
+                        Layout.preferredWidth: preview.cardW
+                        Layout.preferredHeight: 74
+                        radius: Theme.radiusCard
+                        color: minCardHover.hovered ? Theme.squircleHi : Theme.squircle
+                        border.width: 1
+                        border.color: minCardHover.hovered ? Theme.accent : Theme.borderInner
+                        clip: true
+
+                        Behavior on color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
+                        Behavior on border.color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
+
+                        HoverHandler { id: minCardHover }
+
+                        Column {
+                            anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 12; rightMargin: 12 }
+                            spacing: 4
+
+                            Text {
+                                width: parent.width
+                                text: String(modelData.title || modelData.class || DockState.previewName || "Window")
+                                color: Theme.textPrimary
+                                font.family: Theme.fontFamily
+                                font.pixelSize: Theme.fontSm
+                                font.weight: Font.Medium
+                                elide: Text.ElideRight
+                            }
+
+                            Text {
+                                width: parent.width
+                                text: "Minimized · Click to restore"
+                                color: Theme.textMuted
+                                font.family: Theme.fontFamily
+                                font.pixelSize: Theme.fontXs
+                                elide: Text.ElideRight
+                            }
+                        }
+
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                ShellState.closeAll();
+                                DockState.clearPreview();
+                                DockState.restoreMinimized(modelData.address);
                             }
                         }
                     }

@@ -1243,10 +1243,14 @@ Item {
     property string previewKey: ""
     property string previewName: ""
     property var previewApp: null
-    // Set by a dock click: keep the hover preview closed until the pointer
-    // leaves the icon (macOS hides previews after a click).
-    property bool previewSuppressed: false
+    // Scoped to the single icon that was just clicked so moving to another
+    // icon (or leaving and re-entering) never stays stuck suppressed.
+    property string previewSuppressedKey: ""
+    property bool previewCardHovered: false
     property var previewWindows: []
+    // Minimized clients of `previewApp` on the active workspace so hovering a
+    // minimized app still reveals a restore card.
+    property var previewMinimized: []
     // When an app only exists on another workspace, show a clean indicator
     // card instead of cross-workspace thumbnails; clicking switches workspace only.
     property int previewOtherWs: 0
@@ -1257,6 +1261,28 @@ Item {
     // Last cursor sample: true while the pointer is over the dock slot, the
     // travel corridor between the slot and the card, or the card itself.
     property bool previewCursorKeep: false
+
+    // Single authoritative dwell timer so icon-to-icon glides and rapid
+    // leave/re-enter never race across multiple Repeater delegates.
+    property string _pendingHoverKey: ""
+    property real _pendingHoverCenter: 0
+    property var _pendingHoverScreen: null
+
+    Timer {
+        id: hoverDwellTimer
+        interval: 240
+        repeat: false
+        onTriggered: {
+            var key = root._pendingHoverKey;
+            if (key === "" || root.hoveredKey !== key)
+                return;
+            if (root.previewSuppressedKey === key || root.menuKey !== "")
+                return;
+            if (root._pendingHoverScreen)
+                root.dockScreen = root._pendingHoverScreen;
+            root.requestPreview(key, root._pendingHoverCenter);
+        }
+    }
 
     function setHovered(app, hovered) {
         var k = root._appKey(app);
@@ -1269,19 +1295,80 @@ Item {
         }
     }
 
-    function suppressPreview() {
-        root.previewSuppressed = true;
+    function suppressPreview(keyOrApp) {
+        var k = "";
+        if (typeof keyOrApp === "string")
+            k = keyOrApp;
+        else if (keyOrApp)
+            k = root._appKey(keyOrApp);
+        if (k === "")
+            k = root.hoveredKey;
+        root.previewSuppressedKey = k;
+        hoverDwellTimer.stop();
+        root._pendingHoverKey = "";
         root.clearPreview();
+    }
+
+    function clearSuppressed(key) {
+        if (root.menuKey !== "")
+            return;
+        if (!key || key === "" || root.previewSuppressedKey === key)
+            root.previewSuppressedKey = "";
+    }
+
+    function onSlotHovered(app, hovered, screenObj, centerX, isRunningNow) {
+        var k = root._appKey(app);
+        root.setHovered(app, hovered);
+        if (hovered) {
+            // Moving onto a different icon immediately lifts click-suppression
+            // that belonged to the previously clicked icon.
+            if (root.previewSuppressedKey !== "" && root.previewSuppressedKey !== k)
+                root.previewSuppressedKey = "";
+            root.cancelClearPreview();
+            if (!isRunningNow || root.previewSuppressedKey === k || root.menuKey !== "") {
+                hoverDwellTimer.stop();
+                root._pendingHoverKey = "";
+                if (!isRunningNow && root.previewKey !== "")
+                    root.scheduleClearPreview();
+                return;
+            }
+            if (root.previewKey === k) {
+                // Re-entering the icon whose preview is still open: keep it
+                // open seamlessly and refresh its anchor without flicker.
+                hoverDwellTimer.stop();
+                root._pendingHoverKey = "";
+                if (screenObj)
+                    root.dockScreen = screenObj;
+                root.anchorCenter = centerX;
+                root.syncPreview();
+                return;
+            }
+            root._pendingHoverKey = k;
+            root._pendingHoverCenter = centerX;
+            root._pendingHoverScreen = screenObj;
+            // Fast 45ms switch when gliding from an open preview onto another
+            // running icon; crisp 240ms dwell when opening from rest.
+            hoverDwellTimer.interval = root.previewKey !== "" ? 45 : 240;
+            hoverDwellTimer.restart();
+        } else {
+            if (root._pendingHoverKey === k) {
+                hoverDwellTimer.stop();
+                root._pendingHoverKey = "";
+            }
+            if (root.menuKey === "" && root.previewSuppressedKey === k)
+                root.previewSuppressedKey = "";
+            if (root.previewKey === k)
+                root.scheduleClearPreview();
+        }
     }
 
     function _computePreviewData(app) {
         var curWs = root.activeWorkspaceId();
         var activeWins = curWs > 0 ? root.windowsForWorkspace(app, curWs) : [];
-        if (activeWins.length > 0)
-            return { wins: activeWins, otherWs: 0, otherCount: 0 };
+        if (activeWins.length === 0 && (curWs <= 0 || !root._clientsLoaded))
+            activeWins = root.windowsFor(app);
 
-        // No visible windows on the active workspace; check if app exists on
-        // another workspace (visible or minimized).
+        var curMin = [];
         var otherWs = 0;
         var otherCount = 0;
         var firstVisibleWs = 0;
@@ -1290,8 +1377,10 @@ Item {
             var c = root.allClients[i];
             if (!c || !root._matches(c.class, app))
                 continue;
-            var cWs = c.minimized ? c.origWs : c.workspaceId;
-            if (cWs > 0 && cWs !== curWs) {
+            var cWs = c.minimized ? (c.origWs > 0 ? c.origWs : c.workspaceId) : c.workspaceId;
+            if (c.minimized && (curWs <= 0 || cWs <= 0 || cWs === curWs)) {
+                curMin.push(c);
+            } else if (curWs > 0 && cWs > 0 && cWs !== curWs) {
                 otherCount += 1;
                 if (!c.minimized && firstVisibleWs === 0)
                     firstVisibleWs = cWs;
@@ -1299,29 +1388,35 @@ Item {
                     firstMinWs = cWs;
             }
         }
+        if (activeWins.length > 0 || curMin.length > 0)
+            return { wins: activeWins, minimized: curMin, otherWs: 0, otherCount: 0 };
+
         otherWs = firstVisibleWs > 0 ? firstVisibleWs : firstMinWs;
-        return { wins: [], otherWs: otherWs, otherCount: otherCount };
+        return { wins: [], minimized: [], otherWs: otherWs, otherCount: otherCount };
     }
 
     function requestPreview(keyOrName, center) {
         // The context menu owns the area above the dock: no hover thumbnail
         // may appear while it is open.
-        if (root.previewSuppressed || root.menuKey !== "")
-            return false;
         var app = root.appByKey(keyOrName);
+        var k = app ? root._appKey(app) : String(keyOrName || "");
+        if ((k !== "" && root.previewSuppressedKey === k) || root.menuKey !== "")
+            return false;
         if (!app) {
             root.clearPreview();
             return false;
         }
         var data = root._computePreviewData(app);
-        if (data.wins.length === 0 && data.otherWs <= 0) {
+        if (data.wins.length === 0 && data.minimized.length === 0 && data.otherWs <= 0) {
             root.clearPreview();
             return false;
         }
+        root.cancelClearPreview();
         root.previewKey = root._appKey(app);
         root.previewName = String(app.name || "");
         root.previewApp = app;
         root.previewWindows = data.wins;
+        root.previewMinimized = data.minimized;
         root.previewOtherWs = data.otherWs;
         root.previewOtherCount = data.otherCount;
         root.anchorCenter = center;
@@ -1337,22 +1432,25 @@ Item {
             return;
         }
         var data = root._computePreviewData(app);
-        if (data.wins.length === 0 && data.otherWs <= 0) {
+        if (data.wins.length === 0 && data.minimized.length === 0 && data.otherWs <= 0) {
             root.clearPreview();
             return;
         }
         root.previewApp = app;
         root.previewWindows = data.wins;
+        root.previewMinimized = data.minimized;
         root.previewOtherWs = data.otherWs;
         root.previewOtherCount = data.otherCount;
     }
 
     Timer {
         id: previewHideTimer
-        interval: 220
+        interval: 260
         repeat: false
         onTriggered: {
-            if (root.previewCursorKeep)
+            if (root.previewCardHovered || root.previewCursorKeep)
+                return;
+            if (root.hoveredKey !== "" && root.hoveredKey === root.previewKey)
                 return;
             root.clearPreview();
         }
@@ -1445,10 +1543,12 @@ Item {
         previewHideTimer.stop();
         root.clearPeek();
         root.previewCursorKeep = false;
+        root.previewCardHovered = false;
         root.previewKey = "";
         root.previewName = "";
         root.previewApp = null;
         root.previewWindows = [];
+        root.previewMinimized = [];
         root.previewOtherWs = 0;
         root.previewOtherCount = 0;
     }
@@ -1845,13 +1945,16 @@ Item {
         var app = root.appByKey(keyOrName);
         if (!app)
             return false;
+        var k = root._appKey(app);
         root.clearPreview();
-        root.previewSuppressed = true;
+        hoverDwellTimer.stop();
+        root._pendingHoverKey = "";
+        root.previewSuppressedKey = k;
         // Coordinates first: menuName/menuKey make the popup "ready", and it
         // latches its position at that moment.
         root.menuX = x;
         root.menuY = y;
-        root.menuKey = root._appKey(app);
+        root.menuKey = k;
         root.menuName = String(app.name || "");
         return true;
     }
@@ -1859,7 +1962,7 @@ Item {
     function closeMenu() {
         root.menuKey = "";
         root.menuName = "";
-        root.previewSuppressed = false;
+        root.previewSuppressedKey = "";
     }
 
     // Menu rows for one app. `enabled` is evaluated here so the QML side only
@@ -2065,6 +2168,7 @@ Item {
             hovered: root.hoveredName,
             preview: root.previewName,
             previewCount: root.previewWindows.length,
+            previewMinimizedCount: root.previewMinimized.length,
             previewOtherWs: root.previewOtherWs,
             peekActive: root.peekToplevel !== null,
             peekTitle: root.peekTitle,

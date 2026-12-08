@@ -189,8 +189,6 @@ PanelWindow {
                         Behavior on scale { NumberAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
                         Behavior on y { NumberAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
 
-                        HoverHandler { id: appHover }
-
                         Image {
                             anchors.centerIn: parent
                             width: Theme.dockIconImage; height: Theme.dockIconImage
@@ -201,6 +199,20 @@ PanelWindow {
                             source: modelData.iconSource
                                     ? modelData.iconSource
                                     : Theme.themedIcon(modelData.icon)
+                        }
+                    }
+
+                    // Stationary hit target on appSlot (never moves with
+                    // squircle.y hoverLift, preventing bottom-edge oscillation).
+                    Item {
+                        anchors { fill: parent; topMargin: -4; bottomMargin: -6; leftMargin: -2; rightMargin: -2 }
+
+                        HoverHandler {
+                            id: appHover
+                            onHoveredChanged: {
+                                var c = appSlot.mapToItem(null, appSlot.width / 2, 0).x;
+                                DockState.onSlotHovered(modelData, appHover.hovered, dock.screen, dock.screenX + c, appSlot.running);
+                            }
                         }
 
                         MouseArea {
@@ -214,11 +226,10 @@ PanelWindow {
                             // translucent menu shows the card through its glass
                             // for a frame (a visible flash inside the menu).
                             onPressed: function (mouse) {
-                                if (mouse.button === Qt.RightButton) {
-                                    DockState.clearPreview();
-                                    DockState.previewSuppressed = true;
-                                }
+                                if (mouse.button === Qt.RightButton)
+                                    DockState.suppressPreview(appSlot.slotKey);
                             }
+                            onCanceled: DockState.clearSuppressed(appSlot.slotKey)
                             onClicked: function (mouse) {
                                 if (mouse.button === Qt.RightButton) {
                                     // Dismiss every other popover/menu first.
@@ -238,45 +249,12 @@ PanelWindow {
                                 TrayMenuState.closeMenu();
                                 DockState.closeMenu();
                                 if (appSlot.running) {
-                                    DockState.suppressPreview();
+                                    DockState.suppressPreview(appSlot.slotKey);
                                     DockState.activateApp(modelData);
                                 } else {
                                     // User-pinned entries carry an appId, not
                                     // an executable; launchApp resolves it.
                                     DockState.launchApp(modelData);
-                                }
-                            }
-                        }
-
-                        Timer {
-                            id: hoverTimer
-                            // Dwell time before the thumbnail card appears.
-                            // Raised from 380 ms: previews popped up while the
-                            // pointer was just passing over the dock.
-                            interval: 650
-                            repeat: false
-                            onTriggered: {
-                                if (DockState.previewSuppressed)
-                                    return;
-                                var c = appSlot.mapToItem(null, appSlot.width / 2, 0).x;
-                                DockState.dockScreen = dock.screen;
-                                DockState.requestPreview(appSlot.slotKey, dock.screenX + c);
-                            }
-                        }
-                        Connections {
-                            target: appHover
-                            function onHoveredChanged() {
-                                DockState.setHovered(modelData, appHover.hovered);
-                                if (appHover.hovered) {
-                                    DockState.cancelClearPreview();
-                                    if (appSlot.running && !DockState.previewSuppressed)
-                                        hoverTimer.restart();
-                                } else {
-                                    hoverTimer.stop();
-                                    if (DockState.menuKey === "")
-                                        DockState.previewSuppressed = false;
-                                    if (DockState.previewKey === appSlot.slotKey)
-                                        DockState.scheduleClearPreview();
                                 }
                             }
                         }
@@ -364,8 +342,6 @@ PanelWindow {
                         Behavior on scale { NumberAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
                         Behavior on y { NumberAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
 
-                        HoverHandler { id: dynHover }
-
                         Image {
                             id: dynImg
                             anchors.centerIn: parent
@@ -388,22 +364,30 @@ PanelWindow {
                             font.pixelSize: Theme.fontSm
                             font.weight: Font.DemiBold
                         }
+                    }
+
+                    // Stationary hit target on dynSlot (prevents hoverLift oscillation).
+                    Item {
+                        anchors { fill: parent; topMargin: -4; bottomMargin: -6; leftMargin: -2; rightMargin: -2 }
+
+                        HoverHandler {
+                            id: dynHover
+                            onHoveredChanged: {
+                                var c = dynSlot.mapToItem(null, dynSlot.width / 2, 0).x;
+                                DockState.onSlotHovered(modelData, dynHover.hovered, dock.screen, dock.screenX + c, true);
+                            }
+                        }
 
                         MouseArea {
                             id: dynArea
                             anchors.fill: parent
                             cursorShape: Qt.PointingHandCursor
                             acceptedButtons: Qt.LeftButton | Qt.RightButton
-                            // Same as the pinned delegate: unmap the hover card
-                            // while the button is down so the menu never maps
-                            // over it with the card still visible through the
-                            // glass.
                             onPressed: function (mouse) {
-                                if (mouse.button === Qt.RightButton) {
-                                    DockState.clearPreview();
-                                    DockState.previewSuppressed = true;
-                                }
+                                if (mouse.button === Qt.RightButton)
+                                    DockState.suppressPreview(dynSlot.slotKey);
                             }
+                            onCanceled: DockState.clearSuppressed(dynSlot.slotKey)
                             onClicked: function (mouse) {
                                 if (mouse.button === Qt.RightButton) {
                                     ShellState.closeAll();
@@ -419,40 +403,8 @@ PanelWindow {
                                 ShellState.closeAll();
                                 TrayMenuState.closeMenu();
                                 DockState.closeMenu();
-                                DockState.suppressPreview();
+                                DockState.suppressPreview(dynSlot.slotKey);
                                 DockState.activateApp(modelData);
-                            }
-                        }
-
-                        Timer {
-                            id: dynHoverTimer
-                            // Same dwell time as the pinned delegate.
-                            interval: 650
-                            repeat: false
-                            onTriggered: {
-                                if (DockState.previewSuppressed)
-                                    return;
-                                var c = dynSlot.mapToItem(null, dynSlot.width / 2, 0).x;
-                                DockState.dockScreen = dock.screen;
-                                DockState.requestPreview(dynSlot.slotKey, dock.screenX + c);
-                            }
-                        }
-
-                        Connections {
-                            target: dynHover
-                            function onHoveredChanged() {
-                                DockState.setHovered(modelData, dynHover.hovered);
-                                if (dynHover.hovered) {
-                                    DockState.cancelClearPreview();
-                                    if (!DockState.previewSuppressed)
-                                        dynHoverTimer.restart();
-                                } else {
-                                    dynHoverTimer.stop();
-                                    if (DockState.menuKey === "")
-                                        DockState.previewSuppressed = false;
-                                    if (DockState.previewKey === dynSlot.slotKey)
-                                        DockState.scheduleClearPreview();
-                                }
                             }
                         }
                     }
