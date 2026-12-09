@@ -51,6 +51,10 @@ Item {
         }
 
         function reloadSoft(): void {
+            if (LockState.locked) {
+                console.warn("Ipc core.reloadSoft refused while locked");
+                return;
+            }
             ShellState.flushSettingsRequested();
             Quickshell.reload(false);
         }

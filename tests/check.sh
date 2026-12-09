@@ -897,6 +897,51 @@ else
     fail "clarity-keybinds-helper: overrides, conflict check, valid Lua output, custom add/remove, reset"
 fi
 
+# 6q. install.sh: configure_terminal_shell, idempotent deploy_quickshell, and --update dry-run
+if (
+    export CLARITY_STATE_DIR="$UT_DIR/install-upd-ut"
+    export CLARITY_KITTY_CONF="$UT_DIR/install-upd-ut/kitty/kitty.conf"
+    export CLARITY_FISH_BIN="/usr/bin/fish"
+    # shellcheck disable=SC1091
+    source "$ROOT/install.sh"
+    DRY_RUN=false
+
+    # 1. configure_terminal_shell writes fish when missing and preserves custom shell
+    configure_terminal_shell >/dev/null
+    grep -Fxq "shell /usr/bin/fish" "$CLARITY_KITTY_CONF"
+    printf 'shell /bin/zsh\nfont_size 12\n' > "$CLARITY_KITTY_CONF"
+    configure_terminal_shell >/dev/null
+    grep -Fxq "shell /bin/zsh" "$CLARITY_KITTY_CONF"
+    ! grep -Fq "/usr/bin/fish" "$CLARITY_KITTY_CONF"
+
+    # 2. deploy_quickshell skips backup when unchanged and prunes backups to <= 3
+    QS_DIR="$UT_DIR/install-upd-ut/quickshell/clarity-shell"
+    TS="20260101_000001"
+    deploy_quickshell >/dev/null
+    TS="20260101_000002"
+    deploy_quickshell >/dev/null
+    [[ ! -e "${QS_DIR}.bak.20260101_000002" ]]
+    for ts in 20260101_000003 20260101_000004 20260101_000005 20260101_000006; do
+        printf '// drift %s\n' "$ts" >> "$QS_DIR/shell.qml"
+        TS="$ts"
+        deploy_quickshell >/dev/null
+    done
+    bak_count="$(find "$(dirname "$QS_DIR")" -maxdepth 1 -name 'clarity-shell.bak.*' | wc -l)"
+    [[ "$bak_count" -eq 3 ]]
+
+    # 3. --update --dry-run plans the exact incremental deploy steps
+    out_upd="$(TMPDIR="$UT_DIR" "$ROOT/install.sh" --update --dry-run)"
+    grep -Fq "deploy_hypr" <<<"$out_upd" \
+        && grep -Fq "deploy_quickshell" <<<"$out_upd" \
+        && grep -Fq "deploy_apps" <<<"$out_upd" \
+        && grep -Fq "deploy_helpers" <<<"$out_upd" \
+        && grep -Fq "reload_session" <<<"$out_upd"
+); then
+    pass "install.sh: configure_terminal_shell, idempotent deploy_quickshell, and --update"
+else
+    fail "install.sh: configure_terminal_shell, idempotent deploy_quickshell, and --update"
+fi
+
 echo
 if (( FAIL )); then
     echo "Some checks failed."

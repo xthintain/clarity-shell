@@ -130,6 +130,9 @@ Options:
                          failed step is recorded in the snapshot).
   --from STEP            Start execution from STEP onward (skip earlier steps).
   --only S1,S2,...       Run only the comma-separated step ID(s) (partial retry).
+  --update               Fast incremental deploy via installer: skip package
+                         install, re-deploy Hyprland/Quickshell/apps/helpers,
+                         and reload the live session.
   --retries N            Automatically retry a failed step up to N times before
                          prompting or aborting (default: 0).
   --reset-state          Clear the saved installation snapshot before running.
@@ -167,6 +170,11 @@ parse_args() {
             --only)
                 [[ $# -ge 2 ]] || die "--only requires comma-separated step ID(s) (try --list-steps)"
                 ONLY_STEPS="$2"; shift 2 ;;
+            --update)
+                SKIP_DEPS=true
+                ASSUME_YES=true
+                ONLY_STEPS="deploy_hypr,deploy_quickshell,deploy_apps,deploy_helpers,reload_session"
+                shift ;;
             --retries)
                 [[ $# -ge 2 ]] || die "--retries requires a non-negative integer"
                 AUTO_RETRIES="$2"; shift 2 ;;
@@ -965,6 +973,30 @@ install_wm_rebuild_hooks() {
 HYPR_DIR="$HOME/.config/hypr"
 QS_DIR="$HOME/.config/quickshell/clarity-shell"
 
+configure_terminal_shell() {
+    # Ensure kitty / clarity-term launch fish when fish is installed, unless the
+    # user already configured an explicit `shell ...` line in kitty.conf.
+    local conf="${CLARITY_KITTY_CONF:-${XDG_CONFIG_HOME:-$HOME/.config}/kitty/kitty.conf}"
+    local fish_bin="${CLARITY_FISH_BIN:-$(command -v fish 2>/dev/null || true)}"
+    [[ -n "$fish_bin" ]] || return 0
+
+    if [[ -f "$conf" ]] && grep -Eq '^[[:space:]]*shell[[:space:]]+' "$conf"; then
+        log "Keeping existing shell setting in $conf"
+        return 0
+    fi
+    if [[ "$DRY_RUN" == "true" ]]; then
+        printf '  [dry-run] ensure shell %s in %s\n' "$fish_bin" "$conf"
+        return 0
+    fi
+    mkdir -p "$(dirname "$conf")"
+    if [[ -f "$conf" && -s "$conf" ]]; then
+        printf '\nshell %s\n' "$fish_bin" >> "$conf"
+    else
+        printf 'shell %s\n' "$fish_bin" > "$conf"
+    fi
+    log "Configured terminal default shell in $conf -> $fish_bin"
+}
+
 deploy_clarity_term() {
     local bin_src="$SCRIPT_DIR/apps/clarity-term/clarity-term"
     local desk_src="$SCRIPT_DIR/apps/clarity-term/io.clarity.Terminal.desktop"
@@ -982,6 +1014,7 @@ deploy_clarity_term() {
             run gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" >/dev/null 2>&1 || true
         fi
     fi
+    configure_terminal_shell
 }
 
 deploy_clarity_monitor() {
@@ -1443,12 +1476,30 @@ deploy_wallpaper() {
 
 deploy_quickshell() {
     log "Deploying Quickshell configuration to $QS_DIR"
+    if [[ -d "$QS_DIR" && ! -L "$QS_DIR" ]] && diff -rq "$SCRIPT_DIR/quickshell" "$QS_DIR" >/dev/null 2>&1; then
+        log "Unchanged $QS_DIR; skipping backup and copy."
+        return 0
+    fi
     if [[ -e "$QS_DIR" || -L "$QS_DIR" ]]; then
         log "Backing up existing $QS_DIR -> $QS_DIR.bak.$TS"
         run mv -f "$QS_DIR" "$QS_DIR.bak.$TS"
     fi
     run mkdir -p "$QS_DIR"
     run cp -a "$SCRIPT_DIR/quickshell/." "$QS_DIR/"
+
+    # Keep at most the 3 most recent Quickshell backups so incremental updates
+    # never accumulate stale backup directories.
+    if [[ "$DRY_RUN" != "true" ]]; then
+        local qs_parent qs_base baks=() idx
+        qs_parent="$(dirname "$QS_DIR")"
+        qs_base="$(basename "$QS_DIR")"
+        mapfile -t baks < <(find "$qs_parent" -maxdepth 1 -name "${qs_base}.bak.*" 2>/dev/null | sort -r || true)
+        if (( ${#baks[@]} > 3 )); then
+            for (( idx = 3; idx < ${#baks[@]}; idx++ )); do
+                rm -rf -- "${baks[$idx]}"
+            done
+        fi
+    fi
 }
 
 configure_gtk_decorations() {
@@ -1957,6 +2008,7 @@ resolve_live_hyprland_env() {
 # on-disk binary ABI matches the running compositor.
 ensure_wm_plugin_loaded() {
     local out="$HOME/.local/lib/clarity-wm.so"
+    local stamp="$STATE_DIR/clarity-wm.loaded.sha256"
     [[ -f "$out" ]] || return 0
     [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]] || return 0
     command -v hyprctl >/dev/null 2>&1 || return 0
@@ -1970,13 +2022,26 @@ ensure_wm_plugin_loaded() {
         warn "Log out and back in to load the newly built plugin under Hyprland ${HYPR_DISK_VER:-new}."
         return 0
     fi
+    local cur_hash="" prev_hash=""
+    if command -v sha256sum >/dev/null 2>&1; then
+        cur_hash="$(sha256sum "$out" | awk '{print $1}')"
+        [[ -f "$stamp" ]] && prev_hash="$(cat "$stamp" 2>/dev/null || true)"
+    fi
     if hyprctl plugin list 2>/dev/null | grep -q 'clarity-wm'; then
+        if [[ -n "$cur_hash" && "$cur_hash" == "$prev_hash" ]]; then
+            log "clarity-wm already loaded and unchanged; skipping plugin reload."
+            return 0
+        fi
         log "Reloading clarity-wm from $out"
         try hyprctl plugin unload "$out"
     else
         log "Loading clarity-wm from $out"
     fi
     try hyprctl plugin load "$out"
+    if [[ -n "$cur_hash" ]] && hyprctl plugin list 2>/dev/null | grep -q 'clarity-wm'; then
+        mkdir -p "$STATE_DIR"
+        printf '%s\n' "$cur_hash" > "$stamp"
+    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -2011,6 +2076,16 @@ start_shell() {
 
     local pids=()
     mapfile -t pids < <(find_clarity_shell_pids)
+
+    if (( ${#pids[@]} > 0 )) && command -v qs >/dev/null 2>&1; then
+        local lock_st=""
+        lock_st="$(qs -c clarity-shell ipc call lock status 2>/dev/null || true)"
+        if [[ "$lock_st" == "locked" ]]; then
+            warn "Screen is currently locked; skipping Clarity Shell restart to protect WlSessionLock."
+            warn "Unlock the session and run './install.sh --only reload_session --yes --skip-deps' to reload."
+            return 0
+        fi
+    fi
 
     if (( ${#pids[@]} > 0 )); then
         # deploy_quickshell() moves the old $QS_DIR aside and creates a new
