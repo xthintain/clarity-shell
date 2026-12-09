@@ -1364,23 +1364,20 @@ Item {
 
     function _computePreviewData(app) {
         var curWs = root.activeWorkspaceId();
-        var activeWins = curWs > 0 ? root.windowsForWorkspace(app, curWs) : [];
-        if (activeWins.length === 0 && (curWs <= 0 || !root._clientsLoaded))
-            activeWins = root.windowsFor(app);
-
-        var curMin = [];
+        var curClients = [];
         var otherWs = 0;
         var otherCount = 0;
         var firstVisibleWs = 0;
         var firstMinWs = 0;
+
         for (var i = 0; i < root.allClients.length; i++) {
             var c = root.allClients[i];
             if (!c || !root._matches(c.class, app))
                 continue;
             var cWs = c.minimized ? (c.origWs > 0 ? c.origWs : c.workspaceId) : c.workspaceId;
-            if (c.minimized && (curWs <= 0 || cWs <= 0 || cWs === curWs)) {
-                curMin.push(c);
-            } else if (curWs > 0 && cWs > 0 && cWs !== curWs) {
+            if (curWs <= 0 || cWs <= 0 || cWs === curWs) {
+                curClients.push(c);
+            } else {
                 otherCount += 1;
                 if (!c.minimized && firstVisibleWs === 0)
                     firstVisibleWs = cWs;
@@ -1388,6 +1385,49 @@ Item {
                     firstMinWs = cWs;
             }
         }
+
+        // Pair all active-workspace clients (both normal and minimized) against
+        // live Wayland toplevels in a single pass so minimized windows also get
+        // their exact ScreencopyView toplevel without colliding with normal ones.
+        var appToplevels = root.windowsFor(app);
+        var pairs = root.toplevelsForClients(curClients, appToplevels);
+        var topByAddr = {};
+        var activeWins = [];
+        for (var p = 0; p < pairs.length; p++) {
+            var pair = pairs[p];
+            if (!pair || !pair.client || !pair.toplevel)
+                continue;
+            if (pair.client.address)
+                topByAddr[pair.client.address] = pair.toplevel;
+            if (!pair.client.minimized)
+                activeWins.push(pair.toplevel);
+        }
+
+        if (activeWins.length === 0 && (curWs <= 0 || !root._clientsLoaded))
+            activeWins = appToplevels;
+
+        var curMin = [];
+        for (var m = 0; m < curClients.length; m++) {
+            var mc = curClients[m];
+            if (!mc || !mc.minimized)
+                continue;
+            curMin.push({
+                address: mc.address,
+                class: mc.class,
+                title: mc.title,
+                workspaceId: mc.workspaceId,
+                workspaceName: mc.workspaceName,
+                x: Number(mc.x || 0),
+                y: Number(mc.y || 0),
+                width: Number(mc.width || 0),
+                height: Number(mc.height || 0),
+                minimized: true,
+                origWs: mc.origWs,
+                minimizedSeq: Number(mc.minimizedSeq || 0),
+                toplevel: (mc.address && topByAddr[mc.address]) ? topByAddr[mc.address] : null
+            });
+        }
+
         if (activeWins.length > 0 || curMin.length > 0)
             return { wins: activeWins, minimized: curMin, otherWs: 0, otherCount: 0 };
 
@@ -1480,25 +1520,35 @@ Item {
         onTriggered: root.clearPeek()
     }
 
-    function startPeek(toplevel) {
+    function startPeek(toplevel, clientHint) {
         if (!toplevel)
             return;
         peekHideTimer.stop();
-        var curWs = root.activeWorkspaceId();
-        var wsClients = [];
-        var anyClients = [];
-        for (var i = 0; i < root.allClients.length; i++) {
-            var c = root.allClients[i];
-            if (!c || c.minimized)
-                continue;
-            anyClients.push(c);
-            if (curWs <= 0 || c.workspaceId === curWs)
-                wsClients.push(c);
+        var matched = (clientHint && clientHint.width > 40 && clientHint.height > 40) ? clientHint : null;
+        if (!matched) {
+            var curWs = root.activeWorkspaceId();
+            var wsVisibleClients = [];
+            var wsAllClients = [];
+            var anyClients = [];
+            for (var i = 0; i < root.allClients.length; i++) {
+                var c = root.allClients[i];
+                if (!c)
+                    continue;
+                anyClients.push(c);
+                var cWs = c.minimized ? (c.origWs > 0 ? c.origWs : c.workspaceId) : c.workspaceId;
+                if (curWs <= 0 || cWs === curWs) {
+                    wsAllClients.push(c);
+                    if (!c.minimized)
+                        wsVisibleClients.push(c);
+                }
+            }
+            var pairs = root.toplevelsForClients(wsVisibleClients, [toplevel]);
+            if (pairs.length === 0)
+                pairs = root.toplevelsForClients(wsAllClients, [toplevel]);
+            if (pairs.length === 0)
+                pairs = root.toplevelsForClients(anyClients, [toplevel]);
+            matched = (pairs.length > 0 && pairs[0].client) ? pairs[0].client : null;
         }
-        var pairs = root.toplevelsForClients(wsClients, [toplevel]);
-        if (pairs.length === 0)
-            pairs = root.toplevelsForClients(anyClients, [toplevel]);
-        var matched = (pairs.length > 0 && pairs[0].client) ? pairs[0].client : null;
         if (matched && matched.width > 40 && matched.height > 40) {
             root.peekX = Number(matched.x || 0);
             root.peekY = Number(matched.y || 0);
@@ -1510,7 +1560,7 @@ Item {
             root.peekW = 0;
             root.peekH = 0;
         }
-        root.peekTitle = root.label(toplevel);
+        root.peekTitle = (matched && matched.title) ? String(matched.title) : root.label(toplevel);
         root.peekToplevel = toplevel;
     }
 

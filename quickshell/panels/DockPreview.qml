@@ -26,33 +26,59 @@ PanelWindow {
     readonly property bool hasActiveWindows: DockState.previewWindows.length > 0
     readonly property bool hasMinimizedWindows: DockState.previewMinimized.length > 0
     readonly property bool isOtherWorkspace: !preview.hasActiveWindows && !preview.hasMinimizedWindows && DockState.previewOtherWs > 0
-    readonly property var displayedWindows: preview.hasActiveWindows
-        ? DockState.previewWindows.slice(0, preview.maxVisibleCards)
-        : []
-    readonly property var displayedMinimized: preview.hasMinimizedWindows
-        ? DockState.previewMinimized.slice(0, Math.max(1, preview.maxVisibleCards - preview.displayedWindows.length))
-        : []
+
+    // Unified card list: normal windows first, then minimized windows on the
+    // active workspace, all rendered at identical cardW x cardH dimensions so
+    // mixed states (e.g. 1 normal + 1 minimized) sit cleanly side-by-side.
+    readonly property var displayedCards: {
+        var out = [];
+        var wins = DockState.previewWindows || [];
+        for (var i = 0; i < wins.length && out.length < preview.maxVisibleCards; i++) {
+            var t = wins[i];
+            if (!t)
+                continue;
+            out.push({
+                minimized: false,
+                toplevel: t,
+                client: null,
+                address: "",
+                title: DockState.label(t),
+                appId: String(t.appId || "")
+            });
+        }
+        var mins = DockState.previewMinimized || [];
+        for (var j = 0; j < mins.length && out.length < preview.maxVisibleCards; j++) {
+            var m = mins[j];
+            if (!m)
+                continue;
+            out.push({
+                minimized: true,
+                toplevel: m.toplevel || null,
+                client: m,
+                address: String(m.address || ""),
+                title: String(m.title || m.class || DockState.previewName || "Window"),
+                appId: String(m.class || "")
+            });
+        }
+        return out;
+    }
+
     readonly property int overflowCount: Math.max(0,
         (DockState.previewWindows.length + DockState.previewMinimized.length)
-        - (preview.displayedWindows.length + preview.displayedMinimized.length))
+        - preview.displayedCards.length)
 
-    readonly property int totalVisibleCount: preview.displayedWindows.length + preview.displayedMinimized.length
+    readonly property int totalVisibleCount: preview.displayedCards.length
     readonly property int cols: preview.totalVisibleCount > 0
         ? Math.max(1, Math.min(4, preview.totalVisibleCount))
         : 1
-    readonly property int activeRows: preview.hasActiveWindows
-        ? Math.ceil(preview.displayedWindows.length / preview.cols)
-        : 0
-    readonly property int minRows: preview.hasMinimizedWindows
-        ? Math.ceil(preview.displayedMinimized.length / preview.cols)
+    readonly property int cardRows: preview.totalVisibleCount > 0
+        ? Math.ceil(preview.totalVisibleCount / preview.cols)
         : 0
     readonly property int panelW: preview.totalVisibleCount > 0
         ? (preview.cols * preview.cardW + (preview.cols - 1) * preview.gap + Theme.spaceLg * 2)
         : 268
     readonly property int panelH: preview.totalVisibleCount > 0
-        ? ((preview.hasActiveWindows ? (preview.activeRows * preview.cardH + Math.max(0, preview.activeRows - 1) * preview.gap) : 0)
-           + (preview.hasActiveWindows && preview.hasMinimizedWindows ? preview.gap : 0)
-           + (preview.hasMinimizedWindows ? (preview.minRows * 74 + Math.max(0, preview.minRows - 1) * preview.gap) : 0)
+        ? (preview.cardRows * preview.cardH + Math.max(0, preview.cardRows - 1) * preview.gap
            + 36 + Theme.spaceLg * 2)
         : (78 + 36 + Theme.spaceLg * 2)
 
@@ -138,8 +164,8 @@ PanelWindow {
                 DockState.previewCardHovered = previewHover.hovered;
                 if (previewHover.hovered) {
                     DockState.cancelClearPreview();
-                    if (preview.displayedWindows.length === 1 && !preview.hasMinimizedWindows)
-                        DockState.startPeek(preview.displayedWindows[0]);
+                    if (preview.displayedCards.length === 1 && preview.displayedCards[0].toplevel)
+                        DockState.startPeek(preview.displayedCards[0].toplevel, preview.displayedCards[0].client);
                 } else {
                     DockState.scheduleClearPreview();
                     DockState.scheduleClearPeek(null);
@@ -197,19 +223,26 @@ PanelWindow {
                 }
             }
 
-            // Active-workspace thumbnails (GridLayout wraps cleanly for >4 windows)
+            // Unified window thumbnails (active + minimized on active workspace)
             GridLayout {
-                visible: preview.hasActiveWindows
+                visible: preview.totalVisibleCount > 0
                 Layout.fillWidth: true
                 columns: preview.cols
                 rowSpacing: preview.gap
                 columnSpacing: preview.gap
 
                 Repeater {
-                    model: preview.displayedWindows
+                    model: preview.displayedCards
 
                     Rectangle {
                         id: card
+                        readonly property bool isMin: Boolean(modelData && modelData.minimized)
+                        readonly property var cardToplevel: modelData ? modelData.toplevel : null
+                        readonly property var cardClient: modelData ? modelData.client : null
+                        readonly property string cardAddr: modelData ? String(modelData.address || "") : ""
+                        readonly property string cardTitle: modelData ? String(modelData.title || DockState.previewName || "Window") : ""
+                        readonly property string cardAppId: modelData ? String(modelData.appId || "") : ""
+
                         Layout.preferredWidth: preview.cardW
                         Layout.preferredHeight: preview.cardH
                         radius: Theme.radiusCard
@@ -224,10 +257,14 @@ PanelWindow {
                         HoverHandler {
                             id: cardHover
                             onHoveredChanged: {
-                                if (cardHover.hovered)
-                                    DockState.startPeek(modelData);
-                                else if (preview.displayedWindows.length > 1 || !previewHover.hovered)
-                                    DockState.scheduleClearPeek(modelData);
+                                if (cardHover.hovered) {
+                                    if (card.cardToplevel)
+                                        DockState.startPeek(card.cardToplevel, card.cardClient);
+                                    else
+                                        DockState.clearPeek();
+                                } else if (preview.displayedCards.length > 1 || !previewHover.hovered) {
+                                    DockState.scheduleClearPeek(card.cardToplevel);
+                                }
                             }
                         }
 
@@ -235,22 +272,77 @@ PanelWindow {
                             id: thumb
                             anchors { top: parent.top; left: parent.left; right: parent.right }
                             height: parent.height - 28
-                            captureSource: modelData
+                            captureSource: card.cardToplevel
                             live: false
                             paintCursor: false
-                            visible: thumb.hasContent
+                            visible: card.cardToplevel !== null && thumb.hasContent
+                            opacity: card.isMin ? 0.88 : 1.0
                         }
 
-                        Text {
+                        // Fallback placeholder when a window has no frame buffer yet
+                        Column {
                             anchors.centerIn: parent
                             anchors.verticalCenterOffset: -12
-                            visible: !thumb.hasContent
-                            text: String(modelData.appId || "?").slice(0, 1).toUpperCase()
-                            color: Theme.textSecondary
-                            font.family: Theme.fontFamily
-                            font.pixelSize: 26
-                            font.weight: Font.Medium
-                            opacity: 0.55
+                            spacing: 6
+                            visible: !thumb.visible
+
+                            Image {
+                                id: fallbackIcon
+                                anchors.horizontalCenter: parent.horizontalCenter
+                                width: 32
+                                height: 32
+                                sourceSize.width: 64
+                                sourceSize.height: 64
+                                fillMode: Image.PreserveAspectFit
+                                smooth: true
+                                source: (DockState.previewApp && DockState.previewApp.iconSource)
+                                        ? DockState.previewApp.iconSource
+                                        : (card.cardAppId !== "" ? DockState.resolveIconForAppId(card.cardAppId) : "")
+                                visible: source !== "" && status !== Image.Error
+                                opacity: card.isMin ? 0.85 : 0.7
+                            }
+
+                            Text {
+                                anchors.horizontalCenter: parent.horizontalCenter
+                                visible: !fallbackIcon.visible
+                                text: String(card.cardAppId || DockState.previewName || "?").slice(0, 1).toUpperCase()
+                                color: Theme.textSecondary
+                                font.family: Theme.fontFamily
+                                font.pixelSize: 26
+                                font.weight: Font.Medium
+                                opacity: 0.55
+                            }
+
+                            Text {
+                                anchors.horizontalCenter: parent.horizontalCenter
+                                visible: card.isMin
+                                text: "已最小化 · 点击恢复"
+                                color: Theme.textMuted
+                                font.family: Theme.fontFamily
+                                font.pixelSize: Theme.fontXs
+                            }
+                        }
+
+                        // Top-right badge for minimized windows (shown over thumbnail)
+                        Rectangle {
+                            visible: card.isMin
+                            anchors { top: parent.top; right: parent.right; topMargin: 6; rightMargin: 6 }
+                            implicitWidth: minBadgeLbl.implicitWidth + 10
+                            implicitHeight: 18
+                            radius: Theme.radiusSmall
+                            color: Qt.rgba(0, 0, 0, 0.58)
+                            border.width: 1
+                            border.color: Qt.rgba(1, 1, 1, 0.16)
+
+                            Text {
+                                id: minBadgeLbl
+                                anchors.centerIn: parent
+                                text: "最小化"
+                                color: Theme.white
+                                font.family: Theme.fontFamily
+                                font.pixelSize: 10
+                                font.weight: Font.Medium
+                            }
                         }
 
                         Rectangle {
@@ -261,7 +353,7 @@ PanelWindow {
                             Text {
                                 anchors { fill: parent; leftMargin: 10; rightMargin: 10 }
                                 verticalAlignment: Text.AlignVCenter
-                                text: DockState.label(modelData)
+                                text: card.cardTitle
                                 color: Theme.textPrimary
                                 font.family: Theme.fontFamily
                                 font.pixelSize: Theme.fontXs
@@ -273,72 +365,20 @@ PanelWindow {
                             anchors.fill: parent
                             cursorShape: Qt.PointingHandCursor
                             onClicked: {
+                                // Snapshot delegate properties BEFORE clearPreview()
+                                // destroys this Repeater item synchronously.
+                                var isMin = card.isMin;
+                                var addr = card.cardAddr;
+                                var top = card.cardToplevel;
                                 ShellState.closeAll();
                                 DockState.clearPeek();
-                                DockState.activateWindow(modelData);
+                                if (isMin) {
+                                    if (addr !== "")
+                                        DockState.restoreMinimized(addr);
+                                } else if (top) {
+                                    DockState.activateWindow(top);
+                                }
                                 DockState.clearPreview();
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Minimized-window restore cards on the active workspace
-            GridLayout {
-                visible: preview.hasMinimizedWindows
-                Layout.fillWidth: true
-                columns: preview.cols
-                rowSpacing: preview.gap
-                columnSpacing: preview.gap
-
-                Repeater {
-                    model: preview.displayedMinimized
-
-                    Rectangle {
-                        Layout.preferredWidth: preview.cardW
-                        Layout.preferredHeight: 74
-                        radius: Theme.radiusCard
-                        color: minCardHover.hovered ? Theme.squircleHi : Theme.squircle
-                        border.width: 1
-                        border.color: minCardHover.hovered ? Theme.accent : Theme.borderInner
-                        clip: true
-
-                        Behavior on color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
-                        Behavior on border.color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
-
-                        HoverHandler { id: minCardHover }
-
-                        Column {
-                            anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 12; rightMargin: 12 }
-                            spacing: 4
-
-                            Text {
-                                width: parent.width
-                                text: String(modelData.title || modelData.class || DockState.previewName || "Window")
-                                color: Theme.textPrimary
-                                font.family: Theme.fontFamily
-                                font.pixelSize: Theme.fontSm
-                                font.weight: Font.Medium
-                                elide: Text.ElideRight
-                            }
-
-                            Text {
-                                width: parent.width
-                                text: "Minimized · Click to restore"
-                                color: Theme.textMuted
-                                font.family: Theme.fontFamily
-                                font.pixelSize: Theme.fontXs
-                                elide: Text.ElideRight
-                            }
-                        }
-
-                        MouseArea {
-                            anchors.fill: parent
-                            cursorShape: Qt.PointingHandCursor
-                            onClicked: {
-                                ShellState.closeAll();
-                                DockState.clearPreview();
-                                DockState.restoreMinimized(modelData.address);
                             }
                         }
                     }
