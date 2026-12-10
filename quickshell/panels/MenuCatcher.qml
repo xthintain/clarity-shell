@@ -20,7 +20,8 @@ PanelWindow {
 
     MouseArea {
         anchors.fill: parent
-        onClicked: {
+        acceptedButtons: Qt.LeftButton | Qt.RightButton | Qt.MiddleButton
+        onPressed: {
             TrayMenuState.closeMenu();
             DockState.closeMenu();
             DockState.clearPreview();

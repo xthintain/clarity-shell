@@ -4,7 +4,6 @@ import QtQuick
 import QtQuick.Layouts
 import Quickshell
 import Quickshell.Wayland
-import Quickshell.Hyprland
 import ".."
 import "../components"
 
@@ -61,14 +60,11 @@ PanelWindow {
         ShellState.trayOpen = false;
     }
 
-    HyprlandFocusGrab {
-        windows: [popup]
-        active: popup.visible && !TrayMenuState.menuVisible
-        onCleared: {
-            if (!TrayMenuState.menuVisible)
-                ShellState.trayOpen = false;
-        }
-    }
+    // Outside clicks are dismissed by MenuCatcher (ShellState.anyPopoverOpen)
+    // and Dock's click handlers. Do not attach HyprlandFocusGrab here: clicking
+    // the Dock chevron clears the grab on mouse-press (setting trayOpen=false)
+    // right before MouseArea.onClicked calls toggleOnly("tray") on release,
+    // which immediately re-opens the popup in an unclosable loop.
 
     onVisibleChanged: {
         if (visible) {

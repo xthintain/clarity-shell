@@ -5,7 +5,6 @@ import QtQuick
 import QtQuick.Layouts
 import Quickshell
 import Quickshell.Wayland
-import Quickshell.Hyprland
 import ".."
 import "../components"
 
@@ -23,11 +22,9 @@ PanelWindow {
     implicitHeight: contentCol.implicitHeight + Theme.spaceLg * 2
     color: "transparent"
 
-    HyprlandFocusGrab {
-        windows: [cc]
-        active: cc.visible
-        onCleared: ShellState.controlCenterOpen = false
-    }
+    // Outside clicks are dismissed by MenuCatcher (ShellState.anyPopoverOpen)
+    // and Dock's click handlers. Avoid HyprlandFocusGrab here so clicking the
+    // Dock trigger never clears-on-press and re-opens-on-release.
 
     function close() {
         ShellState.controlCenterOpen = false;

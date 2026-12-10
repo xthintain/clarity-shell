@@ -5,7 +5,6 @@ import QtQuick
 import QtQuick.Layouts
 import Quickshell
 import Quickshell.Wayland
-import Quickshell.Hyprland
 import ".."
 import "../components"
 
@@ -23,12 +22,9 @@ PanelWindow {
     implicitHeight: 560
     color: "transparent"
 
-    // Close on click-outside via a Hyprland focus grab.
-    HyprlandFocusGrab {
-        windows: [center]
-        active: center.visible
-        onCleared: ShellState.notificationCenterOpen = false
-    }
+    // Outside clicks are dismissed by MenuCatcher (ShellState.anyPopoverOpen)
+    // and Dock's click handlers. Avoid HyprlandFocusGrab here so clicking the
+    // Dock clock trigger never clears-on-press and re-opens-on-release.
 
     readonly property var groupList: NotificationStore.groups()
 
