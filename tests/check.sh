@@ -84,6 +84,11 @@ if [[ -f "$ROOT/hyprpm.toml" && -f "$ROOT/plugins/clarity-wm/Makefile" ]]; then
 else
     fail "missing hyprpm.toml or plugins/clarity-wm/Makefile"
 fi
+if ! grep -Eq 'persistent_size[[:space:]]*=[[:space:]]*true' "$ROOT/hypr/hyprland.lua"; then
+    pass "hyprland.lua delegates window size memory to clarity-wm (no persistent_size = true conflict)"
+else
+    fail "hyprland.lua still enables persistent_size = true (conflicts with clarity-wm GeomMemory)"
+fi
 if command -v luac >/dev/null 2>&1; then
     if luac -p "$ROOT/hypr/hyprland.lua"; then pass "hyprland.lua (luac -p)"; else fail "hyprland.lua syntax"; fi
 else

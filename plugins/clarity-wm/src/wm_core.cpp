@@ -1,4 +1,5 @@
 #include "wm_core.hpp"
+#include "geom_memory.hpp"
 #include "titlebar.hpp"
 
 #include <algorithm>
@@ -492,6 +493,7 @@ namespace Clarity::WM {
             auto it = g_state.windows.find(w.get());
             if (it == g_state.windows.end() || it->second.suppressResizeReset)
                 return;
+            GeomMemory::onWindowResized(w);
             if (!it->second.maximized && it->second.snappedZone == eSnapZone::NONE)
                 return;
             if (it->second.maximized) {
@@ -520,6 +522,13 @@ namespace Clarity::WM {
                 .savedBox             = {},
                 .savedMonitorName     = {},
                 .lastMaximizeChangeAt = {},
+                .openedAt             = std::chrono::steady_clock::now(),
+                .initialBox           = {},
+                .openedAsAuxiliary    = false,
+                .geomRestored         = false,
+                .userResized          = false,
+                .userMoved            = false,
+                .hadSameClassOpen     = false,
             });
 
         Compat::advertiseWmCapabilities(win);

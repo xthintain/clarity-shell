@@ -43,6 +43,8 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     g_state.minimizeSeq      = 0;
     g_state.inDragUnmaximize = false;
     g_state.dragTrackWindow.reset();
+    g_state.activeDragWindow.reset();
+    g_state.activeDragMode = MBIND_INVALID;
     Snap::clearPreview();
 
     GeomMemory::load();
@@ -52,7 +54,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
             return;
         WM::ensureEntry(window);
         WM::ensureWindowFloating(window);
-        GeomMemory::applyOnOpen(window);
+        GeomMemory::onWindowOpen(window);
         WM::raiseActiveWindow(window);
     });
 
@@ -110,6 +112,8 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
                 return;
 
             auto it = g_state.windows.find(w.get());
+            g_state.activeDragWindow = w;
+            g_state.activeDragMode   = dc->mode();
             if (dc->mode() == MBIND_MOVE) {
                 if (it != g_state.windows.end() &&
                     (it->second.maximized || it->second.snappedZone != eSnapZone::NONE)) {
@@ -144,10 +148,26 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
 
         g_state.evDragEnded = g_layoutManager->dragController()->m_events.ended.listen([]() {
             g_state.dragTrackWindow.reset();
+            auto                 dragWin  = g_state.activeDragWindow.lock();
+            const eMouseBindMode dragMode = g_state.activeDragMode;
+            g_state.activeDragWindow.reset();
+            g_state.activeDragMode = MBIND_INVALID;
+
             auto snappedWin = g_state.snap.window.lock();
             Snap::commitPreviewOnDragEnd();
-            if (auto act = snappedWin ? snappedWin : Compat::activeWindow())
-                GeomMemory::capture(act, true);
+
+            auto targetWin = dragWin ? dragWin : (snappedWin ? snappedWin : Compat::activeWindow());
+            if (targetWin && WM::isManagedWindow(targetWin)) {
+                auto* entry = WM::ensureEntry(targetWin);
+                if (entry && !entry->maximized && entry->snappedZone == eSnapZone::NONE) {
+                    if (dragMode == MBIND_RESIZE || dragMode == MBIND_RESIZE_BLOCK_RATIO ||
+                        dragMode == MBIND_RESIZE_FORCE_RATIO)
+                        entry->userResized = true;
+                    else if (dragMode == MBIND_MOVE)
+                        entry->userMoved = true;
+                }
+                GeomMemory::capture(targetWin, true, true);
+            }
         });
     }
 
@@ -160,6 +180,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         for (const auto& win : ws->windows()) {
             WM::ensureEntry(win);
             WM::ensureWindowFloating(win);
+            GeomMemory::trackExisting(win);
         }
     }
     if (auto act = Compat::activeWindow())
@@ -206,6 +227,8 @@ APICALL EXPORT void PLUGIN_EXIT() {
     g_state.evWindowClose.reset();
     g_state.evWindowOpen.reset();
     g_state.dragTrackWindow.reset();
+    g_state.activeDragWindow.reset();
+    g_state.activeDragMode = MBIND_INVALID;
     g_state.windows.clear();
     g_state.inDragUnmaximize = false;
     g_state.handle           = nullptr;

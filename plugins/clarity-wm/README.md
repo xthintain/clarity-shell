@@ -43,3 +43,4 @@ install -Dm755 plugins/clarity-wm/clarity-wm.so ~/.local/lib/clarity-wm.so
 - `hyprctl clarity snap <left|right|top|tl|tr|bl|br|restore|enable|disable> [addr]`
 - `hyprctl clarity theme [dark|light]`
 - `hyprctl clarity titlebar <list|enable|disable|add <class>|remove <class>>`
+- `hyprctl clarity geom <list|inspect [addr|active]|forget <class|*>>`

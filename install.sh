@@ -924,6 +924,7 @@ build_wm_plugin() {
         rm -rf "$data_src"
         mkdir -p "$data_src"
         cp -r "$src/Makefile" "$src/src" "$data_src/"
+        rm -f "$data_src"/src/*.o "$data_src/clarity-wm.so"
         install -Dm755 "$SCRIPT_DIR/scripts/clarity-wm-ensure.sh" "$ensure_dst"
     fi
 

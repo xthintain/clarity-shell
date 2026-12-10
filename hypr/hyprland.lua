@@ -246,7 +246,9 @@ hl.window_rule({
     min_size = { 420, 300 },
     max_size = { "monitor_w - 24", "monitor_h - 72" },
     center = true,
-    persistent_size = true,
+    -- Disabled so Hyprland's naive (initialClass, initialTitle) size memory
+    -- never fights clarity-wm GeomMemory or leaks login/dialog sizes into main windows.
+    persistent_size = false,
 })
 
 -- Empty class/title XWayland popups (e.g. WeChat/Steam/Electron menus & tooltips):

@@ -1,4 +1,5 @@
 #include "ipc.hpp"
+#include "geom_memory.hpp"
 #include "snap.hpp"
 #include "state.hpp"
 #include "titlebar.hpp"
@@ -194,6 +195,18 @@ namespace Clarity::IPCBridge {
                     return {"ok"};
                 }
                 return {"error: usage clarity titlebar <list|enable|disable|add <class>|remove <class>>"};
+            }
+
+            if (sub == "geom") {
+                if (tokens.size() < 3 || tokens[2] == "list")
+                    return {GeomMemory::buildListJson()};
+                if (tokens[2] == "inspect") {
+                    auto win = WM::findWindowByAddr(tokens.size() >= 4 ? tokens[3] : "active");
+                    return {GeomMemory::buildInspectJson(win)};
+                }
+                if (tokens[2] == "forget" && tokens.size() >= 4)
+                    return {GeomMemory::forgetClass(tokens[3]) ? "ok" : "not-found"};
+                return {"error: usage clarity geom <list|inspect [addr|active]|forget <class|*>>"};
             }
 
             return {"error: unknown clarity subcommand"};

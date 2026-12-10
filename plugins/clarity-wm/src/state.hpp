@@ -54,6 +54,15 @@ namespace Clarity {
         CBox                                  savedBox            = {};
         std::string                           savedMonitorName;
         std::chrono::steady_clock::time_point lastMaximizeChangeAt{};
+
+        // Geometry memory lifecycle & user-intent tracking
+        std::chrono::steady_clock::time_point openedAt{};
+        CBox                                  initialBox{};
+        bool                                  openedAsAuxiliary = false;
+        bool                                  geomRestored      = false;
+        bool                                  userResized       = false;
+        bool                                  userMoved         = false;
+        bool                                  hadSameClassOpen  = false;
     };
 
     struct SSnapPreviewState {
@@ -73,6 +82,8 @@ namespace Clarity {
         // Drag tracking for >= 8px threshold before drag-to-unmaximize / unsnap
         PHLWINDOWREF                                                       dragTrackWindow;
         Vector2D                                                           dragStartPos{};
+        PHLWINDOWREF                                                       activeDragWindow;
+        eMouseBindMode                                                     activeDragMode = MBIND_INVALID;
 
         // Aero Snap preview state
         SSnapPreviewState                                                  snap;
