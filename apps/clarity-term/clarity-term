@@ -365,7 +365,7 @@ class TerminalTab:
         self.term.set_vexpand(True)
         self.term.set_scrollback_lines(10000)
         self.term.set_audible_bell(False)
-        self.term.set_mouse_autohide(True)
+        self.term.set_mouse_autohide(False)
         self.term.set_allow_hyperlink(True)
         self.term.set_enable_sixel(True)
         self.term.set_cursor_shape(Vte.CursorShape.IBEAM)

@@ -81,6 +81,7 @@ hl.env("INPUT_METHOD", "fcitx5")
 hl.env("XMODIFIERS", "@im=fcitx5")
 hl.env("QT_IM_MODULE", "fcitx5")
 hl.env("GTK_IM_MODULE", "fcitx5")
+hl.env("XCURSOR_THEME", "Adwaita")
 hl.env("XCURSOR_SIZE", "24")
 hl.env("HYPRCURSOR_SIZE", "24")
 hl.env("QT_QPA_PLATFORM", "wayland;xcb")
@@ -157,8 +158,16 @@ hl.config({
     -- Never teleport the pointer when a window is focused/activated (dock
     -- click, notification, app request). Taskbar/Dock clicks on Windows and
     -- macOS leave the pointer exactly where it is.
+    -- Use software-composited cursors (`no_hardware_cursors = 1`) so Intel
+    -- i915/xe DRM hardware cursor planes cannot vanish after DPMS wake or idle
+    -- modesets (where clicks keep working but the arrow disappears until a
+    -- layer-shell menu re-commits a cursor surface).
     cursor = {
         no_warps = true,
+        no_hardware_cursors = 1,
+        inactive_timeout = 0,
+        hide_on_key_press = false,
+        hide_on_touch = false,
     },
     misc = {
         force_default_wallpaper = 0,

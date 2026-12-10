@@ -111,7 +111,10 @@ Item {
             root.dimmed = false;
         }
         if (root.dpmsOff) {
-            root._run(["sh", "-c", "hyprctl dispatch 'hl.dsp.dpms({action = \"on\"})'"]);
+            root._run(["sh", "-c",
+                "hyprctl dispatch 'hl.dsp.dpms({action = \"on\"})' >/dev/null 2>&1 || true; "
+                + "sleep 0.15; "
+                + "hyprctl setcursor \"${XCURSOR_THEME:-Adwaita}\" \"${XCURSOR_SIZE:-24}\" >/dev/null 2>&1 || true"]);
             root.dpmsOff = false;
         }
         root.suspendTriggered = false;

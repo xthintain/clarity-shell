@@ -1309,6 +1309,7 @@ activate_autostart_session() {
 }
 
 deploy_hypr() {
+    resolve_live_hyprland_env
     log "Deploying Hyprland configuration to $HYPR_DIR"
     run mkdir -p "$HYPR_DIR/scripts"
 
