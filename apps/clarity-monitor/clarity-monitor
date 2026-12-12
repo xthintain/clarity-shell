@@ -672,7 +672,7 @@ class SystemCollector:
                         with open(base + "/statm", "rb") as mf:
                             mparts = mf.read().split()
                         if len(mparts) >= 3:
-                            shared_bytes = max(0, int(mparts[2])) * page_sz
+                            shared_bytes = min(rss_bytes, max(0, int(mparts[2])) * page_sz)
                     except OSError:
                         pass
                 priv_bytes = max(0, rss_bytes - shared_bytes)
@@ -916,6 +916,14 @@ class ProcRow(GObject.Object):
             and int(old.display_cpu * 10) == int(d.display_cpu * 10)
             and (old.display_mem >> 16) == (d.display_mem >> 16)
             and old.display_threads == d.display_threads
+            and (
+                not d.has_children
+                or (
+                    int(old.proc.cpu_pct * 10) == int(d.proc.cpu_pct * 10)
+                    and (old.proc.rss_bytes >> 16) == (d.proc.rss_bytes >> 16)
+                    and old.proc.threads == d.proc.threads
+                )
+            )
         ):
             return
         for cb in tuple(self._listeners):
@@ -1355,6 +1363,9 @@ class ClarityMonitorWindow(Adw.ApplicationWindow):
         .cm-parent-name {{
             font-weight: 600;
             color: {t["text"]};
+        }}
+        .cm-parent-metric {{
+            font-weight: 600;
         }}
         .cm-child-name {{
             color: {t["text_sec"]};
@@ -1845,6 +1856,22 @@ class ClarityMonitorWindow(Adw.ApplicationWindow):
         cols["threads"].set_text(str(d.display_threads))
         cols["user"].set_text(p.user)
 
+        is_agg_parent = d.tree_mode and d.has_children
+        for mkey in ("cpu_pct", "rss_bytes", "threads"):
+            if is_agg_parent:
+                cols[mkey].add_css_class("cm-parent-metric")
+            else:
+                cols[mkey].remove_css_class("cm-parent-metric")
+
+        if is_agg_parent:
+            row.set_tooltip_text(
+                f"{p.name} (PID {p.pid}) · 共 {d.subtree_count} 个进程\n"
+                f"进程树合计：CPU {d.subtree_cpu:.1f}% · 内存 {fmt_bytes(d.subtree_mem)} · 线程 {d.subtree_threads}\n"
+                f"主进程自身：CPU {p.cpu_pct:.1f}% · 内存 {fmt_bytes(p.rss_bytes)} · 线程 {p.threads}"
+            )
+        else:
+            row.set_tooltip_text(None)
+
         cpu_lbl = cols["cpu_pct"]
         if d.display_cpu >= 50.0:
             cpu_lbl.remove_css_class("cm-badge-warn")
@@ -1973,7 +2000,9 @@ class ClarityMonitorWindow(Adw.ApplicationWindow):
         is_self = p.pid == os.getpid()
         if rd is not None and rd.has_children and rd.subtree_count > 1:
             self._sel_info.set_text(
-                f"PID {p.pid} · 进程树 {rd.subtree_count} 进程 (合计 {fmt_bytes(rd.subtree_mem)} · 自身 {fmt_bytes(p.rss_bytes)}) · {p.cmdline}"
+                f"PID {p.pid} · 进程树 {rd.subtree_count} 进程 · "
+                f"合计 {rd.subtree_cpu:.1f}% / {fmt_bytes(rd.subtree_mem)} / {rd.subtree_threads} 线程 "
+                f"(自身 {p.cpu_pct:.1f}% / {fmt_bytes(p.rss_bytes)} / {p.threads} 线程) · {p.cmdline}"
             )
             self._btn_term_tree.set_visible(True)
             self._btn_term_tree.set_sensitive(not is_self)
@@ -2191,6 +2220,7 @@ class ClarityMonitorWindow(Adw.ApplicationWindow):
             children[pid] = kept_kids
             keep = matched or bool(kept_kids)
             keep_node[pid] = keep
+            cpu_s = min(100.0 * CPU_COUNT, cpu_s)
             agg[pid] = (cnt, cpu_s, priv_s, max_sh, th_s)
             visiting.discard(pid)
             return (keep, cnt, cpu_s, priv_s, max_sh, th_s)
@@ -2246,7 +2276,10 @@ class ClarityMonitorWindow(Adw.ApplicationWindow):
             cnt, cpu_s, _priv_s, _max_sh, th_s = agg[pid]
             smem = subtree_mem(pid)
 
-            if has_kids and not expanded:
+            # Always show subtree totals on parent rows (whether expanded or
+            # collapsed) so child resource usage is consistently included in the
+            # parent row and displayed values stay aligned with subtree sorting.
+            if has_kids:
                 disp_cpu = cpu_s
                 disp_mem = smem
                 disp_th = th_s
