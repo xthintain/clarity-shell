@@ -210,6 +210,7 @@ APICALL EXPORT void PLUGIN_EXIT() {
         if (auto win = entry.window.lock(); Compat::validWindow(win)) {
             if (entry.minimized || win->isHidden()) {
                 win->setHidden(false);
+                win->setSuspended(false);
                 win->backend().setMinimized(false);
                 Compat::damageWindowAndMonitor(win);
             }

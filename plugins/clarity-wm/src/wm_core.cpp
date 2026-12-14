@@ -207,6 +207,7 @@ namespace Clarity::WM {
         const auto wsId      = Compat::workspaceNumericId(ws);
 
         win->setHidden(true);
+        win->setSuspended(true);
         win->backend().setMinimized(true);
         Compat::damageWindowAndMonitor(win);
 
@@ -246,6 +247,7 @@ namespace Clarity::WM {
 
         const bool wasHidden = win->isHidden();
         win->setHidden(false);
+        win->setSuspended(false);
         win->backend().setMinimized(false);
         Compat::damageWindowAndMonitor(win);
 

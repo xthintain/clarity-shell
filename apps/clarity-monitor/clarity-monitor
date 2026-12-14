@@ -206,19 +206,52 @@ class _NvmlMemory(ctypes.Structure):
 
 
 class GpuMonitor:
-    """Direct NVML C API via ctypes (zero fork), with DRM sysfs fallback."""
+    """Zero-RSS DRM sysfs + lazy NVML C API (loads libcuda/NVML only on Performance tab)."""
 
     def __init__(self) -> None:
         self._nvml = None
         self._handle = None
+        self._nvml_tried: bool = False
         self.name: str = ""
         self.available: bool = False
+        self.has_nvml_candidate: bool = False
         self._drm_busy_path: Optional[str] = None
-        self._init_nvml()
+        self._nvidia_rt_path: Optional[str] = None
+        self._init_drm()
         if not self.available:
-            self._init_drm()
+            self._detect_nvidia_pci()
+
+    def _detect_nvidia_pci(self) -> None:
+        # Pure sysfs check (0 MiB RSS): detect whether an NVIDIA GPU exists and
+        # locate its PCI runtime_status so we never wake a D3cold-suspended dGPU.
+        for dev_dir in sorted(glob.glob("/sys/class/drm/card*/device")):
+            vpath = os.path.join(dev_dir, "vendor")
+            try:
+                with open(vpath, "r") as f:
+                    vendor = f.read().strip().lower()
+            except OSError:
+                continue
+            if vendor == "0x10de":
+                self.has_nvml_candidate = True
+                rt = os.path.join(dev_dir, "power", "runtime_status")
+                if os.access(rt, os.R_OK):
+                    self._nvidia_rt_path = rt
+                self.name = "NVIDIA GPU"
+                return
+
+    def _nvidia_is_suspended(self) -> bool:
+        if self._nvidia_rt_path is None:
+            return False
+        try:
+            with open(self._nvidia_rt_path, "r") as f:
+                return f.read().strip() == "suspended"
+        except OSError:
+            return False
 
     def _init_nvml(self) -> None:
+        if self._nvml_tried:
+            return
+        self._nvml_tried = True
         for libname in ("libnvidia-ml.so.1", "libnvidia-ml.so"):
             try:
                 lib = ctypes.CDLL(libname)
@@ -250,40 +283,7 @@ class GpuMonitor:
                 self.available = True
                 return
 
-    def sample(self) -> Dict[str, object]:
-        if not self.available:
-            return {"available": False}
-        if self._nvml is not None and self._handle is not None:
-            util = _NvmlUtil()
-            mem = _NvmlMemory()
-            temp = ctypes.c_uint(0)
-            pwr = ctypes.c_uint(0)
-            gpu_pct = 0.0
-            vram_used = 0
-            vram_total = 0
-            temp_c = 0.0
-            power_w = 0.0
-            try:
-                if self._nvml.nvmlDeviceGetUtilizationRates(self._handle, ctypes.byref(util)) == 0:
-                    gpu_pct = float(util.gpu)
-                if self._nvml.nvmlDeviceGetMemoryInfo(self._handle, ctypes.byref(mem)) == 0:
-                    vram_used = int(mem.used)
-                    vram_total = int(mem.total)
-                if self._nvml.nvmlDeviceGetTemperature(self._handle, 0, ctypes.byref(temp)) == 0:
-                    temp_c = float(temp.value)
-                if self._nvml.nvmlDeviceGetPowerUsage(self._handle, ctypes.byref(pwr)) == 0:
-                    power_w = float(pwr.value) / 1000.0
-            except Exception:
-                pass
-            return {
-                "available": True,
-                "name": self.name or "NVIDIA GPU",
-                "util": gpu_pct,
-                "vram_used": vram_used,
-                "vram_total": vram_total,
-                "temp_c": temp_c,
-                "power_w": power_w,
-            }
+    def sample(self, allow_nvml: bool = False) -> Dict[str, object]:
         if self._drm_busy_path is not None:
             try:
                 with open(self._drm_busy_path, "r") as f:
@@ -299,7 +299,54 @@ class GpuMonitor:
                 "temp_c": 0.0,
                 "power_w": 0.0,
             }
-        return {"available": False}
+        if not allow_nvml:
+            return {"available": False, "lazy_nvml": self.has_nvml_candidate}
+        if self._nvidia_is_suspended():
+            return {
+                "available": True,
+                "suspended": True,
+                "name": self.name or "NVIDIA GPU",
+                "util": 0.0,
+                "vram_used": 0,
+                "vram_total": 0,
+                "temp_c": 0.0,
+                "power_w": 0.0,
+            }
+        if self._nvml is None and self.has_nvml_candidate:
+            self._init_nvml()
+        if not self.available or self._nvml is None or self._handle is None:
+            return {"available": False}
+
+        util = _NvmlUtil()
+        mem = _NvmlMemory()
+        temp = ctypes.c_uint(0)
+        pwr = ctypes.c_uint(0)
+        gpu_pct = 0.0
+        vram_used = 0
+        vram_total = 0
+        temp_c = 0.0
+        power_w = 0.0
+        try:
+            if self._nvml.nvmlDeviceGetUtilizationRates(self._handle, ctypes.byref(util)) == 0:
+                gpu_pct = float(util.gpu)
+            if self._nvml.nvmlDeviceGetMemoryInfo(self._handle, ctypes.byref(mem)) == 0:
+                vram_used = int(mem.used)
+                vram_total = int(mem.total)
+            if self._nvml.nvmlDeviceGetTemperature(self._handle, 0, ctypes.byref(temp)) == 0:
+                temp_c = float(temp.value)
+            if self._nvml.nvmlDeviceGetPowerUsage(self._handle, ctypes.byref(pwr)) == 0:
+                power_w = float(pwr.value) / 1000.0
+        except Exception:
+            pass
+        return {
+            "available": True,
+            "name": self.name or "NVIDIA GPU",
+            "util": gpu_pct,
+            "vram_used": vram_used,
+            "vram_total": vram_total,
+            "temp_c": temp_c,
+            "power_w": power_w,
+        }
 
     def close(self) -> None:
         if self._nvml is not None:
@@ -460,7 +507,7 @@ class SystemCollector:
         self._uid_cache[uid] = name
         return name
 
-    def _read_cpu(self) -> Tuple[float, List[float]]:
+    def _read_cpu(self, include_cores: bool = True) -> Tuple[float, List[float]]:
         total_pct = 0.0
         cores: List[float] = []
         try:
@@ -482,6 +529,8 @@ class SystemCollector:
                             if dt > 0:
                                 total_pct = max(0.0, min(100.0, 100.0 * (dt - di) / dt))
                         self._prev_cpu_total = (total, idle)
+                        if not include_cores:
+                            break
                     elif tag[3:].isdigit():
                         cid = int(tag[3:])
                         pct = 0.0
@@ -619,7 +668,15 @@ class SystemCollector:
             pass
         return (load_str, uptime)
 
-    def _read_processes(self) -> Tuple[List[ProcInfo], int]:
+    @staticmethod
+    def _read_proc_file(path: str, bufsize: int = 512) -> bytes:
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            return os.read(fd, bufsize)
+        finally:
+            os.close(fd)
+
+    def _read_processes(self, need_shared: bool = True) -> Tuple[List[ProcInfo], int]:
         now = time.monotonic()
         dt = (now - self._prev_proc_time) if self._prev_proc_time > 0 else 0.0
         self._prev_proc_time = now
@@ -633,6 +690,7 @@ class SystemCollector:
         page_sz = PAGE_SIZE
         clk = CLK_TCK
         max_cpu = 100.0 * CPU_COUNT
+        read_raw = self._read_proc_file
 
         try:
             entries = os.listdir("/proc")
@@ -645,8 +703,7 @@ class SystemCollector:
             pid = int(entry)
             base = "/proc/" + entry
             try:
-                with open(base + "/stat", "rb") as f:
-                    raw = f.read()
+                raw = read_raw(base + "/stat", 512)
                 rparen = raw.rfind(b")")
                 lparen = raw.find(b"(")
                 if lparen < 0 or rparen < 0:
@@ -666,16 +723,6 @@ class SystemCollector:
                 nice = int(fields[16])
                 threads = int(fields[17])
                 rss_bytes = max(0, int(fields[21])) * page_sz
-                shared_bytes = 0
-                if rss_bytes > 0:
-                    try:
-                        with open(base + "/statm", "rb") as mf:
-                            mparts = mf.read().split()
-                        if len(mparts) >= 3:
-                            shared_bytes = min(rss_bytes, max(0, int(mparts[2])) * page_sz)
-                    except OSError:
-                        pass
-                priv_bytes = max(0, rss_bytes - shared_bytes)
                 new_ticks[key] = ticks
                 total_threads += threads if threads > 0 else 1
 
@@ -720,8 +767,8 @@ class SystemCollector:
                         state=state,
                         cpu_pct=cpu_pct,
                         rss_bytes=rss_bytes,
-                        shared_bytes=shared_bytes,
-                        priv_bytes=priv_bytes,
+                        shared_bytes=0,
+                        priv_bytes=rss_bytes,
                         threads=threads,
                         nice=nice,
                         cmdline=cmdline,
@@ -730,6 +777,36 @@ class SystemCollector:
                 )
             except (FileNotFoundError, ProcessLookupError, PermissionError, ValueError, OSError):
                 continue
+
+        # In tree mode, read /proc/<pid>/statm ONLY for processes that actually
+        # belong to a multi-process subtree (for standalone processes,
+        # priv + shared == rss identically, saving ~60-70% of statm syscalls).
+        if need_shared and procs:
+            by_pid = {p.pid: p for p in procs}
+            transparent: Set[int] = {0, 1}
+            for p in procs:
+                if p.name == "systemd" and (p.pid == 1 or "--user" in p.cmdline):
+                    transparent.add(p.pid)
+                elif p.name in ("login", "start-hyprland", "gdm-wayland-ses", "sddm-helper", "sshd-session"):
+                    transparent.add(p.pid)
+            grouped: Set[int] = set()
+            for p in procs:
+                par = p.ppid
+                if par in by_pid and par != p.pid and par not in transparent and p.pid not in transparent:
+                    grouped.add(p.pid)
+                    grouped.add(par)
+            for pid in grouped:
+                p = by_pid[pid]
+                if p.rss_bytes <= 0:
+                    continue
+                try:
+                    mparts = read_raw(f"/proc/{pid}/statm", 128).split()
+                    if len(mparts) >= 3:
+                        sh = min(p.rss_bytes, max(0, int(mparts[2])) * page_sz)
+                        p.shared_bytes = sh
+                        p.priv_bytes = max(0, p.rss_bytes - sh)
+                except (OSError, ValueError):
+                    pass
 
         # Prune exited processes from metadata cache so memory stays bounded
         if len(meta_cache) > len(seen_keys):
@@ -742,22 +819,27 @@ class SystemCollector:
         self._last_thread_count = total_threads
         return (procs, total_threads)
 
-    def sample(self, include_procs: bool = True) -> Dict[str, object]:
+    def sample(
+        self,
+        include_procs: bool = True,
+        include_perf: bool = False,
+        need_shared: bool = True,
+    ) -> Dict[str, object]:
         now = time.monotonic()
         dt = (now - self._prev_sys_time) if self._prev_sys_time > 0 else 0.0
         self._prev_sys_time = now
 
-        cpu_pct, core_pcts = self._read_cpu()
+        cpu_pct, core_pcts = self._read_cpu(include_cores=include_perf)
         mem = self._read_mem()
         rx_rate, tx_rate = self._read_net(dt)
-        rd_rate, wr_rate = self._read_disk(dt)
+        rd_rate, wr_rate = self._read_disk(dt) if include_perf else (0.0, 0.0)
         cpu_temp, fans = self._read_sensors()
         load_str, uptime = self._read_load_uptime()
-        gpu = self.gpu.sample()
+        gpu = self.gpu.sample(allow_nvml=include_perf)
 
         procs: Optional[List[ProcInfo]] = None
         if include_procs:
-            procs, total_threads = self._read_processes()
+            procs, total_threads = self._read_processes(need_shared=need_shared)
             proc_count = len(procs)
         else:
             proc_count = self._last_proc_count
@@ -914,13 +996,13 @@ class ProcRow(GObject.Object):
             and old.subtree_count == d.subtree_count
             and old.tree_mode == d.tree_mode
             and int(old.display_cpu * 10) == int(d.display_cpu * 10)
-            and (old.display_mem >> 16) == (d.display_mem >> 16)
+            and (old.display_mem >> 17) == (d.display_mem >> 17)
             and old.display_threads == d.display_threads
             and (
                 not d.has_children
                 or (
                     int(old.proc.cpu_pct * 10) == int(d.proc.cpu_pct * 10)
-                    and (old.proc.rss_bytes >> 16) == (d.proc.rss_bytes >> 16)
+                    and (old.proc.rss_bytes >> 17) == (d.proc.rss_bytes >> 17)
                     and old.proc.threads == d.proc.threads
                 )
             )
@@ -976,6 +1058,8 @@ class ClarityMonitorWindow(Adw.ApplicationWindow):
         self._row_pool: List[ProcRow] = []
         self._service_scope = "user"
         self._active_tab = "procs"
+        self._perf_built: bool = False
+        self._services_built: bool = False
         self._interval_sec: float = 2.0
         self._paused: bool = False
         self._minimized: bool = False
@@ -1017,8 +1101,14 @@ class ClarityMonitorWindow(Adw.ApplicationWindow):
         try:
             st = surf.get_state()
             was_min = self._minimized
-            self._minimized = bool(st & Gdk.ToplevelState.MINIMIZED)
+            # Wayland xdg_toplevel v6 reports hidden/minimized/off-workspace
+            # surfaces via SUSPENDED (MINIMIZED is X11-only).
+            self._minimized = bool(st & (Gdk.ToplevelState.MINIMIZED | Gdk.ToplevelState.SUSPENDED))
             if was_min and not self._minimized:
+                if self._active_tab == "procs":
+                    self._force_procs = True
+                    if (time.monotonic() - self._last_procs_sample_at) > 3.0:
+                        self._fast_followup = True
                 self._wake_ev.set()
         except Exception:
             pass
@@ -1057,17 +1147,18 @@ class ClarityMonitorWindow(Adw.ApplicationWindow):
 
     def _gatherer_loop(self) -> None:
         # Warm up first delta quickly (220ms) so startup UI fills immediately
-        self._collector.sample(include_procs=True)
+        self._collector.sample(include_procs=True, include_perf=False, need_shared=self._tree_mode)
         self._last_procs_sample_at = time.monotonic()
         if self._stop_ev.wait(0.22):
             return
         while not self._stop_ev.is_set():
             if self._paused or self._minimized or not self.is_visible():
-                self._wake_ev.wait(timeout=1.0)
+                self._wake_ev.wait()
                 self._wake_ev.clear()
                 continue
 
             want_procs = (self._active_tab == "procs") or self._force_procs
+            want_perf = self._active_tab == "perf"
             self._force_procs = False
             need_followup = False
             if want_procs:
@@ -1077,7 +1168,11 @@ class ClarityMonitorWindow(Adw.ApplicationWindow):
                 self._last_procs_sample_at = time.monotonic()
 
             try:
-                snap = self._collector.sample(include_procs=want_procs)
+                snap = self._collector.sample(
+                    include_procs=want_procs,
+                    include_perf=want_perf,
+                    need_shared=self._tree_mode,
+                )
                 if not self._closed:
                     self._post_snapshot(snap)
             except Exception:
@@ -1391,8 +1486,9 @@ class ClarityMonitorWindow(Adw.ApplicationWindow):
         self._css_provider.load_from_data(css.encode("utf-8"))
         self.add_css_class("clarity-monitor")
 
-        for chart in (self._chart_cpu, self._chart_mem, self._chart_gpu, self._chart_net, self._chart_disk):
-            chart.set_theme(t)
+        if self._perf_built:
+            for chart in (self._chart_cpu, self._chart_mem, self._chart_gpu, self._chart_net, self._chart_disk):
+                chart.set_theme(t)
 
     # ---- Shortcuts ----------------------------------------------------------
     def _install_shortcuts(self) -> None:
@@ -1510,7 +1606,9 @@ class ClarityMonitorWindow(Adw.ApplicationWindow):
 
         self._kpi_cpu_val, self._kpi_cpu_sub = self._make_kpi(kpi_bar, "CPU")
         self._kpi_mem_val, self._kpi_mem_sub = self._make_kpi(kpi_bar, "内存")
-        self._kpi_gpu_val, self._kpi_gpu_sub = self._make_kpi(kpi_bar, "GPU")
+        self._kpi_gpu_val, self._kpi_gpu_sub = self._make_kpi(
+            kpi_bar, "GPU", on_click=lambda: self._switch_tab("perf")
+        )
         self._kpi_io_val, self._kpi_io_sub = self._make_kpi(kpi_bar, "网络 / 进程")
 
         self._stack = Gtk.Stack()
@@ -1520,9 +1618,9 @@ class ClarityMonitorWindow(Adw.ApplicationWindow):
         self._stack.set_transition_duration(120)
         root.append(self._stack)
 
+        # Build only the initial Processes tab at startup; Performance (5 Cairo
+        # charts + per-core bars) and Services are constructed lazily on demand.
         self._stack.add_named(self._build_procs_page(), "procs")
-        self._stack.add_named(self._build_perf_page(), "perf")
-        self._stack.add_named(self._build_services_page(), "services")
 
     def _cycle_rate(self, _btn) -> None:
         if not self._paused and self._interval_sec == 2.0:
@@ -1546,9 +1644,16 @@ class ClarityMonitorWindow(Adw.ApplicationWindow):
         else:
             self.maximize()
 
-    def _make_kpi(self, parent: Gtk.Box, title: str) -> Tuple[Gtk.Label, Gtk.Label]:
+    def _make_kpi(
+        self, parent: Gtk.Box, title: str, on_click: Optional[Callable[[], None]] = None
+    ) -> Tuple[Gtk.Label, Gtk.Label]:
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         box.add_css_class("cm-kpi")
+        if on_click is not None:
+            click = Gtk.GestureClick()
+            click.connect("released", lambda _g, _n, _x, _y: on_click())
+            box.add_controller(click)
+            box.set_cursor_from_name("pointer")
         top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         lbl = Gtk.Label(label=title, xalign=0.0)
         lbl.add_css_class("cm-kpi-label")
@@ -1566,6 +1671,15 @@ class ClarityMonitorWindow(Adw.ApplicationWindow):
         return (val, sub)
 
     def _switch_tab(self, key: str) -> None:
+        if key == "perf" and not self._perf_built:
+            self._stack.add_named(self._build_perf_page(), "perf")
+            self._perf_built = True
+            for chart in (self._chart_cpu, self._chart_mem, self._chart_gpu, self._chart_net, self._chart_disk):
+                chart.set_theme(self._theme)
+        elif key == "services" and not self._services_built:
+            self._stack.add_named(self._build_services_page(), "services")
+            self._services_built = True
+
         self._active_tab = key
         self._stack.set_visible_child_name(key)
         for k, b in self._tab_btns.items():
@@ -1577,6 +1691,7 @@ class ClarityMonitorWindow(Adw.ApplicationWindow):
             self._refresh_services()
         elif key == "perf":
             self._redraw_perf_charts()
+            self._wake_ev.set()
         elif key == "procs":
             self._force_procs = True
             # If we were away from the Processes tab for >3s, schedule a short
@@ -1785,6 +1900,7 @@ class ClarityMonitorWindow(Adw.ApplicationWindow):
         row._cols = widgets  # type: ignore[attr-defined]
         row._bound_pid = None  # type: ignore[attr-defined]
         row._bound_cb = None  # type: ignore[attr-defined]
+        row._vis_cache = {}  # type: ignore[attr-defined]
         list_item.set_child(row)
 
     def _on_expander_clicked(self, _btn: Gtk.Button, row: Gtk.Box) -> None:
@@ -1799,6 +1915,12 @@ class ClarityMonitorWindow(Adw.ApplicationWindow):
         if item is not None and item.data is not None and item.data.has_children:
             self._toggle_expand(item.data.proc.pid)
 
+    @staticmethod
+    def _set_lbl_text(lbl: Gtk.Label, text: str) -> None:
+        if getattr(lbl, "_cm_txt", None) != text:
+            lbl._cm_txt = text  # type: ignore[attr-defined]
+            lbl.set_text(text)
+
     def _render_row_widgets(self, row: Gtk.Box, item: ProcRow) -> None:
         d = item.data
         if d is None:
@@ -1806,82 +1928,122 @@ class ClarityMonitorWindow(Adw.ApplicationWindow):
         p = d.proc
         row._bound_pid = p.pid  # type: ignore[attr-defined]
         cols: Dict[str, Gtk.Label] = row._cols  # type: ignore[attr-defined]
+        cache: Dict[str, object] = row._vis_cache  # type: ignore[attr-defined]
+        set_txt = self._set_lbl_text
+
         name_lbl = cols["name"]
-        name_lbl.set_text(p.name)
+        set_txt(name_lbl, p.name)
 
         indent: Gtk.Box = row._indent  # type: ignore[attr-defined]
         exp_btn: Gtk.Button = row._exp_btn  # type: ignore[attr-defined]
         role_lbl: Gtk.Label = row._role_lbl  # type: ignore[attr-defined]
         cnt_lbl: Gtk.Label = row._cnt_lbl  # type: ignore[attr-defined]
 
+        # Diff-cached layout & CSS updates avoid redundant GTK4/Cairo style + relayout passes
         if d.tree_mode:
-            vis_depth = min(d.depth, 6)
-            indent.set_size_request(vis_depth * 18, 1)
-            exp_btn.set_visible(True)
+            indent_w = min(d.depth, 6) * 18
+            exp_vis = True
             if d.has_children:
-                exp_btn.set_label("▾" if d.expanded else "▸")
-                exp_btn.remove_css_class("leaf")
-                exp_btn.set_sensitive(True)
+                exp_txt = "▾" if d.expanded else "▸"
+                exp_leaf = False
+                name_cls = "parent"
+                cnt_txt = str(d.subtree_count)
+            else:
+                exp_txt = "└" if d.depth > 0 else "·"
+                exp_leaf = True
+                name_cls = "child" if d.depth > 0 else ""
+                cnt_txt = ""
+        else:
+            indent_w = 0
+            exp_vis = False
+            exp_txt = ""
+            exp_leaf = False
+            name_cls = ""
+            cnt_txt = ""
+
+        if cache.get("indent") != indent_w:
+            cache["indent"] = indent_w
+            indent.set_size_request(indent_w, 1)
+        if cache.get("exp_vis") != exp_vis:
+            cache["exp_vis"] = exp_vis
+            exp_btn.set_visible(exp_vis)
+        if exp_vis:
+            if cache.get("exp_txt") != exp_txt:
+                cache["exp_txt"] = exp_txt
+                exp_btn.set_label(exp_txt)
+            if cache.get("exp_leaf") != exp_leaf:
+                cache["exp_leaf"] = exp_leaf
+                if exp_leaf:
+                    exp_btn.add_css_class("leaf")
+                    exp_btn.set_sensitive(False)
+                else:
+                    exp_btn.remove_css_class("leaf")
+                    exp_btn.set_sensitive(True)
+        if cache.get("name_cls") != name_cls:
+            cache["name_cls"] = name_cls
+            if name_cls == "parent":
                 name_lbl.add_css_class("cm-parent-name")
                 name_lbl.remove_css_class("cm-child-name")
-                cnt_lbl.set_text(str(d.subtree_count))
+            elif name_cls == "child":
+                name_lbl.remove_css_class("cm-parent-name")
+                name_lbl.add_css_class("cm-child-name")
+            else:
+                name_lbl.remove_css_class("cm-parent-name")
+                name_lbl.remove_css_class("cm-child-name")
+        if cache.get("cnt_txt") != cnt_txt:
+            cache["cnt_txt"] = cnt_txt
+            if cnt_txt:
+                set_txt(cnt_lbl, cnt_txt)
                 cnt_lbl.set_visible(True)
             else:
-                exp_btn.set_label("└" if d.depth > 0 else "·")
-                exp_btn.add_css_class("leaf")
-                exp_btn.set_sensitive(False)
-                name_lbl.remove_css_class("cm-parent-name")
-                if d.depth > 0:
-                    name_lbl.add_css_class("cm-child-name")
-                else:
-                    name_lbl.remove_css_class("cm-child-name")
                 cnt_lbl.set_visible(False)
-        else:
-            indent.set_size_request(0, 1)
-            exp_btn.set_visible(False)
-            cnt_lbl.set_visible(False)
-            name_lbl.remove_css_class("cm-parent-name")
-            name_lbl.remove_css_class("cm-child-name")
 
-        if p.role:
-            role_lbl.set_text(p.role)
-            role_lbl.set_visible(True)
-        else:
-            role_lbl.set_visible(False)
+        if cache.get("role") != p.role:
+            cache["role"] = p.role
+            if p.role:
+                set_txt(role_lbl, p.role)
+                role_lbl.set_visible(True)
+            else:
+                role_lbl.set_visible(False)
 
-        cols["pid"].set_text(str(p.pid))
-        cols["state"].set_text(STATE_LABELS.get(p.state, p.state))
-        cols["cpu_pct"].set_text(f"{d.display_cpu:.1f}%")
-        cols["rss_bytes"].set_text(fmt_bytes(d.display_mem))
-        cols["threads"].set_text(str(d.display_threads))
-        cols["user"].set_text(p.user)
+        set_txt(cols["pid"], str(p.pid))
+        set_txt(cols["state"], STATE_LABELS.get(p.state, p.state))
+        set_txt(cols["cpu_pct"], f"{d.display_cpu:.1f}%")
+        set_txt(cols["rss_bytes"], fmt_bytes(d.display_mem))
+        set_txt(cols["threads"], str(d.display_threads))
+        set_txt(cols["user"], p.user)
 
         is_agg_parent = d.tree_mode and d.has_children
-        for mkey in ("cpu_pct", "rss_bytes", "threads"):
-            if is_agg_parent:
-                cols[mkey].add_css_class("cm-parent-metric")
+        if cache.get("agg") != is_agg_parent:
+            cache["agg"] = is_agg_parent
+            for mkey in ("cpu_pct", "rss_bytes", "threads"):
+                if is_agg_parent:
+                    cols[mkey].add_css_class("cm-parent-metric")
+                else:
+                    cols[mkey].remove_css_class("cm-parent-metric")
+
+        tip = (
+            f"{p.name} (PID {p.pid}) · 共 {d.subtree_count} 个进程\n"
+            f"进程树合计：CPU {d.subtree_cpu:.1f}% · 内存 {fmt_bytes(d.subtree_mem)} · 线程 {d.subtree_threads}\n"
+            f"主进程自身：CPU {p.cpu_pct:.1f}% · 内存 {fmt_bytes(p.rss_bytes)} · 线程 {p.threads}"
+        ) if is_agg_parent else None
+        if cache.get("tip") != tip:
+            cache["tip"] = tip
+            row.set_tooltip_text(tip)
+
+        cpu_cls = "fail" if d.display_cpu >= 50.0 else ("warn" if d.display_cpu >= 15.0 else "")
+        if cache.get("cpu_cls") != cpu_cls:
+            cache["cpu_cls"] = cpu_cls
+            cpu_lbl = cols["cpu_pct"]
+            if cpu_cls == "fail":
+                cpu_lbl.remove_css_class("cm-badge-warn")
+                cpu_lbl.add_css_class("cm-badge-fail")
+            elif cpu_cls == "warn":
+                cpu_lbl.remove_css_class("cm-badge-fail")
+                cpu_lbl.add_css_class("cm-badge-warn")
             else:
-                cols[mkey].remove_css_class("cm-parent-metric")
-
-        if is_agg_parent:
-            row.set_tooltip_text(
-                f"{p.name} (PID {p.pid}) · 共 {d.subtree_count} 个进程\n"
-                f"进程树合计：CPU {d.subtree_cpu:.1f}% · 内存 {fmt_bytes(d.subtree_mem)} · 线程 {d.subtree_threads}\n"
-                f"主进程自身：CPU {p.cpu_pct:.1f}% · 内存 {fmt_bytes(p.rss_bytes)} · 线程 {p.threads}"
-            )
-        else:
-            row.set_tooltip_text(None)
-
-        cpu_lbl = cols["cpu_pct"]
-        if d.display_cpu >= 50.0:
-            cpu_lbl.remove_css_class("cm-badge-warn")
-            cpu_lbl.add_css_class("cm-badge-fail")
-        elif d.display_cpu >= 15.0:
-            cpu_lbl.remove_css_class("cm-badge-fail")
-            cpu_lbl.add_css_class("cm-badge-warn")
-        else:
-            cpu_lbl.remove_css_class("cm-badge-fail")
-            cpu_lbl.remove_css_class("cm-badge-warn")
+                cpu_lbl.remove_css_class("cm-badge-fail")
+                cpu_lbl.remove_css_class("cm-badge-warn")
 
     def _on_proc_bind(self, _factory, list_item: Gtk.ListItem) -> None:
         item: ProcRow = list_item.get_item()
@@ -1914,6 +2076,7 @@ class ClarityMonitorWindow(Adw.ApplicationWindow):
         self._rebuild_proc_list()
 
     def _set_tree_mode(self, enabled: bool) -> None:
+        was_tree = self._tree_mode
         self._tree_mode = enabled
         for k, b in self._mode_btns.items():
             if k == enabled:
@@ -1922,6 +2085,9 @@ class ClarityMonitorWindow(Adw.ApplicationWindow):
                 b.remove_css_class("active")
         self._btn_fold_all.set_visible(enabled)
         self._rebuild_proc_list()
+        if enabled and not was_tree:
+            self._force_procs = True
+            self._wake_ev.set()
 
     def _toggle_expand(self, pid: int) -> None:
         if pid in self._expanded_pids:
@@ -2640,69 +2806,85 @@ class ClarityMonitorWindow(Adw.ApplicationWindow):
         self._hist_rd.append(disk_rd)
         self._hist_wr.append(disk_wr)
 
-        self._header_meta.set_text(f"运行 {fmt_uptime(uptime)} · Load {load_str}")
+        set_txt = self._set_lbl_text
+        set_txt(self._header_meta, f"运行 {fmt_uptime(uptime)} · Load {load_str}")
 
         temp_part = f"{cpu_temp:.0f}°C" if cpu_temp is not None else f"{CPU_COUNT} 线程"
         fan_part = f" · 风扇 {'/'.join(str(r) for r in fans if r > 0)} RPM" if any(r > 0 for r in fans) else ""
-        self._kpi_cpu_val.set_text(f"{cpu_pct:.1f}%")
-        self._kpi_cpu_sub.set_text(f"{temp_part} · {CPU_COUNT} 核{fan_part}")
+        set_txt(self._kpi_cpu_val, f"{cpu_pct:.1f}%")
+        set_txt(self._kpi_cpu_sub, f"{temp_part} · {CPU_COUNT} 核{fan_part}")
 
-        self._kpi_mem_val.set_text(f"{mem['pct']:.1f}%")
+        set_txt(self._kpi_mem_val, f"{mem['pct']:.1f}%")
         swap_part = f" · Swap {fmt_bytes(mem['swap_used'])}" if mem["swap_used"] >= 512 * 1024 * 1024 else ""
-        self._kpi_mem_sub.set_text(f"{fmt_bytes(mem['used'])} / {fmt_bytes(mem['total'])}{swap_part}")
+        set_txt(self._kpi_mem_sub, f"{fmt_bytes(mem['used'])} / {fmt_bytes(mem['total'])}{swap_part}")
 
         if gpu.get("available"):
-            g_util = float(gpu.get("util", 0.0))
-            v_used = int(gpu.get("vram_used", 0))
-            v_tot = int(gpu.get("vram_total", 0))
-            g_temp = float(gpu.get("temp_c", 0.0))
-            g_pwr = float(gpu.get("power_w", 0.0))
-            self._kpi_gpu_val.set_text(f"{g_util:.0f}%")
-            if v_tot > 0:
-                self._kpi_gpu_sub.set_text(
-                    f"{v_used // 1048576}/{v_tot // 1048576} MiB · {g_temp:.0f}°C · {g_pwr:.1f}W"
-                )
+            if gpu.get("suspended"):
+                set_txt(self._kpi_gpu_val, "休眠")
+                set_txt(self._kpi_gpu_sub, f"{gpu.get('name', 'GPU')} · 节能挂起中")
             else:
-                self._kpi_gpu_sub.set_text(str(gpu.get("name", "GPU")))
-        else:
-            self._kpi_gpu_val.set_text("N/A")
-            self._kpi_gpu_sub.set_text("无 GPU 传感器")
-
-        self._kpi_io_val.set_text(f"{proc_count} 进程")
-        self._kpi_io_sub.set_text(f"{thread_count} 线程 · ↓{fmt_rate(net_rx)} ↑{fmt_rate(net_tx)}")
-
-        # Only update performance widgets & Cairo charts when on Performance tab
-        if self._active_tab == "perf":
-            self._perf_cpu_val.set_text(f"{cpu_pct:.1f}%")
-            self._perf_cpu_sub.set_text(f"{self._collector.cpu_model} · {temp_part} · Load {load_str}")
-            for i, (pb, _lbl) in enumerate(self._core_bars):
-                v = core_pcts[i] if i < len(core_pcts) else 0.0
-                pb.set_fraction(max(0.0, min(1.0, v / 100.0)))
-
-            self._perf_mem_val.set_text(f"{mem['pct']:.1f}%")
-            self._perf_mem_sub.set_text(f"已用 {fmt_bytes(mem['used'])} / 总计 {fmt_bytes(mem['total'])}")
-            shmem_part = f" · 共享/tmpfs {fmt_bytes(mem['shmem'])}" if mem.get("shmem", 0.0) >= 64 * 1024 * 1024 else ""
-            self._perf_mem_detail.set_text(
-                f"可用 {fmt_bytes(mem['avail'])} · 缓存 {fmt_bytes(mem['cached'])}{shmem_part} · Swap {fmt_bytes(mem['swap_used'])}/{fmt_bytes(mem['swap_total'])}"
-            )
-
-            if gpu.get("available"):
                 g_util = float(gpu.get("util", 0.0))
                 v_used = int(gpu.get("vram_used", 0))
                 v_tot = int(gpu.get("vram_total", 0))
                 g_temp = float(gpu.get("temp_c", 0.0))
                 g_pwr = float(gpu.get("power_w", 0.0))
-                self._perf_gpu_val.set_text(f"{g_util:.0f}%")
-                self._perf_gpu_sub.set_text(str(gpu.get("name", "GPU")))
-                self._perf_gpu_detail.set_text(
-                    f"显存 {v_used // 1048576}/{v_tot // 1048576} MiB · 温度 {g_temp:.0f}°C · 功耗 {g_pwr:.1f} W"
-                    if v_tot > 0 else f"利用率 {g_util:.0f}%"
-                )
+                set_txt(self._kpi_gpu_val, f"{g_util:.0f}%")
+                if v_tot > 0:
+                    set_txt(
+                        self._kpi_gpu_sub,
+                        f"{v_used // 1048576}/{v_tot // 1048576} MiB · {g_temp:.0f}°C · {g_pwr:.1f}W",
+                    )
+                else:
+                    set_txt(self._kpi_gpu_sub, str(gpu.get("name", "GPU")))
+        elif gpu.get("lazy_nvml"):
+            set_txt(self._kpi_gpu_val, "按需")
+            set_txt(self._kpi_gpu_sub, "点击切至「性能监控」查看")
+        else:
+            set_txt(self._kpi_gpu_val, "N/A")
+            set_txt(self._kpi_gpu_sub, "无 GPU 传感器")
 
-            self._perf_net_val.set_text(f"↓ {fmt_rate(net_rx)}")
-            self._perf_net_sub.set_text(f"下载 {fmt_rate(net_rx)} · 上传 {fmt_rate(net_tx)}")
-            self._perf_disk_val.set_text(f"R {fmt_rate(disk_rd)}")
-            self._perf_disk_sub.set_text(f"读取 {fmt_rate(disk_rd)} · 写入 {fmt_rate(disk_wr)}")
+        set_txt(self._kpi_io_val, f"{proc_count} 进程")
+        set_txt(self._kpi_io_sub, f"{thread_count} 线程 · ↓{fmt_rate(net_rx)} ↑{fmt_rate(net_tx)}")
+
+        # Only update performance widgets & Cairo charts when on Performance tab
+        if self._active_tab == "perf" and self._perf_built:
+            set_txt(self._perf_cpu_val, f"{cpu_pct:.1f}%")
+            set_txt(self._perf_cpu_sub, f"{self._collector.cpu_model} · {temp_part} · Load {load_str}")
+            for i, (pb, _lbl) in enumerate(self._core_bars):
+                v = core_pcts[i] if i < len(core_pcts) else 0.0
+                pb.set_fraction(max(0.0, min(1.0, v / 100.0)))
+
+            set_txt(self._perf_mem_val, f"{mem['pct']:.1f}%")
+            set_txt(self._perf_mem_sub, f"已用 {fmt_bytes(mem['used'])} / 总计 {fmt_bytes(mem['total'])}")
+            shmem_part = f" · 共享/tmpfs {fmt_bytes(mem['shmem'])}" if mem.get("shmem", 0.0) >= 64 * 1024 * 1024 else ""
+            set_txt(
+                self._perf_mem_detail,
+                f"可用 {fmt_bytes(mem['avail'])} · 缓存 {fmt_bytes(mem['cached'])}{shmem_part} · Swap {fmt_bytes(mem['swap_used'])}/{fmt_bytes(mem['swap_total'])}",
+            )
+
+            if gpu.get("available"):
+                if gpu.get("suspended"):
+                    set_txt(self._perf_gpu_val, "休眠")
+                    set_txt(self._perf_gpu_sub, str(gpu.get("name", "GPU")))
+                    set_txt(self._perf_gpu_detail, "独立 GPU 处于 D3cold 省电休眠状态")
+                else:
+                    g_util = float(gpu.get("util", 0.0))
+                    v_used = int(gpu.get("vram_used", 0))
+                    v_tot = int(gpu.get("vram_total", 0))
+                    g_temp = float(gpu.get("temp_c", 0.0))
+                    g_pwr = float(gpu.get("power_w", 0.0))
+                    set_txt(self._perf_gpu_val, f"{g_util:.0f}%")
+                    set_txt(self._perf_gpu_sub, str(gpu.get("name", "GPU")))
+                    set_txt(
+                        self._perf_gpu_detail,
+                        f"显存 {v_used // 1048576}/{v_tot // 1048576} MiB · 温度 {g_temp:.0f}°C · 功耗 {g_pwr:.1f} W"
+                        if v_tot > 0 else f"利用率 {g_util:.0f}%",
+                    )
+
+            set_txt(self._perf_net_val, f"↓ {fmt_rate(net_rx)}")
+            set_txt(self._perf_net_sub, f"下载 {fmt_rate(net_rx)} · 上传 {fmt_rate(net_tx)}")
+            set_txt(self._perf_disk_val, f"R {fmt_rate(disk_rd)}")
+            set_txt(self._perf_disk_sub, f"读取 {fmt_rate(disk_rd)} · 写入 {fmt_rate(disk_wr)}")
             self._redraw_perf_charts()
 
         if procs is not None:
