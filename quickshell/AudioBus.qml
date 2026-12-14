@@ -115,4 +115,16 @@ Item {
             return;
         root._runSteps([["wpctl", "set-default", String(Math.floor(Number(id)))]]);
     }
+
+    // Atomically switch default output and/or input device (used on headset
+    // hotplug so sink and source switches never overwrite each other's batch).
+    function setDefaultDevices(sinkId, sourceId) {
+        var steps = [];
+        if (root._validId(sinkId))
+            steps.push(["wpctl", "set-default", String(Math.floor(Number(sinkId)))]);
+        if (root._validId(sourceId))
+            steps.push(["wpctl", "set-default", String(Math.floor(Number(sourceId)))]);
+        if (steps.length > 0)
+            root._runSteps(steps);
+    }
 }

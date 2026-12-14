@@ -112,6 +112,8 @@ Item {
                 continue;
             out.push({
                 id: n.id,
+                name: String(n.name || ""),
+                bus: n.properties ? String(n.properties["device.bus"] || "") : "",
                 label: root.labelFor(n),
                 isDefault: n.id === defId
             });
@@ -140,11 +142,130 @@ Item {
                 continue;
             out.push({
                 id: n.id,
+                name: String(n.name || ""),
+                bus: n.properties ? String(n.properties["device.bus"] || "") : "",
                 label: root.labelFor(n),
                 isDefault: n.id === defId
             });
         }
         return out;
+    }
+
+    // ---- External headset hotplug auto-switch -------------------------------
+    // When a USB or Bluetooth headset is plugged in after session startup,
+    // WirePlumber can stay pinned to the built-in speaker if a previous
+    // default.configured.audio.sink was persisted. Watching for newly added
+    // external nodes switches default output & input cleanly without overriding
+    // manual choices made while the device is already connected.
+    property bool _hotplugArmed: false
+    property var _knownSinkNames: ({})
+    property var _knownSourceNames: ({})
+    property int _pendingAutoSinkId: -1
+    property int _pendingAutoSourceId: -1
+
+    function _isExternalDevice(dev) {
+        if (!dev)
+            return false;
+        var bus = String(dev.bus || "").toLowerCase();
+        var nm = String(dev.name || "").toLowerCase();
+        return bus === "usb" || bus === "bluetooth"
+            || nm.indexOf("alsa_output.usb-") === 0
+            || nm.indexOf("alsa_input.usb-") === 0
+            || nm.indexOf("bluez_output.") === 0
+            || nm.indexOf("bluez_input.") === 0;
+    }
+
+    function _seedKnownDevices() {
+        var sk = {};
+        var sinks = root.sinkList || [];
+        for (var i = 0; i < sinks.length; i++) {
+            if (sinks[i].name)
+                sk[sinks[i].name] = true;
+        }
+        var sr = {};
+        var sources = root.sourceList || [];
+        for (var j = 0; j < sources.length; j++) {
+            if (sources[j].name)
+                sr[sources[j].name] = true;
+        }
+        root._knownSinkNames = sk;
+        root._knownSourceNames = sr;
+    }
+
+    Timer {
+        id: hotplugArmTimer
+        interval: 1500
+        repeat: false
+        onTriggered: {
+            root._seedKnownDevices();
+            root._hotplugArmed = true;
+        }
+    }
+
+    Timer {
+        id: hotplugApplyTimer
+        interval: 180
+        repeat: false
+        onTriggered: {
+            var sid = root._pendingAutoSinkId;
+            var mid = root._pendingAutoSourceId;
+            root._pendingAutoSinkId = -1;
+            root._pendingAutoSourceId = -1;
+            if (sid > 0 || mid > 0)
+                AudioBus.setDefaultDevices(sid, mid);
+        }
+    }
+
+    onReadyChanged: {
+        if (root.ready && !root._hotplugArmed)
+            hotplugArmTimer.restart();
+    }
+
+    Component.onCompleted: {
+        if (root.ready)
+            hotplugArmTimer.restart();
+    }
+
+    onSinkListChanged: {
+        if (!root._hotplugArmed)
+            return;
+        var cur = {};
+        var newExtId = -1;
+        var list = root.sinkList || [];
+        for (var i = 0; i < list.length; i++) {
+            var d = list[i];
+            if (!d || !d.name)
+                continue;
+            cur[d.name] = true;
+            if (!root._knownSinkNames[d.name] && root._isExternalDevice(d))
+                newExtId = d.id;
+        }
+        root._knownSinkNames = cur;
+        if (newExtId > 0) {
+            root._pendingAutoSinkId = newExtId;
+            hotplugApplyTimer.restart();
+        }
+    }
+
+    onSourceListChanged: {
+        if (!root._hotplugArmed)
+            return;
+        var cur = {};
+        var newExtId = -1;
+        var list = root.sourceList || [];
+        for (var i = 0; i < list.length; i++) {
+            var d = list[i];
+            if (!d || !d.name)
+                continue;
+            cur[d.name] = true;
+            if (!root._knownSourceNames[d.name] && root._isExternalDevice(d))
+                newExtId = d.id;
+        }
+        root._knownSourceNames = cur;
+        if (newExtId > 0) {
+            root._pendingAutoSourceId = newExtId;
+            hotplugApplyTimer.restart();
+        }
     }
 
     function sinks() {

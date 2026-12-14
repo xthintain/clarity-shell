@@ -14,14 +14,20 @@ clarity-files / clarity-monitor / clarity-network:
 
 from __future__ import annotations
 
+import io
 import json
+import math
 import os
 import platform
 import re
 import shutil
+import struct
 import subprocess
 import sys
+import tempfile
 import threading
+import time
+import wave
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -220,9 +226,13 @@ def push_shell_pref(key: str, value: Any) -> None:
     threading.Thread(target=_worker, daemon=True).start()
 
 
-def run_cmd(argv: List[str], timeout: int = 8) -> Tuple[int, str, str]:
+def run_cmd(argv: List[str], timeout: int = 8, env: Optional[Dict[str, str]] = None) -> Tuple[int, str, str]:
     try:
-        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
+        run_env = None
+        if env is not None:
+            run_env = os.environ.copy()
+            run_env.update(env)
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False, env=run_env)
         return r.returncode, r.stdout or "", r.stderr or ""
     except FileNotFoundError:
         return 127, "", f"command not found: {argv[0]}"
@@ -230,6 +240,261 @@ def run_cmd(argv: List[str], timeout: int = 8) -> Tuple[int, str, str]:
         return 124, "", "timeout"
     except Exception as exc:
         return 1, "", str(exc)
+
+
+# ---------------------------------------------------------------------------
+# Audio helpers (PipeWire / PulseAudio via pactl + wpctl)
+# ---------------------------------------------------------------------------
+
+def parse_pactl_devices(text: str, kind: str) -> List[Dict[str, Any]]:
+    """Parse `LC_ALL=C pactl list sinks|sources` into structured device dicts."""
+    header = "Sink #" if kind == "sink" else "Source #"
+    blocks: List[List[str]] = []
+    cur: List[str] = []
+    for line in text.splitlines():
+        if line.startswith(header):
+            if cur:
+                blocks.append(cur)
+            cur = [line]
+        elif cur:
+            cur.append(line)
+    if cur:
+        blocks.append(cur)
+
+    devices: List[Dict[str, Any]] = []
+    for lines in blocks:
+        m_idx = re.match(rf"{re.escape(header)}(\d+)", lines[0].strip())
+        idx = int(m_idx.group(1)) if m_idx else -1
+        dev: Dict[str, Any] = {
+            "index": idx,
+            "object_id": idx,
+            "name": "",
+            "description": "",
+            "state": "",
+            "mute": False,
+            "volume_pct": 0,
+            "bus": "",
+            "device_class": "",
+            "monitor_of_sink": "",
+            "active_port": "",
+            "ports": [],
+            "is_default": False,
+        }
+        section = ""
+        for raw in lines[1:]:
+            if not raw.strip():
+                continue
+            if raw.startswith("\t\t"):
+                item = raw.strip()
+                if section == "properties":
+                    pm = re.match(r'^([A-Za-z0-9_.-]+)\s*=\s*"(.*)"$', item)
+                    if pm:
+                        pk, pv = pm.group(1), pm.group(2)
+                        if pk == "device.bus":
+                            dev["bus"] = pv
+                        elif pk == "device.class":
+                            dev["device_class"] = pv
+                        elif pk == "object.id" and pv.isdigit():
+                            dev["object_id"] = int(pv)
+                elif section == "ports":
+                    # Example: analog-output-headphones: 模拟耳机 (type: Headphones, priority: 9900, ..., not available)
+                    pm = re.match(r"^([^:\s]+):\s*(.+?)\s*\(([^)]*)\)\s*$", item)
+                    if pm:
+                        pname, pdesc, pmeta = pm.group(1), pm.group(2).strip(), pm.group(3)
+                        meta_low = pmeta.lower()
+                        if "not available" in meta_low:
+                            avail = "unavailable"
+                        elif "available" in meta_low and "availability unknown" not in meta_low:
+                            avail = "available"
+                        else:
+                            avail = "unknown"
+                        dev["ports"].append({
+                            "name": pname,
+                            "description": pdesc,
+                            "availability": avail,
+                        })
+                continue
+
+            if raw.startswith("\t"):
+                stripped = raw.strip()
+                if stripped == "Properties:":
+                    section = "properties"
+                elif stripped == "Ports:":
+                    section = "ports"
+                elif stripped == "Formats:":
+                    section = "formats"
+                elif ":" in stripped:
+                    section = ""
+                    k, v = stripped.split(":", 1)
+                    k, v = k.strip(), v.strip()
+                    if k == "Name":
+                        dev["name"] = v
+                    elif k == "Description":
+                        dev["description"] = v
+                    elif k == "State":
+                        dev["state"] = v
+                    elif k == "Mute":
+                        dev["mute"] = (v.lower() == "yes")
+                    elif k == "Volume":
+                        pcts = [int(p) for p in re.findall(r"(\d+)%", v)]
+                        if pcts:
+                            dev["volume_pct"] = min(150, int(round(sum(pcts) / len(pcts))))
+                    elif k == "Monitor of Sink":
+                        dev["monitor_of_sink"] = v
+                    elif k == "Active Port":
+                        dev["active_port"] = v
+
+        if not dev["name"]:
+            continue
+        if kind == "source":
+            mon = dev["monitor_of_sink"].strip().lower()
+            if (mon and mon not in ("n/a", "none", "(null)")) or dev["name"].endswith(".monitor") or dev["device_class"] == "monitor":
+                continue
+        if not dev["description"]:
+            dev["description"] = dev["name"]
+        devices.append(dev)
+    return devices
+
+
+def audio_bus_label(dev: Dict[str, Any]) -> str:
+    bus = str(dev.get("bus", "")).lower()
+    name = str(dev.get("name", "")).lower()
+    if bus == "usb" or ".usb-" in name:
+        return "USB 外设"
+    if bus == "bluetooth" or name.startswith("bluez_"):
+        return "蓝牙音频"
+    if "hdmi" in name or "hdmi" in str(dev.get("active_port", "")).lower():
+        return "HDMI / DP"
+    if bus == "pci" or ".pci-" in name:
+        return "内置音频"
+    return "音频设备"
+
+
+def audio_active_port_desc(dev: Dict[str, Any]) -> str:
+    ap = str(dev.get("active_port", ""))
+    if not ap:
+        return ""
+    for p in dev.get("ports", []):
+        if p.get("name") == ap:
+            return str(p.get("description") or ap)
+    return ap
+
+
+def audio_device_icon(dev: Dict[str, Any], kind: str) -> str:
+    if kind == "source":
+        return "audio-input-microphone-symbolic"
+    bus = str(dev.get("bus", "")).lower()
+    name = str(dev.get("name", "")).lower()
+    ap = str(dev.get("active_port", "")).lower()
+    if bus in ("usb", "bluetooth") or ".usb-" in name or name.startswith("bluez_") or "headphone" in ap or "headset" in ap:
+        return "audio-headphones-symbolic"
+    if "hdmi" in name or "hdmi" in ap:
+        return "video-display-symbolic"
+    return "audio-speakers-symbolic"
+
+
+def query_audio_state() -> Dict[str, Any]:
+    env = {"LC_ALL": "C"}
+    rc_ds, ds_out, _ = run_cmd(["pactl", "get-default-sink"], timeout=3, env=env)
+    rc_dm, dm_out, _ = run_cmd(["pactl", "get-default-source"], timeout=3, env=env)
+    def_sink = ds_out.strip() if rc_ds == 0 else ""
+    def_src = dm_out.strip() if rc_dm == 0 else ""
+
+    rc_s, s_out, _ = run_cmd(["pactl", "list", "sinks"], timeout=4, env=env)
+    rc_m, m_out, _ = run_cmd(["pactl", "list", "sources"], timeout=4, env=env)
+    sinks = parse_pactl_devices(s_out, "sink") if rc_s == 0 else []
+    sources = parse_pactl_devices(m_out, "source") if rc_m == 0 else []
+
+    active_sink: Optional[Dict[str, Any]] = None
+    for d in sinks:
+        if d["name"] == def_sink:
+            d["is_default"] = True
+            active_sink = d
+    active_src: Optional[Dict[str, Any]] = None
+    for d in sources:
+        if d["name"] == def_src:
+            d["is_default"] = True
+            active_src = d
+
+    # Authoritative live volume/mute via wpctl (matches OSD & Dock controls)
+    def _wp_vol(target: str, fallback: Optional[Dict[str, Any]]) -> Tuple[int, bool]:
+        rc, out, _ = run_cmd(["wpctl", "get-volume", target], timeout=3)
+        if rc == 0:
+            m = re.search(r"Volume:\s*([0-9.]+)", out)
+            pct = int(round(float(m.group(1)) * 100)) if m else 0
+            return (min(100, pct), "[MUTED]" in out)
+        if fallback is not None:
+            return (min(100, int(fallback.get("volume_pct", 0))), bool(fallback.get("mute", False)))
+        return (0, False)
+
+    sv, sm = _wp_vol("@DEFAULT_AUDIO_SINK@", active_sink)
+    mv, mm = _wp_vol("@DEFAULT_AUDIO_SOURCE@", active_src)
+    return {
+        "sinks": sinks,
+        "sources": sources,
+        "default_sink": def_sink,
+        "default_source": def_src,
+        "active_sink": active_sink,
+        "active_source": active_src,
+        "sink_vol": sv,
+        "sink_mute": sm,
+        "source_vol": mv,
+        "source_mute": mm,
+    }
+
+
+def set_default_audio_device(kind: str, dev_name: str, obj_id: int = -1) -> None:
+    """Switch default sink or source and migrate active streams immediately."""
+    env = {"LC_ALL": "C"}
+    if kind == "sink":
+        rc, _, _ = run_cmd(["pactl", "set-default-sink", dev_name], timeout=3, env=env)
+        if rc != 0 and obj_id > 0:
+            run_cmd(["wpctl", "set-default", str(obj_id)], timeout=3)
+        rc_i, out_i, _ = run_cmd(["pactl", "list", "short", "sink-inputs"], timeout=3, env=env)
+        if rc_i == 0:
+            for line in out_i.splitlines():
+                parts = line.split()
+                if parts and parts[0].isdigit():
+                    run_cmd(["pactl", "move-sink-input", parts[0], dev_name], timeout=2, env=env)
+    else:
+        rc, _, _ = run_cmd(["pactl", "set-default-source", dev_name], timeout=3, env=env)
+        if rc != 0 and obj_id > 0:
+            run_cmd(["wpctl", "set-default", str(obj_id)], timeout=3)
+        rc_o, out_o, _ = run_cmd(["pactl", "list", "short", "source-outputs"], timeout=3, env=env)
+        if rc_o == 0:
+            for line in out_o.splitlines():
+                parts = line.split()
+                if parts and parts[0].isdigit():
+                    run_cmd(["pactl", "move-source-output", parts[0], dev_name], timeout=2, env=env)
+
+
+def generate_test_tone_wav(channel: str = "both") -> bytes:
+    """Synthesize a gentle 48kHz stereo two-tone chime WAV in memory."""
+    sr = 48000
+    notes = [(523.25, 0.18), (659.25, 0.24)]  # C5 -> E5 soft chime
+    frames = bytearray()
+    for freq, dur in notes:
+        n_samples = int(sr * dur)
+        for i in range(n_samples):
+            t = i / sr
+            # Smooth Hann fade-in / exponential release
+            env = math.sin(math.pi * min(1.0, i / max(1, int(sr * 0.015)))) if i < int(sr * 0.015) else 1.0
+            decay = math.exp(-5.5 * (i / max(1, n_samples)))
+            val = 0.22 * env * decay * (
+                0.85 * math.sin(2.0 * math.pi * freq * t)
+                + 0.15 * math.sin(2.0 * math.pi * (freq * 2.0) * t)
+            )
+            sample = max(-32767, min(32767, int(val * 32767)))
+            left = sample if channel in ("both", "left") else 0
+            right = sample if channel in ("both", "right") else 0
+            frames.extend(struct.pack("<hh", left, right))
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(bytes(frames))
+    return buf.getvalue()
 
 
 def run_helper_json(args: List[str], timeout: int = 25) -> Dict[str, Any]:
@@ -520,10 +785,25 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
         self._kb_recording_item: Optional[Dict[str, Any]] = None
         self._kb_pending_conflict: Optional[Tuple[Dict[str, Any], str]] = None
 
+        # Sound page live state (hotplug watcher + input level meter)
+        self._snd_sub_proc: Optional[subprocess.Popen] = None
+        self._snd_sub_stop = threading.Event()
+        self._snd_sub_debounce = 0
+        self._snd_meter_proc: Optional[subprocess.Popen] = None
+        self._snd_meter_stop = threading.Event()
+        self._snd_meter_source = ""
+        self._snd_default_sink = ""
+        self._snd_default_source = ""
+        self._snd_sink_muted = False
+        self._snd_source_muted = False
+        self._snd_last_voice_ts = 0.0
+        self._snd_refresh_gen = 0
+
         self._build_ui()
         self._apply_theme(self._theme_name)
         self._watch_settings()
         self._install_shortcuts()
+        self.connect("close-request", self._on_window_close_request)
         self.select_page(initial_page)
 
     # ---- Theme sync ---------------------------------------------------------
@@ -835,6 +1115,20 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
             border-radius: 12px;
             padding: 18px 14px;
         }}
+        progressbar.cs-audio-meter trough {{
+            min-height: 7px;
+            border-radius: 999px;
+            background-color: {t["card_bg"]};
+            border: 1px solid {t["card_border"]};
+        }}
+        progressbar.cs-audio-meter progress {{
+            min-height: 7px;
+            border-radius: 999px;
+            background-color: {t["success"]};
+        }}
+        .cs-dev-icon {{
+            color: {t["text_sec"]};
+        }}
         entry {{
             background-color: {t["surface_alt"]};
             color: {t["text"]};
@@ -1081,11 +1375,17 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
                 self.select_page(key)
                 break
 
+    def _on_window_close_request(self, *_args) -> bool:
+        self._sound_stop_monitors()
+        return False
+
     def select_page(self, key: str) -> None:
         if key not in self._page_builders:
             key = "appearance"
         if self._kb_recording_id and key != "shortcuts":
             self._kb_cancel_recording(show_hint=False)
+        if self._current_page == "sound" and key != "sound":
+            self._sound_stop_monitors()
         self._current_page = key
         for k, b in self._nav_buttons.items():
             if k == key:
@@ -1120,6 +1420,8 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
             self._built_pages.add(key)
 
         self._stack.set_visible_child_name(key)
+        if key == "sound":
+            self._sound_start_watcher()
         refresher = self._page_refreshers.get(key)
         if refresher is not None:
             refresher()
@@ -3152,11 +3454,30 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
     def _build_sound_page(self) -> Gtk.Widget:
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
 
-        card = make_card()
+        # ---- Output section header + refresh button ----
+        out_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        out_lbl = make_section_label("输出设备")
+        out_lbl.set_hexpand(True)
+        out_hdr.append(out_lbl)
+        self._snd_summary_lbl = Gtk.Label(label="正在检测音频设备…")
+        self._snd_summary_lbl.add_css_class("cs-muted")
+        self._snd_summary_lbl.set_valign(Gtk.Align.CENTER)
+        out_hdr.append(self._snd_summary_lbl)
+        refresh_btn = Gtk.Button(label="刷新设备")
+        refresh_btn.add_css_class("cs-btn")
+        refresh_btn.connect("clicked", lambda _b: self._page_refreshers["sound"]())
+        out_hdr.append(refresh_btn)
+        box.append(out_hdr)
+
+        self._snd_sink_card = make_card()
+        self._snd_sink_card.append(make_row("正在检测输出设备…", "请稍候"))
+        box.append(self._snd_sink_card)
+
+        out_ctrl_card = make_card()
         self._vol_lbl = Gtk.Label(label="—")
         self._vol_lbl.add_css_class("cs-mono")
         self._vol_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
-        self._vol_scale.set_size_request(200, -1)
+        self._vol_scale.set_size_request(190, -1)
         self._vol_scale.set_draw_value(False)
         self._vol_scale.connect("value-changed", self._on_sink_vol_changed)
         self._vol_mute_btn = Gtk.Button(label="静音")
@@ -3166,13 +3487,35 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
         vctrl.append(self._vol_scale)
         vctrl.append(self._vol_lbl)
         vctrl.append(self._vol_mute_btn)
-        card.append(make_row("输出音量", "默认音频输出设备", vctrl))
-        add_divider(card)
+        self._vol_row = make_row("输出音量", "默认音频输出设备", vctrl)
+        self._vol_sub_lbl = self._find_row_subtitle(self._vol_row)
+        out_ctrl_card.append(self._vol_row)
+        add_divider(out_ctrl_card)
 
+        test_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self._snd_test_btns: List[Gtk.Button] = []
+        for ch_key, ch_lbl in (("left", "左声道"), ("right", "右声道"), ("both", "测试声音")):
+            b = Gtk.Button(label=ch_lbl)
+            b.add_css_class("cs-btn")
+            b.connect("clicked", lambda _btn, ch=ch_key: self._play_output_test(ch))
+            test_btns.append(b)
+            self._snd_test_btns.append(b)
+        self._snd_test_row = make_row("输出测试", "播放提示音以验证当前耳机或扬声器", test_btns)
+        self._snd_test_sub_lbl = self._find_row_subtitle(self._snd_test_row)
+        out_ctrl_card.append(self._snd_test_row)
+        box.append(out_ctrl_card)
+
+        # ---- Input section ----
+        box.append(make_section_label("输入设备"))
+        self._snd_source_card = make_card()
+        self._snd_source_card.append(make_row("正在检测输入设备…", "请稍候"))
+        box.append(self._snd_source_card)
+
+        in_ctrl_card = make_card()
         self._mic_lbl = Gtk.Label(label="—")
         self._mic_lbl.add_css_class("cs-mono")
         self._mic_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
-        self._mic_scale.set_size_request(200, -1)
+        self._mic_scale.set_size_request(190, -1)
         self._mic_scale.set_draw_value(False)
         self._mic_scale.connect("value-changed", self._on_src_vol_changed)
         self._mic_mute_btn = Gtk.Button(label="静音")
@@ -3182,34 +3525,417 @@ class ClaritySettingsWindow(Adw.ApplicationWindow):
         mctrl.append(self._mic_scale)
         mctrl.append(self._mic_lbl)
         mctrl.append(self._mic_mute_btn)
-        card.append(make_row("输入音量", "默认麦克风设备", mctrl))
-        box.append(card)
+        self._mic_row = make_row("输入音量", "默认麦克风设备", mctrl)
+        self._mic_sub_lbl = self._find_row_subtitle(self._mic_row)
+        in_ctrl_card.append(self._mic_row)
+        add_divider(in_ctrl_card)
+
+        meter_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        meter_box.set_valign(Gtk.Align.CENTER)
+        self._snd_meter = Gtk.ProgressBar()
+        self._snd_meter.add_css_class("cs-audio-meter")
+        self._snd_meter.set_size_request(190, -1)
+        self._snd_meter.set_valign(Gtk.Align.CENTER)
+        self._snd_meter.set_fraction(0.0)
+        self._snd_meter_lbl = Gtk.Label(label="待机")
+        self._snd_meter_lbl.add_css_class("cs-muted")
+        self._snd_meter_lbl.set_width_chars(9)
+        self._snd_meter_lbl.set_xalign(1.0)
+        meter_box.append(self._snd_meter)
+        meter_box.append(self._snd_meter_lbl)
+        in_ctrl_card.append(make_row("输入电平", "对着麦克风说话以检查拾音是否正常", meter_box))
+        box.append(in_ctrl_card)
 
         def _refresh() -> None:
+            self._snd_refresh_gen += 1
+            gen = self._snd_refresh_gen
+
             def _bg() -> None:
-                def _parse(target: str) -> Tuple[int, bool]:
-                    rc, out, _ = run_cmd(["wpctl", "get-volume", target], timeout=3)
-                    if rc != 0:
-                        return (0, False)
-                    m = re.search(r"Volume:\s*([0-9.]+)", out)
-                    pct = int(round(float(m.group(1)) * 100)) if m else 0
-                    return (min(100, pct), "[MUTED]" in out)
-                sv, sm = _parse("@DEFAULT_AUDIO_SINK@")
-                mv, mm = _parse("@DEFAULT_AUDIO_SOURCE@")
+                st = query_audio_state()
+
                 def _apply() -> None:
-                    self._syncing_controls = True
-                    self._vol_scale.set_value(sv)
-                    self._vol_lbl.set_text(f"{sv}%")
-                    self._vol_mute_btn.set_label("取消静音" if sm else "静音")
-                    self._mic_scale.set_value(mv)
-                    self._mic_lbl.set_text(f"{mv}%")
-                    self._mic_mute_btn.set_label("取消静音" if mm else "静音")
-                    self._syncing_controls = False
+                    if gen != self._snd_refresh_gen:
+                        return
+                    self._apply_sound_state(st)
+
                 GLib.idle_add(_apply)
+
             threading.Thread(target=_bg, daemon=True).start()
 
         self._page_refreshers["sound"] = _refresh
         return box
+
+    @staticmethod
+    def _find_row_subtitle(row: Gtk.Box) -> Optional[Gtk.Label]:
+        left = row.get_first_child()
+        if isinstance(left, Gtk.Box):
+            first = left.get_first_child()
+            if first is not None:
+                sub = first.get_next_sibling()
+                if isinstance(sub, Gtk.Label):
+                    return sub
+        return None
+
+    def _build_audio_device_row(self, dev: Dict[str, Any], kind: str) -> Gtk.Box:
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        row.add_css_class("cs-row")
+
+        icon = Gtk.Image.new_from_icon_name(audio_device_icon(dev, kind))
+        icon.set_pixel_size(18)
+        icon.add_css_class("cs-dev-icon")
+        icon.set_valign(Gtk.Align.CENTER)
+        row.append(icon)
+
+        mid = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        mid.set_hexpand(True)
+        mid.set_valign(Gtk.Align.CENTER)
+
+        t = Gtk.Label(label=str(dev.get("description") or dev.get("name") or "未知设备"))
+        t.set_xalign(0.0)
+        t.set_ellipsize(Pango.EllipsizeMode.END)
+        t.add_css_class("cs-row-title")
+        mid.append(t)
+
+        sub_parts = [audio_bus_label(dev)]
+        port_desc = audio_active_port_desc(dev)
+        if port_desc:
+            sub_parts.append(port_desc)
+        if dev.get("mute"):
+            sub_parts.append("已静音")
+        s = Gtk.Label(label=" · ".join(sub_parts))
+        s.set_xalign(0.0)
+        s.set_ellipsize(Pango.EllipsizeMode.END)
+        s.add_css_class("cs-muted")
+        mid.append(s)
+
+        # If this device has multiple selectable ports (e.g. speaker + plugged 3.5mm headphones),
+        # show compact port chips so the user can switch jacks cleanly.
+        usable_ports = [p for p in dev.get("ports", []) if p.get("availability") != "unavailable"]
+        if len(usable_ports) > 1:
+            pbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            pbox.set_margin_top(2)
+            active_p = str(dev.get("active_port", ""))
+            dev_name = str(dev.get("name", ""))
+            for p in usable_ports:
+                pname = str(p.get("name", ""))
+                pdesc = str(p.get("description") or pname)
+                pb = Gtk.Button(label=pdesc)
+                pb.add_css_class("cs-chip")
+                if pname == active_p:
+                    pb.add_css_class("active")
+                pb.connect(
+                    "clicked",
+                    lambda _b, k=kind, dn=dev_name, pn=pname: self._on_audio_port_selected(k, dn, pn),
+                )
+                pbox.append(pb)
+            mid.append(pbox)
+
+        row.append(mid)
+
+        is_def = bool(dev.get("is_default"))
+        if is_def:
+            pill = Gtk.Label(label="当前默认")
+            pill.add_css_class("cs-pill-on")
+            pill.set_valign(Gtk.Align.CENTER)
+            row.append(pill)
+        else:
+            btn = Gtk.Button(label="设为默认")
+            btn.add_css_class("cs-btn")
+            btn.set_valign(Gtk.Align.CENTER)
+            dev_name = str(dev.get("name", ""))
+            obj_id = int(dev.get("object_id", -1))
+            btn.connect(
+                "clicked",
+                lambda _b, k=kind, dn=dev_name, oid=obj_id: self._on_audio_device_selected(k, dn, oid),
+            )
+            row.append(btn)
+
+        return row
+
+    def _apply_sound_state(self, st: Dict[str, Any]) -> None:
+        sinks: List[Dict[str, Any]] = st.get("sinks", [])
+        sources: List[Dict[str, Any]] = st.get("sources", [])
+        sv = int(st.get("sink_vol", 0))
+        sm = bool(st.get("sink_mute", False))
+        mv = int(st.get("source_vol", 0))
+        mm = bool(st.get("source_mute", False))
+        active_sink = st.get("active_sink")
+        active_src = st.get("active_source")
+
+        self._snd_default_sink = str(st.get("default_sink", ""))
+        self._snd_default_source = str(st.get("default_source", ""))
+        self._snd_sink_muted = sm
+        self._snd_source_muted = mm
+
+        self._snd_summary_lbl.set_text(f"{len(sinks)} 个输出 · {len(sources)} 个输入")
+
+        self._clear_box(self._snd_sink_card)
+        if not sinks:
+            self._snd_sink_card.append(make_row("未检测到输出设备", "请检查音频设备连接或 PipeWire 服务"))
+        else:
+            for i, d in enumerate(sinks):
+                if i > 0:
+                    add_divider(self._snd_sink_card)
+                self._snd_sink_card.append(self._build_audio_device_row(d, "sink"))
+
+        self._clear_box(self._snd_source_card)
+        if not sources:
+            self._snd_source_card.append(make_row("未检测到输入设备", "请检查耳麦/麦克风连接状态"))
+        else:
+            for i, d in enumerate(sources):
+                if i > 0:
+                    add_divider(self._snd_source_card)
+                self._snd_source_card.append(self._build_audio_device_row(d, "source"))
+
+        self._syncing_controls = True
+        self._vol_scale.set_value(sv)
+        self._vol_lbl.set_text(f"{sv}%")
+        self._vol_mute_btn.set_label("取消静音" if sm else "静音")
+        if self._vol_sub_lbl is not None:
+            self._vol_sub_lbl.set_text(
+                str(active_sink.get("description")) if active_sink else "默认音频输出设备"
+            )
+
+        self._mic_scale.set_value(mv)
+        self._mic_lbl.set_text(f"{mv}%")
+        self._mic_mute_btn.set_label("取消静音" if mm else "静音")
+        if self._mic_sub_lbl is not None:
+            self._mic_sub_lbl.set_text(
+                str(active_src.get("description")) if active_src else "默认麦克风设备"
+            )
+        self._syncing_controls = False
+
+        if self._current_page == "sound":
+            if mm:
+                self._snd_meter.set_fraction(0.0)
+                self._snd_meter_lbl.set_text("已静音")
+            self._sound_ensure_meter(self._snd_default_source)
+
+    def _on_audio_device_selected(self, kind: str, dev_name: str, obj_id: int) -> None:
+        def _bg() -> None:
+            set_default_audio_device(kind, dev_name, obj_id)
+            GLib.idle_add(self._page_refreshers["sound"])
+
+        threading.Thread(target=_bg, daemon=True).start()
+
+    def _on_audio_port_selected(self, kind: str, dev_name: str, port_name: str) -> None:
+        def _bg() -> None:
+            sub = "set-sink-port" if kind == "sink" else "set-source-port"
+            run_cmd(["pactl", sub, dev_name, port_name], timeout=3, env={"LC_ALL": "C"})
+            GLib.idle_add(self._page_refreshers["sound"])
+
+        threading.Thread(target=_bg, daemon=True).start()
+
+    def _play_output_test(self, channel: str) -> None:
+        if self._snd_sink_muted:
+            if self._snd_test_sub_lbl is not None:
+                self._snd_test_sub_lbl.set_text("当前输出设备已静音，请先取消静音后再测试")
+            return
+        ch_names = {"left": "左声道", "right": "右声道", "both": "双声道"}
+        sink = self._snd_default_sink
+        if self._snd_test_sub_lbl is not None:
+            self._snd_test_sub_lbl.set_text(f"正在播放{ch_names.get(channel, '')}测试音…")
+        for b in self._snd_test_btns:
+            b.set_sensitive(False)
+
+        def _bg() -> None:
+            ok = False
+            err_msg = ""
+            tmp_path = ""
+            try:
+                wav_bytes = generate_test_tone_wav(channel)
+                fd, tmp_path = tempfile.mkstemp(prefix="clarity-sound-test-", suffix=".wav")
+                with os.fdopen(fd, "wb") as f:
+                    f.write(wav_bytes)
+                argv = ["paplay"]
+                if sink:
+                    argv.extend(["--device", sink])
+                argv.append(tmp_path)
+                rc, _, err = run_cmd(argv, timeout=5)
+                ok = (rc == 0)
+                if not ok:
+                    err_msg = err.strip() or f"paplay 退出码 {rc}"
+            except Exception as exc:
+                err_msg = str(exc)
+            finally:
+                if tmp_path:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+
+            def _done() -> None:
+                for b in self._snd_test_btns:
+                    b.set_sensitive(True)
+                if self._snd_test_sub_lbl is not None:
+                    if ok:
+                        self._snd_test_sub_lbl.set_text(f"{ch_names.get(channel, '')}测试音播放完成")
+                    else:
+                        self._snd_test_sub_lbl.set_text(f"测试失败：{err_msg}")
+
+            GLib.idle_add(_done)
+
+        threading.Thread(target=_bg, daemon=True).start()
+
+    def _sound_start_watcher(self) -> None:
+        if self._snd_sub_proc is not None and self._snd_sub_proc.poll() is None:
+            return
+        if not shutil.which("pactl"):
+            return
+        stop_ev = threading.Event()
+        self._snd_sub_stop = stop_ev
+
+        def _watch() -> None:
+            env = os.environ.copy()
+            env["LC_ALL"] = "C"
+            try:
+                proc = subprocess.Popen(
+                    ["pactl", "subscribe"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    env=env,
+                )
+            except OSError:
+                return
+            self._snd_sub_proc = proc
+            assert proc.stdout is not None
+            try:
+                for line in proc.stdout:
+                    if stop_ev.is_set():
+                        break
+                    low = line.lower()
+                    if any(tok in low for tok in (" on sink ", " on source ", " on card ", " on server ")):
+                        GLib.idle_add(self._sound_schedule_refresh)
+            except Exception:
+                pass
+            finally:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+
+        threading.Thread(target=_watch, daemon=True).start()
+
+    def _sound_schedule_refresh(self) -> bool:
+        if self._current_page != "sound":
+            return False
+        if self._snd_sub_debounce:
+            GLib.source_remove(self._snd_sub_debounce)
+
+        def _fire() -> bool:
+            self._snd_sub_debounce = 0
+            if self._current_page == "sound" and "sound" in self._page_refreshers:
+                self._page_refreshers["sound"]()
+            return False
+
+        self._snd_sub_debounce = GLib.timeout_add(180, _fire)
+        return False
+
+    def _sound_ensure_meter(self, source_name: str) -> None:
+        if not source_name or not shutil.which("parecord"):
+            self._sound_stop_meter()
+            return
+        if (
+            self._snd_meter_proc is not None
+            and self._snd_meter_proc.poll() is None
+            and self._snd_meter_source == source_name
+        ):
+            return
+        self._sound_stop_meter()
+        self._snd_meter_source = source_name
+        stop_ev = threading.Event()
+        self._snd_meter_stop = stop_ev
+
+        def _run_meter() -> None:
+            try:
+                proc = subprocess.Popen(
+                    [
+                        "parecord",
+                        "--device",
+                        source_name,
+                        "--raw",
+                        "--format=s16le",
+                        "--rate=16000",
+                        "--channels=1",
+                        "--latency-msec=45",
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                )
+            except OSError:
+                return
+            self._snd_meter_proc = proc
+            assert proc.stdout is not None
+            chunk_bytes = 1600  # 50ms at 16kHz s16le mono
+            smooth = 0.0
+            try:
+                while not stop_ev.is_set():
+                    data = proc.stdout.read(chunk_bytes)
+                    if not data:
+                        break
+                    n = len(data) // 2
+                    if n <= 0:
+                        continue
+                    samples = struct.unpack(f"<{n}h", data[: n * 2])
+                    peak = max(abs(s) for s in samples) / 32768.0
+                    # Gentle perceptual curve so normal speech reads clearly
+                    level = min(1.0, math.sqrt(peak) * 1.15)
+                    smooth = max(level, smooth * 0.65)
+                    GLib.idle_add(self._sound_update_meter, smooth, stop_ev)
+            except Exception:
+                pass
+            finally:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+
+        threading.Thread(target=_run_meter, daemon=True).start()
+
+    def _sound_update_meter(self, level: float, stop_ev: threading.Event) -> bool:
+        if stop_ev.is_set() or self._current_page != "sound":
+            return False
+        if self._snd_source_muted:
+            self._snd_meter.set_fraction(0.0)
+            self._snd_meter_lbl.set_text("已静音")
+            return False
+        self._snd_meter.set_fraction(max(0.0, min(1.0, level)))
+        now = time.monotonic()
+        if level >= 0.08:
+            self._snd_last_voice_ts = now
+            self._snd_meter_lbl.set_text("检测到输入")
+        elif now - self._snd_last_voice_ts > 1.2:
+            self._snd_meter_lbl.set_text("待机")
+        return False
+
+    def _sound_stop_meter(self) -> None:
+        self._snd_meter_stop.set()
+        proc = self._snd_meter_proc
+        self._snd_meter_proc = None
+        self._snd_meter_source = ""
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+
+    def _sound_stop_monitors(self) -> None:
+        self._sound_stop_meter()
+        self._snd_sub_stop.set()
+        if self._snd_sub_debounce:
+            try:
+                GLib.source_remove(self._snd_sub_debounce)
+            except Exception:
+                pass
+            self._snd_sub_debounce = 0
+        proc = self._snd_sub_proc
+        self._snd_sub_proc = None
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
 
     def _on_sink_vol_changed(self, sc: Gtk.Scale) -> None:
         if self._syncing_controls:
