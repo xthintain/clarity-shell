@@ -32,6 +32,7 @@ namespace Clarity::WM {
     bool                 toggleMaximize(PHLWINDOW win);
     bool                 restoreForDrag(PHLWINDOW win);
     bool                 focusWindow(PHLWINDOW win);
+    bool                 closeWindow(PHLWINDOW win);
 
     std::string          buildWindowsJson();
 

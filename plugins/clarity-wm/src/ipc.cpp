@@ -87,6 +87,18 @@ namespace Clarity::IPCBridge {
                 return {WM::focusWindow(win) ? "ok" : "not-found"};
             }
 
+            if (sub == "close") {
+                if (tokens.size() < 3)
+                    return {"error: missing address"};
+                auto addrs = splitCommas(tokens[2]);
+                int  count = 0;
+                for (const auto& a : addrs) {
+                    if (WM::closeWindow(WM::findWindowByAddr(a)))
+                        ++count;
+                }
+                return {count > 0 ? "ok" : "not-found"};
+            }
+
             if (sub == "restore-last") {
                 int64_t wsId = 0;
                 if (tokens.size() >= 3) {

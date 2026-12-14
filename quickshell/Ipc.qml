@@ -1544,6 +1544,10 @@ Item {
             return DockState.quitApp(app) ? "quitting" : "failed";
         }
 
+        function closeWindow(addr: string): string {
+            return DockState.closeWindow(addr, null) ? "closing" : "failed";
+        }
+
         function bounce(name: string): string {
             DockState.bounce(name);
             return "bouncing";

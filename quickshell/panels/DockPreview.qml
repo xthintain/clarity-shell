@@ -33,15 +33,17 @@ PanelWindow {
     readonly property var displayedCards: {
         var out = [];
         var wins = DockState.previewWindows || [];
+        var winClients = DockState.previewWindowClients || [];
         for (var i = 0; i < wins.length && out.length < preview.maxVisibleCards; i++) {
             var t = wins[i];
             if (!t)
                 continue;
+            var wc = i < winClients.length ? winClients[i] : null;
             out.push({
                 minimized: false,
                 toplevel: t,
-                client: null,
-                address: "",
+                client: wc,
+                address: wc ? String(wc.address || "") : "",
                 title: DockState.label(t),
                 appId: String(t.appId || "")
             });
@@ -87,11 +89,16 @@ PanelWindow {
     WlrLayershell.layer: WlrLayer.Overlay
     WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
 
+    // Bottom-anchored layer surfaces sit directly above the dock's exclusive
+    // zone (Theme.dockHeight + Theme.dockMargin), so margins.bottom is only the
+    // small visual breathing gap above the dock rail (not dockHeight again).
+    readonly property int bottomGap: 4
+
     anchors { bottom: true; left: true }
     margins {
-        bottom: Theme.dockHeight + 14
-        left: Math.max(10, Math.min(preview.screenW - preview.panelW - 10,
-                                      DockState.anchorCenter - preview.panelW / 2))
+        bottom: preview.bottomGap
+        left: Math.round(Math.max(10, Math.min(preview.screenW - preview.panelW - 10,
+                                               DockState.anchorCenter - preview.panelW / 2)))
     }
     implicitWidth: preview.panelW
     implicitHeight: preview.panelH
@@ -181,9 +188,18 @@ PanelWindow {
                 Layout.fillWidth: true
                 spacing: Theme.spaceSm
 
-                SectionHeader { section: DockState.previewName }
+                SectionHeader {
+                    section: DockState.previewName
+                    Layout.maximumWidth: Math.max(60,
+                        preview.panelW - Theme.spaceLg * 2
+                        - hintLbl.implicitWidth - countLbl.implicitWidth
+                        - (overflowChip.visible ? overflowChip.implicitWidth + Theme.spaceSm : 0)
+                        - Theme.spaceSm * 3)
+                    elide: Text.ElideRight
+                }
 
                 Text {
+                    id: countLbl
                     text: (preview.hasActiveWindows || preview.hasMinimizedWindows)
                           ? (DockState.previewWindows.length + DockState.previewMinimized.length)
                           : DockState.previewOtherCount
@@ -193,6 +209,7 @@ PanelWindow {
                 }
 
                 Rectangle {
+                    id: overflowChip
                     visible: preview.overflowCount > 0
                     implicitWidth: overflowLbl.implicitWidth + 10
                     implicitHeight: 18
@@ -214,6 +231,7 @@ PanelWindow {
                 Item { Layout.fillWidth: true }
 
                 Text {
+                    id: hintLbl
                     text: preview.isOtherWorkspace
                           ? "Click to switch"
                           : (!preview.hasActiveWindows && preview.hasMinimizedWindows ? "Click to restore" : "Click to focus")
@@ -323,10 +341,10 @@ PanelWindow {
                             }
                         }
 
-                        // Top-right badge for minimized windows (shown over thumbnail)
+                        // Top-left badge for minimized windows (shown over thumbnail)
                         Rectangle {
                             visible: card.isMin
-                            anchors { top: parent.top; right: parent.right; topMargin: 6; rightMargin: 6 }
+                            anchors { top: parent.top; left: parent.left; topMargin: 6; leftMargin: 6 }
                             implicitWidth: minBadgeLbl.implicitWidth + 10
                             implicitHeight: 18
                             radius: Theme.radiusSmall
@@ -381,6 +399,54 @@ PanelWindow {
                                 DockState.clearPreview();
                             }
                         }
+
+                        // Top-right close ("×") button: directly closes this
+                        // window (including minimized / background windows)
+                        // without restoring or focusing it first.
+                        Rectangle {
+                            id: closeBtn
+                            z: 2
+                            anchors { top: parent.top; right: parent.right; topMargin: 6; rightMargin: 6 }
+                            width: 22
+                            height: 22
+                            radius: Theme.radiusSmall
+                            color: closeArea.pressed
+                                   ? Qt.darker(Theme.danger, 1.15)
+                                   : (closeHover.hovered ? Theme.danger : Qt.rgba(0, 0, 0, 0.58))
+                            border.width: 1
+                            border.color: closeHover.hovered ? Theme.danger : Qt.rgba(1, 1, 1, 0.22)
+
+                            Behavior on color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
+                            Behavior on border.color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
+
+                            HoverHandler { id: closeHover }
+
+                            TintedIcon {
+                                anchors.centerIn: parent
+                                width: 10
+                                height: 10
+                                tint: Theme.white
+                                opacity: closeHover.hovered ? 1.0 : 0.92
+                                source: Theme.themedIcon("window-close-symbolic",
+                                        "/usr/share/icons/Adwaita/symbolic/ui/window-close-symbolic.svg")
+                            }
+
+                            MouseArea {
+                                id: closeArea
+                                anchors.fill: parent
+                                anchors.margins: -3
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: function (mouse) {
+                                    mouse.accepted = true;
+                                    // Snapshot delegate properties BEFORE closeWindow()
+                                    // updates the Repeater model synchronously.
+                                    var addr = card.cardAddr;
+                                    var top = card.cardToplevel;
+                                    DockState.clearPeek();
+                                    DockState.closeWindow(addr, top);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -409,7 +475,7 @@ PanelWindow {
                 }
 
                 Column {
-                    anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 14; rightMargin: 14 }
+                    anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 14; rightMargin: 42 }
                     spacing: 4
 
                     Text {
@@ -443,6 +509,51 @@ PanelWindow {
                         DockState.clearPreview();
                         if (targetApp)
                             DockState.activateApp(targetApp);
+                    }
+                }
+
+                // Top-right close ("×") button for windows on another workspace
+                Rectangle {
+                    id: otherCloseBtn
+                    z: 2
+                    anchors { top: parent.top; right: parent.right; topMargin: 8; rightMargin: 8 }
+                    width: 22
+                    height: 22
+                    radius: Theme.radiusSmall
+                    color: otherCloseArea.pressed
+                           ? Qt.darker(Theme.danger, 1.15)
+                           : (otherCloseHover.hovered ? Theme.danger : Theme.overlay14)
+                    border.width: 1
+                    border.color: otherCloseHover.hovered ? Theme.danger : Theme.borderInner
+
+                    Behavior on color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
+                    Behavior on border.color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
+
+                    HoverHandler { id: otherCloseHover }
+
+                    TintedIcon {
+                        anchors.centerIn: parent
+                        width: 10
+                        height: 10
+                        tint: otherCloseHover.hovered ? Theme.white : Theme.textPrimary
+                        opacity: otherCloseHover.hovered ? 1.0 : 0.85
+                        source: Theme.themedIcon("window-close-symbolic",
+                                "/usr/share/icons/Adwaita/symbolic/ui/window-close-symbolic.svg")
+                    }
+
+                    MouseArea {
+                        id: otherCloseArea
+                        anchors.fill: parent
+                        anchors.margins: -3
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: function (mouse) {
+                            mouse.accepted = true;
+                            var targetApp = DockState.previewApp;
+                            var targetWs = DockState.previewOtherWs;
+                            DockState.clearPeek();
+                            if (targetApp && targetWs > 0)
+                                DockState.closeAppOnWorkspace(targetApp, targetWs);
+                        }
                     }
                 }
             }

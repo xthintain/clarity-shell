@@ -1248,6 +1248,7 @@ Item {
     property string previewSuppressedKey: ""
     property bool previewCardHovered: false
     property var previewWindows: []
+    property var previewWindowClients: []
     // Minimized clients of `previewApp` on the active workspace so hovering a
     // minimized app still reveals a restore card.
     property var previewMinimized: []
@@ -1393,18 +1394,23 @@ Item {
         var pairs = root.toplevelsForClients(curClients, appToplevels);
         var topByAddr = {};
         var activeWins = [];
+        var activeClients = [];
         for (var p = 0; p < pairs.length; p++) {
             var pair = pairs[p];
             if (!pair || !pair.client || !pair.toplevel)
                 continue;
             if (pair.client.address)
                 topByAddr[pair.client.address] = pair.toplevel;
-            if (!pair.client.minimized)
+            if (!pair.client.minimized) {
                 activeWins.push(pair.toplevel);
+                activeClients.push(pair.client);
+            }
         }
 
-        if (activeWins.length === 0 && (curWs <= 0 || !root._clientsLoaded))
+        if (activeWins.length === 0 && (curWs <= 0 || !root._clientsLoaded)) {
             activeWins = appToplevels;
+            activeClients = [];
+        }
 
         var curMin = [];
         for (var m = 0; m < curClients.length; m++) {
@@ -1429,10 +1435,10 @@ Item {
         }
 
         if (activeWins.length > 0 || curMin.length > 0)
-            return { wins: activeWins, minimized: curMin, otherWs: 0, otherCount: 0 };
+            return { wins: activeWins, winClients: activeClients, minimized: curMin, otherWs: 0, otherCount: 0 };
 
         otherWs = firstVisibleWs > 0 ? firstVisibleWs : firstMinWs;
-        return { wins: [], minimized: [], otherWs: otherWs, otherCount: otherCount };
+        return { wins: [], winClients: [], minimized: [], otherWs: otherWs, otherCount: otherCount };
     }
 
     function requestPreview(keyOrName, center) {
@@ -1456,6 +1462,7 @@ Item {
         root.previewName = String(app.name || "");
         root.previewApp = app;
         root.previewWindows = data.wins;
+        root.previewWindowClients = data.winClients;
         root.previewMinimized = data.minimized;
         root.previewOtherWs = data.otherWs;
         root.previewOtherCount = data.otherCount;
@@ -1478,6 +1485,7 @@ Item {
         }
         root.previewApp = app;
         root.previewWindows = data.wins;
+        root.previewWindowClients = data.winClients;
         root.previewMinimized = data.minimized;
         root.previewOtherWs = data.otherWs;
         root.previewOtherCount = data.otherCount;
@@ -1599,6 +1607,7 @@ Item {
         root.previewName = "";
         root.previewApp = null;
         root.previewWindows = [];
+        root.previewWindowClients = [];
         root.previewMinimized = [];
         root.previewOtherWs = 0;
         root.previewOtherCount = 0;
@@ -1749,6 +1758,37 @@ Item {
                     minimizedSeq: Number(c.minimizedSeq || 0)
                 });
             }
+        }
+        root._allClientsJson = JSON.stringify(nextAll);
+        root.allClients = nextAll;
+
+        var kept = [];
+        var keptAddrs = {};
+        for (var k = 0; k < root.minimizedClients.length; k++) {
+            var mc = root.minimizedClients[k];
+            if (mc && !addrSet[mc.address]) {
+                kept.push(mc);
+                var na = root._normalizedAddress(mc.address);
+                if (na !== "")
+                    keptAddrs[na] = true;
+            }
+        }
+        root._minimizedJson = JSON.stringify(kept);
+        root.minimizedClients = kept;
+        root._minimizedAddrs = keptAddrs;
+    }
+
+    function _optimisticMarkClosed(addrs) {
+        root._mutationSeq = root._mutationSeq + 1;
+        var addrSet = {};
+        for (var i = 0; i < addrs.length; i++)
+            addrSet[addrs[i]] = true;
+
+        var nextAll = [];
+        for (var j = 0; j < root.allClients.length; j++) {
+            var c = root.allClients[j];
+            if (c && !addrSet[c.address])
+                nextAll.push(c);
         }
         root._allClientsJson = JSON.stringify(nextAll);
         root.allClients = nextAll;
@@ -2103,6 +2143,74 @@ Item {
         return true;
     }
 
+    // Close a single window directly (works for both active and minimized windows
+    // without restoring/focusing it first). Falls back to Wayland toplevel.close()
+    // if no compositor address is available yet.
+    function closeWindow(addr, toplevel) {
+        var resolved = String(addr || "").trim();
+        if (!root._isValidAddress(resolved) && toplevel) {
+            var pairs = root.toplevelsForClients(root.allClients, [toplevel]);
+            if (pairs.length > 0 && pairs[0].client && root._isValidAddress(pairs[0].client.address))
+                resolved = pairs[0].client.address;
+        }
+        root.clearPeek();
+        if (root._isValidAddress(resolved)) {
+            if (root._clarityWmAvailable) {
+                root._enqueueHypr(["hyprctl", "clarity", "close", resolved]);
+            } else {
+                root._enqueueHypr(["hyprctl", "dispatch",
+                    "hl.dsp.window.close({window = \"address:" + resolved + "\"})"]);
+            }
+            root._optimisticMarkClosed([resolved]);
+            minRefreshTimer.restart();
+            settledRefreshTimer.restart();
+            return true;
+        }
+        if (toplevel && typeof toplevel.close === "function") {
+            try {
+                toplevel.close();
+                minRefreshTimer.restart();
+                settledRefreshTimer.restart();
+                return true;
+            } catch (e) {
+            }
+        }
+        return false;
+    }
+
+    // Close all windows of `app` residing on workspace `wsId` (used by the
+    // other-workspace preview card's close button).
+    function closeAppOnWorkspace(app, wsId) {
+        if (!app || !wsId || wsId <= 0)
+            return false;
+        var addrs = [];
+        for (var i = 0; i < root.allClients.length; i++) {
+            var c = root.allClients[i];
+            if (!c || !root._matches(c.class, app) || !root._isValidAddress(c.address))
+                continue;
+            var cWs = c.minimized ? (c.origWs > 0 ? c.origWs : c.workspaceId) : c.workspaceId;
+            if (cWs === wsId)
+                addrs.push(c.address);
+        }
+        if (addrs.length === 0)
+            return false;
+        root.clearPeek();
+        if (root._clarityWmAvailable) {
+            root._enqueueHypr(["hyprctl", "clarity", "close", addrs.join(",")]);
+        } else {
+            var lines = [];
+            for (var j = 0; j < addrs.length; j++) {
+                lines.push("hyprctl dispatch \"hl.dsp.window.close({window = \\\"address:"
+                    + addrs[j] + "\\\"})\" >/dev/null");
+            }
+            root._enqueueHypr(["sh", "-c", lines.join("; ")]);
+        }
+        root._optimisticMarkClosed(addrs);
+        minRefreshTimer.restart();
+        settledRefreshTimer.restart();
+        return true;
+    }
+
     // Closes every window of the app across all workspaces using validated
     // addresses, then safely cleans up a leftover tray/daemon process if the
     // binary basename is safe.
@@ -2119,13 +2227,19 @@ Item {
             addrs.push(c.address);
         }
         if (addrs.length > 0) {
-            var lines = [];
-            for (var j = 0; j < addrs.length; j++) {
-                lines.push("hyprctl dispatch \"hl.dsp.window.close({window = \\\"address:"
-                    + addrs[j] + "\\\"})\" >/dev/null");
+            if (root._clarityWmAvailable) {
+                root._enqueueHypr(["hyprctl", "clarity", "close", addrs.join(",")]);
+            } else {
+                var lines = [];
+                for (var j = 0; j < addrs.length; j++) {
+                    lines.push("hyprctl dispatch \"hl.dsp.window.close({window = \\\"address:"
+                        + addrs[j] + "\\\"})\" >/dev/null");
+                }
+                root._enqueueHypr(["sh", "-c", lines.join("; ")]);
             }
-            root._mutationSeq = root._mutationSeq + 1;
-            root._enqueueHypr(["sh", "-c", lines.join("; ")]);
+            root._optimisticMarkClosed(addrs);
+            minRefreshTimer.restart();
+            settledRefreshTimer.restart();
         }
 
         // Process cleanup for apps that keep a tray/daemon instance alive after

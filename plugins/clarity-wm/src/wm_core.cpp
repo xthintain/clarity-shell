@@ -439,6 +439,13 @@ namespace Clarity::WM {
         return true;
     }
 
+    bool closeWindow(PHLWINDOW win) {
+        if (!Compat::validMappedWindow(win))
+            return false;
+        win->sendClose();
+        return true;
+    }
+
     SClarityWindowEntry* ensureEntry(PHLWINDOW win) {
         if (!Compat::validWindow(win))
             return nullptr;
