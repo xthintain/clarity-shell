@@ -76,36 +76,49 @@ impl Shared {
 
     pub(crate) fn with_control<R>(&self, f: impl FnOnce(&mut GathererControl) -> R) -> R {
         let (lock, _) = &*self.control;
-        let mut guard = lock.lock().unwrap();
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         f(&mut guard)
     }
 
     pub(crate) fn wake(&self) {
         let (lock, cv) = &*self.control;
-        let mut guard = lock.lock().unwrap();
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         guard.wake_pending = true;
         cv.notify_all();
     }
 
     pub(crate) fn stop_and_wake(&self) {
         let (lock, cv) = &*self.control;
-        let mut guard = lock.lock().unwrap();
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         guard.stop = true;
         guard.wake_pending = true;
         cv.notify_all();
     }
 
+    /// Clear any pending wake request before taking a sample so an in-flight
+    /// wake cannot cause an immediate 0ms back-to-back sample that zeroes
+    /// rate deltas.
+    pub(crate) fn clear_wake_pending(&self) {
+        self.with_control(|g| g.wake_pending = false);
+    }
+
     pub(crate) fn last_procs_at(&self) -> f64 {
-        *self.last_procs_sample_at.lock().unwrap()
+        *self
+            .last_procs_sample_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     pub(crate) fn set_last_procs_at(&self, at: f64) {
-        *self.last_procs_sample_at.lock().unwrap() = at;
+        *self
+            .last_procs_sample_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = at;
     }
 
     fn step_decision(&self) -> Decision {
         let (lock, _) = &*self.control;
-        let mut g = lock.lock().unwrap();
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
         if g.stop {
             return Decision::Stop;
         }
@@ -133,7 +146,7 @@ impl Shared {
     fn wait_stop_timeout(&self, duration: Duration) -> bool {
         let (lock, cv) = &*self.control;
         let deadline = Instant::now() + duration;
-        let mut g = lock.lock().unwrap();
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if g.stop {
                 return true;
@@ -142,7 +155,9 @@ impl Shared {
             if now >= deadline {
                 return false;
             }
-            let (next, _) = cv.wait_timeout(g, deadline - now).unwrap();
+            let (next, _) = cv
+                .wait_timeout(g, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
             g = next;
         }
     }
@@ -150,7 +165,7 @@ impl Shared {
     /// Mirrors Python `wake_ev.wait()` followed by `wake_ev.clear()`.
     fn wait_wake_blocking(&self) -> bool {
         let (lock, cv) = &*self.control;
-        let mut g = lock.lock().unwrap();
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if g.stop {
                 return true;
@@ -159,7 +174,7 @@ impl Shared {
                 g.wake_pending = false;
                 return false;
             }
-            g = cv.wait(g).unwrap();
+            g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
         }
     }
 
@@ -167,7 +182,7 @@ impl Shared {
     fn wait_wake_timeout(&self, duration: Duration) -> bool {
         let (lock, cv) = &*self.control;
         let deadline = Instant::now() + duration;
-        let mut g = lock.lock().unwrap();
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if g.stop {
                 g.wake_pending = false;
@@ -181,7 +196,9 @@ impl Shared {
             if now >= deadline {
                 return false;
             }
-            let (next, _) = cv.wait_timeout(g, deadline - now).unwrap();
+            let (next, _) = cv
+                .wait_timeout(g, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
             g = next;
         }
     }
@@ -226,7 +243,7 @@ fn post_snapshot(
     send_weak: &glib::SendWeakRef<MonitorWindow>,
 ) {
     let should_schedule = {
-        let mut inner = slot.inner.lock().unwrap();
+        let mut inner = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.pending = Some(snap);
         if !inner.ui_scheduled && !shared.closed.load(Ordering::SeqCst) {
             inner.ui_scheduled = true;
@@ -241,7 +258,7 @@ fn post_snapshot(
         let send_weak_cb = send_weak.clone();
         glib::MainContext::default().invoke(move || {
             let snap_opt = {
-                let mut inner = slot_cb.inner.lock().unwrap();
+                let mut inner = slot_cb.inner.lock().unwrap_or_else(|e| e.into_inner());
                 let snap = inner.pending.take();
                 inner.ui_scheduled = false;
                 snap
@@ -268,6 +285,9 @@ fn gatherer_loop(
 ) {
     let mut collector = SystemCollector::new();
     let initial_tree = shared.with_control(|g| g.tree_mode);
+    // Sample #1 must also consume any wake queued during startup so it does
+    // not trigger an immediate back-to-back sample with ~0ms dt.
+    shared.clear_wake_pending();
     let _ = collector.sample(true, false, initial_tree);
     shared.set_last_procs_at(monotonic_now());
     if shared.wait_stop_timeout(Duration::from_millis(220)) {
@@ -294,6 +314,10 @@ fn gatherer_loop(
                 if want_procs {
                     shared.set_last_procs_at(monotonic_now());
                 }
+                // Clear any wake queued while waiting/starting this sample;
+                // otherwise wait_wake_timeout below returns immediately and
+                // the next sample has ~0ms dt, zeroing CPU/IO/net deltas.
+                shared.clear_wake_pending();
                 let sample_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     collector.sample(want_procs, want_perf, tree_mode)
                 }));
@@ -376,6 +400,16 @@ pub(crate) fn set_lbl_text(label: &gtk4::Label, text: &str) {
     if label.label().as_str() != text {
         label.set_text(text);
     }
+}
+
+/// `gtk4::SearchEntry` delegates focus to its internal text child, so
+/// `has_focus()` is false while the user is typing. Check the focused child
+/// and the FOCUS_WITHIN state flag instead.
+fn search_entry_focused(entry: &gtk4::SearchEntry) -> bool {
+    entry.focus_child().is_some()
+        || entry
+            .state_flags()
+            .contains(gtk4::StateFlags::FOCUS_WITHIN)
 }
 
 fn push_hist(hist: &RefCell<Vec<f64>>, value: f64) {
@@ -806,7 +840,7 @@ impl WindowState {
             }
             if keyval == gdk::Key::Delete
                 && st.active_tab.get() == MonitorTab::Procs
-                && !st.procs.search_entry.has_focus()
+                && !search_entry_focused(&st.procs.search_entry)
                 && st.selected_pid.get().is_some()
             {
                 st.send_signal_single(libc::SIGTERM);
@@ -814,7 +848,7 @@ impl WindowState {
             }
             if st.active_tab.get() == MonitorTab::Procs
                 && st.tree_mode.get()
-                && !st.procs.search_entry.has_focus()
+                && !search_entry_focused(&st.procs.search_entry)
             {
                 if let Some(sel_pid) = st.selected_pid.get() {
                     if keyval == gdk::Key::Right {
@@ -853,7 +887,7 @@ impl WindowState {
                     }
                 }
             }
-            if keyval == gdk::Key::Escape && st.procs.search_entry.has_focus() {
+            if keyval == gdk::Key::Escape && search_entry_focused(&st.procs.search_entry) {
                 st.procs.search_entry.set_text("");
                 st.procs.proc_list.grab_focus();
                 return glib::Propagation::Stop;
@@ -1067,5 +1101,51 @@ impl WindowState {
                 self.rebuild_proc_list();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_wake_pending_resets_flag_before_sampling() {
+        let shared = Shared::new();
+        shared.with_control(|g| {
+            g.visible = true;
+            g.wake_pending = true;
+        });
+        assert!(shared.with_control(|g| g.wake_pending));
+        shared.clear_wake_pending();
+        assert!(!shared.with_control(|g| g.wake_pending));
+        // Clearing a wake must not disturb other control flags.
+        assert!(shared.with_control(|g| g.visible));
+    }
+
+    #[test]
+    fn control_and_slot_mutexes_recover_from_poison() {
+        let shared = Shared::new();
+        let control = shared.control.clone();
+        let _ = std::thread::spawn(move || {
+            let (lock, _) = &*control;
+            let _guard = lock.lock().unwrap();
+            panic!("poison control mutex intentionally");
+        })
+        .join();
+        shared.clear_wake_pending();
+        shared.with_control(|g| g.interval_ms = 1234);
+        assert_eq!(shared.with_control(|g| g.interval_ms), 1234);
+        assert!(!shared.last_procs_at().is_nan());
+
+        let slot = Arc::new(SnapshotSlot::new());
+        let slot_poison = slot.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = slot_poison.inner.lock().unwrap();
+            panic!("poison snapshot slot intentionally");
+        })
+        .join();
+        let guard = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(guard.pending.is_none());
+        assert!(!guard.ui_scheduled);
     }
 }

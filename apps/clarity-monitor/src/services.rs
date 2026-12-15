@@ -189,7 +189,7 @@ impl WindowState {
                         };
                         let res = run_cmd_timeout(&cmd, 3000, None);
                         if !res.success() {
-                            break;
+                            continue;
                         }
                         parse_svc_rows(&res.stdout, is_user, &mut rows);
                     }

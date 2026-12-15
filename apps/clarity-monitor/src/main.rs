@@ -39,6 +39,20 @@ fn main() -> glib::ExitCode {
                 win.present();
             } else {
                 let win = window::MonitorWindow::new(app);
+                let slot_close = slot.clone();
+                let weak_win = win.downgrade();
+                win.window().connect_close_request(move |_| {
+                    if let Some(closed_win) = weak_win.upgrade() {
+                        let mut guard = slot_close.borrow_mut();
+                        if guard
+                            .as_ref()
+                            .is_some_and(|current| current == &closed_win)
+                        {
+                            *guard = None;
+                        }
+                    }
+                    glib::Propagation::Proceed
+                });
                 win.present();
                 *slot.borrow_mut() = Some(win);
             }

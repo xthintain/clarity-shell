@@ -129,7 +129,7 @@ struct RowWidgets {
     role_lbl: gtk4::Label,
     cnt_lbl: gtk4::Label,
     bound_pid: Rc<Cell<Option<i32>>>,
-    bound_handler: RefCell<Option<glib::SignalHandlerId>>,
+    bound_handler: RefCell<Option<(glib::WeakRef<ProcRow>, glib::SignalHandlerId)>>,
     cache: RefCell<RowCache>,
 }
 
@@ -563,19 +563,22 @@ fn on_proc_bind(list_item: &gtk4::ListItem) {
     let Some(widgets) = row_widgets(list_item) else {
         return;
     };
-    if let Some(prev) = widgets.bound_handler.borrow_mut().take() {
-        item.disconnect(prev);
+    if let Some((prev_row, prev_handler)) = widgets.bound_handler.borrow_mut().take() {
+        if let Some(prev_row) = prev_row.upgrade() {
+            prev_row.disconnect(prev_handler);
+        }
     }
     render_row_widgets(&widgets, &item);
     let widgets_cb = widgets.clone();
     let item_weak = item.downgrade();
+    let item_weak_cb = item_weak.clone();
     let handler = item.connect_local("changed", false, move |_values| {
-        if let Some(item) = item_weak.upgrade() {
+        if let Some(item) = item_weak_cb.upgrade() {
             render_row_widgets(&widgets_cb, &item);
         }
         None
     });
-    *widgets.bound_handler.borrow_mut() = Some(handler);
+    *widgets.bound_handler.borrow_mut() = Some((item_weak, handler));
 }
 
 fn on_proc_unbind(list_item: &gtk4::ListItem) {
@@ -583,11 +586,8 @@ fn on_proc_unbind(list_item: &gtk4::ListItem) {
         return;
     };
     let handler = widgets.bound_handler.borrow_mut().take();
-    if let Some(handler) = handler {
-        if let Some(item) = list_item
-            .item()
-            .and_then(|obj| obj.downcast::<ProcRow>().ok())
-        {
+    if let Some((prev_row, handler)) = handler {
+        if let Some(item) = prev_row.upgrade() {
             item.disconnect(handler);
         }
     }
@@ -1157,6 +1157,13 @@ impl WindowState {
             if self.procs.proc_sel.selected() != idx as u32 {
                 self.procs.proc_sel.set_selected(idx as u32);
             }
+        } else if self.procs.proc_sel.selected() != gtk4::INVALID_LIST_POSITION {
+            // The previously selected PID exited or was filtered out: clear
+            // the selection so the stale row index never highlights another
+            // process.
+            self.procs
+                .proc_sel
+                .set_selected(gtk4::INVALID_LIST_POSITION);
         }
         self.refresh_selection_footer();
     }

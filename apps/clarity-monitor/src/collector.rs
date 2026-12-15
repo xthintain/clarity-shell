@@ -128,6 +128,16 @@ pub struct Snapshot {
     pub thread_count: i64,
 }
 
+/// Kernel threads expose an empty `/proc/<pid>/cmdline`; use the bracketed
+/// `comm` form for display and caching so the first sample matches later ones.
+fn effective_cmdline(comm: &str, cmd: &str) -> String {
+    if cmd.is_empty() {
+        format!("[{comm}]")
+    } else {
+        cmd.to_string()
+    }
+}
+
 /// Derive a concise human-readable role tag for multi-process children.
 pub fn infer_proc_role(comm: &str, cmdline: &str) -> String {
     if cmdline.is_empty() {
@@ -286,11 +296,7 @@ pub fn parse_meminfo(text: &str) -> MemInfo {
         let parts: Vec<&str> = line.split_whitespace().collect();
         if parts.len() >= 2 {
             let raw = parts[0];
-            let k = if raw.is_empty() {
-                ""
-            } else {
-                &raw[..raw.len() - 1]
-            };
+            let k = raw.strip_suffix(':').unwrap_or(raw);
             if matches!(
                 k,
                 "MemTotal"
@@ -788,21 +794,17 @@ impl SystemCollector {
                         .collect();
                     let cmd = String::from_utf8_lossy(&spaced).trim().to_string();
                     let inferred = infer_proc_role(&comm, &cmd);
-                    let cached_cmd = if cmd.is_empty() {
-                        format!("[{comm}]")
-                    } else {
-                        cmd.clone()
-                    };
+                    let cached_cmd = effective_cmdline(&comm, &cmd);
                     self.proc_meta_cache.insert(
                         key.clone(),
                         ProcMeta {
                             uid,
                             user: user.clone(),
-                            cmdline: cached_cmd,
+                            cmdline: cached_cmd.clone(),
                             role: inferred.clone(),
                         },
                     );
-                    cmdline = cmd;
+                    cmdline = cached_cmd;
                     role = inferred;
                 }
             }
@@ -1153,6 +1155,32 @@ SwapFree:        1500000 kB
         assert_eq!(empty.total, 1.0);
         assert_eq!(empty.used, 1.0);
         assert_eq!(empty.swap_pct, 0.0);
+    }
+
+    #[test]
+    fn parse_meminfo_handles_non_colon_and_utf8_tokens() {
+        let text = "\
+中文 123 kB
+中 456 kB
+MemTotal: 8000000 kB
+MemFree: 2000000 kB
+MemAvailable 3000000 kB
+";
+        let m = parse_meminfo(text);
+        assert_eq!(m.total, 8_000_000.0 * 1024.0);
+        // A non-colon known key is accepted via strip_suffix fallback.
+        assert_eq!(m.avail, 3_000_000.0 * 1024.0);
+        assert_eq!(m.used, 5_000_000.0 * 1024.0);
+    }
+
+    #[test]
+    fn kernel_thread_first_sample_uses_bracketed_comm() {
+        assert_eq!(effective_cmdline("kworker/0:0", ""), "[kworker/0:0]");
+        assert_eq!(effective_cmdline("kthreadd", ""), "[kthreadd]");
+        assert_eq!(
+            effective_cmdline("bash", "/usr/bin/bash -l"),
+            "/usr/bin/bash -l"
+        );
     }
 
     #[test]
