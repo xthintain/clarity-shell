@@ -10,3 +10,8 @@
 # editor/OS noise
 .DS_Store
 __pycache__/
+
+# Rust build outputs and task run artifacts
+apps/target/
+target/
+docx/runs/

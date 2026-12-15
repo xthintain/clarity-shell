@@ -21,6 +21,8 @@ jobs:
       - name: Install toolchain & Hyprland 0.57+ headers
         run: |
           dnf -y install dnf5-plugins git make gcc-c++ pkgconf-pkg-config \
+            cargo rustc gtk4-devel libadwaita-devel vte291-gtk4-devel \
+            cairo-devel glib2-devel gdk-pixbuf2-devel \
             lua shellcheck jq pixman-devel libdrm-devel pango-devel cairo-devel \
             libinput-devel systemd-devel wayland-devel libxkbcommon-devel \
             libxcb-devel xcb-util-errors-devel
@@ -32,6 +34,11 @@ jobs:
           make -C plugins/clarity-wm clean
           make -C plugins/clarity-wm all -j"$(nproc)"
           ls -lh plugins/clarity-wm/clarity-wm.so
+
+      - name: Rust workspace check & tests
+        run: |
+          cargo check --manifest-path apps/Cargo.toml --workspace --locked
+          cargo test --manifest-path apps/Cargo.toml --workspace --locked
 
       - name: Syntax, shellcheck, and installer unit tests
         run: |

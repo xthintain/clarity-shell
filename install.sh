@@ -422,8 +422,8 @@ check_environment() {
         || warn "systemctl not found; service setup may fail."
 
     free_home="$(df -Pk "$HOME" 2>/dev/null | awk 'NR==2 {print $4}' || true)"
-    if [[ "$free_home" =~ ^[0-9]+$ ]] && (( free_home < 1048576 )); then
-        warn "Only $((free_home / 1024)) MiB free under $HOME; the plugin build may need more."
+    if [[ "$free_home" =~ ^[0-9]+$ ]] && (( free_home < 2097152 )); then
+        warn "Only $((free_home / 1024)) MiB free under $HOME; the Rust apps and plugin build may need at least 2 GiB."
     fi
     if [[ "$SKIP_DEPS" != "true" ]]; then
         free_var="$(df -Pk /var/cache 2>/dev/null | awk 'NR==2 {print $4}' || true)"
@@ -455,7 +455,7 @@ arch_packages() {
         fcitx5 fcitx5-configtool
         inter-font ttf-jetbrains-mono-nerd noto-fonts-cjk
         pam
-        cmake ninja meson cpio pkgconf git gcc make
+        cmake ninja meson cpio pkgconf git gcc make rust
         pixman libdrm pango libinput systemd-libs wayland libxkbcommon
         xdg-desktop-portal-hyprland xdg-utils
     )
@@ -467,7 +467,8 @@ fedora_packages() {
     local pkgs=(
         hyprland hyprland-devel hyprpaper hyprlock hyprsunset hyprland-guiutils
         quickshell
-        kitty Thunar gtk4 libadwaita vte291-gtk4 python3-gobject python3-cairo
+        kitty Thunar gtk4 libadwaita vte291-gtk4 python3 python3-gobject python3-cairo
+        cargo rustc gtk4-devel libadwaita-devel vte291-gtk4-devel cairo-devel glib2-devel gdk-pixbuf2-devel
         grim wl-clipboard cliphist ImageMagick libnotify
         jq brightnessctl playerctl curl dbus-tools
         pipewire pipewire-pulseaudio wireplumber
@@ -999,10 +1000,13 @@ configure_terminal_shell() {
 }
 
 deploy_clarity_term() {
-    local bin_src="$SCRIPT_DIR/apps/clarity-term/clarity-term"
+    local bin_src="$SCRIPT_DIR/apps/target/release/clarity-term"
     local desk_src="$SCRIPT_DIR/apps/clarity-term/io.clarity.Terminal.desktop"
     local icon_src="$SCRIPT_DIR/apps/clarity-term/io.clarity.Terminal.svg"
-    [[ -f "$bin_src" ]] || return
+    if [[ "$DRY_RUN" != "true" && ! -f "$bin_src" ]]; then
+        warn "Missing compiled binary $bin_src; run cargo build --release --locked."
+        return
+    fi
     log "Installing Clarity Terminal to $HOME/.local/bin/clarity-term"
     run mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications" "$HOME/.local/share/icons/hicolor/scalable/apps"
     run install -Dm755 "$bin_src" "$HOME/.local/bin/clarity-term"
@@ -1019,10 +1023,13 @@ deploy_clarity_term() {
 }
 
 deploy_clarity_monitor() {
-    local bin_src="$SCRIPT_DIR/apps/clarity-monitor/clarity-monitor"
+    local bin_src="$SCRIPT_DIR/apps/target/release/clarity-monitor"
     local desk_src="$SCRIPT_DIR/apps/clarity-monitor/io.clarity.Monitor.desktop"
     local icon_src="$SCRIPT_DIR/apps/clarity-monitor/io.clarity.Monitor.svg"
-    [[ -f "$bin_src" ]] || return
+    if [[ "$DRY_RUN" != "true" && ! -f "$bin_src" ]]; then
+        warn "Missing compiled binary $bin_src; run cargo build --release --locked."
+        return
+    fi
     log "Installing Clarity Monitor to $HOME/.local/bin/clarity-monitor"
     run mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications" "$HOME/.local/share/icons/hicolor/scalable/apps"
     run install -Dm755 "$bin_src" "$HOME/.local/bin/clarity-monitor"
@@ -1038,12 +1045,15 @@ deploy_clarity_monitor() {
 }
 
 deploy_clarity_files() {
-    local bin_src="$SCRIPT_DIR/apps/clarity-files/clarity-files"
+    local bin_src="$SCRIPT_DIR/apps/target/release/clarity-files"
     local desk_src="$SCRIPT_DIR/apps/clarity-files/io.clarity.Files.desktop"
     local icon_src="$SCRIPT_DIR/apps/clarity-files/io.clarity.Files.svg"
     local bin_dst="$HOME/.local/bin/clarity-files"
     local desk_dst="$HOME/.local/share/applications/io.clarity.Files.desktop"
-    [[ -f "$bin_src" ]] || return
+    if [[ "$DRY_RUN" != "true" && ! -f "$bin_src" ]]; then
+        warn "Missing compiled binary $bin_src; run cargo build --release --locked."
+        return
+    fi
     log "Installing Clarity Files to $bin_dst"
     run mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications" \
         "$HOME/.local/share/icons/hicolor/scalable/apps"
@@ -1187,10 +1197,13 @@ EOF
 }
 
 deploy_clarity_network() {
-    local bin_src="$SCRIPT_DIR/apps/clarity-network/clarity-network"
+    local bin_src="$SCRIPT_DIR/apps/target/release/clarity-network"
     local desk_src="$SCRIPT_DIR/apps/clarity-network/io.clarity.Network.desktop"
     local icon_src="$SCRIPT_DIR/apps/clarity-network/io.clarity.Network.svg"
-    [[ -f "$bin_src" ]] || return
+    if [[ "$DRY_RUN" != "true" && ! -f "$bin_src" ]]; then
+        warn "Missing compiled binary $bin_src; run cargo build --release --locked."
+        return
+    fi
     log "Installing Clarity Network to $HOME/.local/bin/clarity-network"
     run mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications" \
         "$HOME/.local/share/icons/hicolor/scalable/apps"
@@ -1221,12 +1234,15 @@ deploy_desktop_helper() {
 }
 
 deploy_clarity_settings() {
-    local bin_src="$SCRIPT_DIR/apps/clarity-settings/clarity-settings"
+    local bin_src="$SCRIPT_DIR/apps/target/release/clarity-settings"
     local desk_src="$SCRIPT_DIR/apps/clarity-settings/io.clarity.Settings.desktop"
     local icon_src="$SCRIPT_DIR/apps/clarity-settings/io.clarity.Settings.svg"
     local bin_dst="$HOME/.local/bin/clarity-settings"
     local desk_dst="$HOME/.local/share/applications/io.clarity.Settings.desktop"
-    [[ -f "$bin_src" ]] || return
+    if [[ "$DRY_RUN" != "true" && ! -f "$bin_src" ]]; then
+        warn "Missing compiled binary $bin_src; run cargo build --release --locked."
+        return
+    fi
     log "Installing Clarity Settings to $bin_dst"
     run mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications" \
         "$HOME/.local/share/icons/hicolor/scalable/apps"
@@ -2169,7 +2185,21 @@ step_check_versions() {
     check_qml_modules
 }
 
+build_clarity_apps() {
+    export PATH="$HOME/.cargo/bin:$PATH"
+    local manifest="$SCRIPT_DIR/apps/Cargo.toml"
+    if [[ "$DRY_RUN" == "true" ]]; then
+        printf '  [dry-run] cargo build --manifest-path %s --release --locked\n' "$manifest"
+        return 0
+    fi
+    command -v cargo >/dev/null 2>&1 \
+        || die "cargo not found; install Rust or add \$HOME/.cargo/bin to PATH."
+    log "Building Clarity native Rust applications (release, locked)."
+    cargo build --manifest-path "$manifest" --release --locked
+}
+
 step_deploy_apps() {
+    build_clarity_apps
     deploy_clarity_term
     deploy_clarity_monitor
     deploy_clarity_files

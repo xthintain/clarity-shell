@@ -69,11 +69,51 @@ echo "4. Syntax"
 if bash -n "$ROOT/install.sh"; then pass "install.sh (bash -n)"; else fail "install.sh syntax"; fi
 if bash -n "$ROOT/scripts/clarity-wm-ensure.sh"; then pass "clarity-wm-ensure.sh (bash -n)"; else fail "clarity-wm-ensure.sh syntax"; fi
 if sh -n "$ROOT/hypr/scripts/touchpad-toggle.sh"; then pass "touchpad-toggle.sh (sh -n)"; else fail "touchpad-toggle.sh syntax"; fi
-if python3 -m py_compile "$ROOT/apps/clarity-term/clarity-term" 2>/dev/null; then pass "clarity-term (python3 py_compile)"; else fail "clarity-term syntax"; fi
-if python3 -m py_compile "$ROOT/apps/clarity-monitor/clarity-monitor" 2>/dev/null; then pass "clarity-monitor (python3 py_compile)"; else fail "clarity-monitor syntax"; fi
-if python3 -m py_compile "$ROOT/apps/clarity-files/clarity-files" 2>/dev/null; then pass "clarity-files (python3 py_compile)"; else fail "clarity-files syntax"; fi
-if python3 -m py_compile "$ROOT/apps/clarity-network/clarity-network" 2>/dev/null; then pass "clarity-network (python3 py_compile)"; else fail "clarity-network syntax"; fi
-if python3 -m py_compile "$ROOT/apps/clarity-settings/clarity-settings" 2>/dev/null; then pass "clarity-settings (python3 py_compile)"; else fail "clarity-settings syntax"; fi
+if [[ -f "$ROOT/apps/Cargo.toml" && -f "$ROOT/apps/Cargo.lock" ]]; then
+    pass "Rust workspace manifest & lockfile present"
+else
+    fail "missing apps/Cargo.toml or apps/Cargo.lock"
+fi
+legacy_py_scripts=()
+for app in clarity-term clarity-files clarity-network clarity-monitor clarity-settings; do
+    if [[ -e "$ROOT/apps/$app/$app" ]]; then
+        legacy_py_scripts+=("apps/$app/$app")
+    fi
+    if [[ -d "$ROOT/apps/$app/__pycache__" ]]; then
+        legacy_py_scripts+=("apps/$app/__pycache__")
+    fi
+done
+if (( ${#legacy_py_scripts[@]} == 0 )); then
+    pass "no legacy Python app scripts or __pycache__ under apps/clarity-*"
+else
+    fail "legacy Python app artifacts remain: ${legacy_py_scripts[*]}"
+fi
+if command -v cargo >/dev/null 2>&1; then
+    if cargo check --manifest-path "$ROOT/apps/Cargo.toml" --workspace --locked; then
+        pass "Rust workspace cargo check --locked"
+    else
+        fail "Rust workspace cargo check --locked"
+    fi
+    if cargo test --manifest-path "$ROOT/apps/Cargo.toml" --workspace --locked; then
+        pass "Rust workspace cargo test --locked"
+    else
+        fail "Rust workspace cargo test --locked"
+    fi
+else
+    skip "cargo not installed (Rust workspace check & tests)"
+fi
+for app in clarity-term clarity-files clarity-network clarity-monitor clarity-settings; do
+    bin="$ROOT/apps/target/release/$app"
+    if [[ -f "$bin" ]]; then
+        if file -b "$bin" | grep -q 'ELF.*executable'; then
+            pass "$app release binary is an ELF executable"
+        else
+            fail "$app release binary is not an ELF executable"
+        fi
+    else
+        skip "$app release binary not built"
+    fi
+done
 if python3 -m py_compile "$ROOT/scripts/clarity-desktop-helper" 2>/dev/null; then pass "clarity-desktop-helper (python3 py_compile)"; else fail "clarity-desktop-helper syntax"; fi
 if python3 -m py_compile "$ROOT/scripts/clarity-autostart-helper" 2>/dev/null; then pass "clarity-autostart-helper (python3 py_compile)"; else fail "clarity-autostart-helper syntax"; fi
 if python3 -m py_compile "$ROOT/scripts/clarity-keybinds-helper" 2>/dev/null; then pass "clarity-keybinds-helper (python3 py_compile)"; else fail "clarity-keybinds-helper syntax"; fi

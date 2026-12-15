@@ -34,7 +34,7 @@ Clarity replaces `waybar`, `swaync`, `hypridle`, `hyprlock`, `nm-applet`, `bluem
 - **Complete Shell Overlay Suite**: Built-in Spotlight launcher, Control Center (with Dark / Light / Warm Liquid Obsidian theme switcher, audio, power profiles, Bluetooth/Wi-Fi, DND, lock & logout), Notification Center, Clipboard History, frozen-frame Region Screenshot overlay, full Settings window (including NetworkManager / iwd / PPPoE editors), hardware OSD (volume, mic, screen/keyboard brightness, power profile, rfkill, camera), and adaptive stage-scheduled Idle Policy engine.
 - **Boot Login Gate & Fast Cold-Boot**: `WlSessionLock` (`ext-session-lock-v1`) + PAM lock screen engages on frame 1 at cold boot (via `CLARITY_LOCK_ON_START=1` and a per-boot `tmpfs` marker cleared on logout) with suspend/reboot/poweroff controls; parallelized `hyprland.start`, non-activating `PowerProfiles` D-Bus detection, and `LazyLoader` popups keep cold startup under 1 second.
 - **Native Floating WM Plugin (`clarity-wm`)**: Click-to-focus Z-order raising, hide-in-place minimize (`CWindow::setHidden`), resizable geometry maximize keeping the Dock visible, Windows-style Aero Snap (keyboard step & drag-edge preview), XWayland move/resize support, built-in macOS-style titlebars for non-CSD terminals, async per-class geometry memory, and self-healing auto-rebuild across Hyprland upgrades.
-- **Native Wayland CSD Apps**: `clarity-files`, `clarity-term`, and `clarity-monitor` — all built on GTK4 + Libadwaita (`GSK_RENDERER=cairo`) with real-time 3-theme sync (`settings.json`), macOS traffic lights, and zero portal deadlock overhead.
+- **Native Wayland CSD Apps**: `clarity-term`, `clarity-files`, `clarity-network`, `clarity-monitor`, and `clarity-settings` — all standalone Rust ELF executables built on GTK4 + Libadwaita (+ VTE4 for the terminal) with `GSK_RENDERER=cairo`, real-time 3-theme sync (`settings.json`), macOS traffic lights, and zero portal deadlock overhead.
 
 ---
 
@@ -48,7 +48,8 @@ Clarity replaces `waybar`, `swaync`, `hypridle`, `hyprlock`, `nm-applet`, `bluem
 | **Hyprland** | `>= 0.57.0` | Required for native Lua configuration (`hyprland.lua`) and plugin ABI |
 | **Quickshell** | `>= 0.3.2` | Required for full Wayland/PAM/PipeWire/UPower/MPRIS/Networking/Bluetooth QML modules |
 | **Qt 6** | `>= 6.11.0` | Verified on `6.11.2` (Fedora 44) and `6.12.1` (Arch Linux) |
-| **GTK 4 / Libadwaita / VTE** | GTK `>= 4.22`, Adw `>= 1.9`, VTE `3.91` | Required for `clarity-files`, `clarity-term`, and `clarity-monitor` |
+| **GTK 4 / Libadwaita / VTE** | GTK `>= 4.22`, Adw `>= 1.9`, VTE `3.91` | Required for the five Rust native apps (`clarity-term`, `clarity-files`, `clarity-network`, `clarity-monitor`, `clarity-settings`) |
+| **Rust toolchain** | `rustc` / `cargo` `>= 1.92` (edition 2024) | Compiles the `apps/` Cargo workspace into standalone native ELF binaries (`--release --locked`) |
 
 ### Supported & Verified Distributions
 
@@ -82,7 +83,7 @@ cd clarity-shell
 2. Installs dependencies via `pacman -Syu --needed --noconfirm` (Arch) or `dnf` + `pm4rcin/Hyprland` COPR (Fedora).
 3. Enforces version floors (`Hyprland >= 0.57.0`, `Quickshell >= 0.3.2`) and verifies all required Quickshell QML modules.
 4. Backs up existing configs, moves legacy `hyprland.conf` aside, and deploys `~/.config/hypr`, `~/.config/quickshell/clarity-shell`, and GTK CSD button layout (`appmenu:minimize,maximize,close`).
-5. Installs `clarity-term`, `clarity-monitor`, and `clarity-files` (with `.desktop` entries, SVG icons, `inode/directory` default MIME binding, and user-level `org.freedesktop.FileManager1` D-Bus service).
+5. Compiles the Rust workspace once (`cargo build --release --locked`) and installs the five native ELF apps `clarity-term`, `clarity-files`, `clarity-network`, `clarity-monitor`, and `clarity-settings` (with `.desktop` entries, SVG icons, `inode/directory` default MIME binding, and user-level `org.freedesktop.FileManager1` D-Bus service).
 6. Compiles `clarity-wm.so` against installed Hyprland headers (`~/.local/lib/clarity-wm.so`) and installs automatic rebuild hooks (`systemd --user` path unit + Arch pacman hook).
 7. Enables NetworkManager, Bluetooth, UPower, `power-profiles-daemon`, PipeWire, and WirePlumber; retires conflicting legacy bars/notification daemons (`waybar`, `swaync`, `hypridle`, `dunst`, `mako`, `nm-applet`, `blueman`).
 8. Generates `hyprpaper.conf` when a wallpaper is available and reloads/restarts Clarity Shell if run inside an active Hyprland session.
@@ -113,14 +114,15 @@ cd clarity-shell
 
 ## Native Applications
 
-All three bundled apps render with GTK4 + Libadwaita on Cairo (`GSK_RENDERER=cairo`, `ADW_DISABLE_PORTAL=1`, `GDK_DEBUG=no-portals`) for lean memory (~75–145 MiB PSS), fast cold startup (~0.25s), and instant live theme synchronization with Clarity Shell's `dark` / `light` / `warm` palettes:
+All five bundled apps are standalone native ELF executables compiled from Rust (GTK4 + Libadwaita, plus VTE4 for the terminal) on Cairo (`GSK_RENDERER=cairo`, `ADW_DISABLE_PORTAL=1`, `GDK_DEBUG=no-portals`) for lean memory (~75–145 MiB PSS), fast cold startup (~0.25s), and instant live theme synchronization with Clarity Shell's `dark` / `light` / `warm` palettes. No Python interpreter is spawned to run any of the five desktop apps:
 
 | App | Binary / Desktop ID | Highlights |
 | :--- | :--- | :--- |
 | **Clarity Files** | `clarity-files` (`io.clarity.Files`) | Default system file manager (`inode/directory` + `org.freedesktop.FileManager1`), virtualized Grid/List views, async image thumbnails, resizable sidebar, Quick Access pins, LFU Recent Directories (top 5), effective user POSIX permissions (`rwx` / readable text toggle) |
 | **Clarity Terminal** | `clarity-term` (`io.clarity.Terminal`) | Multi-tab VTE 3.91 native Wayland CSD terminal, inherits `~/.config/kitty/kitty.conf`, SSH badge, macOS traffic lights, JetBrains Mono fallback chain |
-| **Clarity Monitor** | `clarity-monitor` (`io.clarity.Monitor`) | Low-overhead `/proc` + `hwmon` + NVML (ctypes) process, performance, and `systemd` services manager with tab-aware lazy sampling and minimize auto-pause |
+| **Clarity Monitor** | `clarity-monitor` (`io.clarity.Monitor`) | Low-overhead `/proc` + `hwmon` + lazy runtime `libnvidia-ml.so.1` (via `libloading`) process, performance, and `systemd` services manager with tab-aware lazy sampling and minimize auto-pause |
 | **Clarity Network** | `clarity-network` (`io.clarity.Network`) | Draggable Wayland CSD NetworkManager connection editor (replaces frameless `nm-connection-editor`): Ethernet, Wi-Fi, PPPoE, Bridge, WireGuard/OpenVPN import, IPv4/IPv6 & live link diagnostics |
+| **Clarity Settings** | `clarity-settings` (`io.clarity.Settings`) | 17-page macOS-style Settings app with 6 grouped sidebar categories, live search, `qs` IPC + atomic `settings.json` fallback, PipeWire sound/device controls, and capture-phase shortcut recorder |
 
 ---
 
@@ -181,7 +183,7 @@ Installed automatically by `install.sh`:
 | **Compositor & Headers** | `hyprland`, `hyprpm`, `hyprland-guiutils` | `hyprland`, `hyprland-devel`, `hyprland-guiutils` *(COPR)* |
 | **Desktop Shell** | `quickshell` | `quickshell` *(COPR)* |
 | **Wallpaper / Lock / Night Light** | `hyprpaper`, `hyprlock`, `hyprsunset` | `hyprpaper`, `hyprlock`, `hyprsunset` *(COPR)* |
-| **Native App Toolkit** | `gtk4`, `libadwaita`, `vte4`, `python-gobject`, `python-cairo` | `gtk4`, `libadwaita`, `vte291-gtk4`, `python3-gobject`, `python3-cairo` |
+| **Native App Toolkit (Rust)** | `rust`, `gtk4`, `libadwaita`, `vte4`, `python`, `python-gobject`, `python-cairo` | `cargo`, `rustc`, `gtk4-devel`, `libadwaita-devel`, `vte291-gtk4-devel`, `cairo-devel`, `glib2-devel`, `gdk-pixbuf2-devel`, `python3`, `python3-gobject`, `python3-cairo` |
 | **Fallback Terminal & Files** | `kitty`, `thunar` | `kitty`, `Thunar` |
 | **Screenshots & Clipboard** | `grim`, `wl-clipboard`, `cliphist`, `imagemagick`, `libnotify` | `grim`, `wl-clipboard`, `cliphist`, `ImageMagick`, `libnotify` |
 | **Audio & Media** | `pipewire`, `pipewire-pulse`, `wireplumber`, `playerctl` | `pipewire`, `pipewire-pulseaudio`, `wireplumber`, `playerctl` |
@@ -216,9 +218,12 @@ hyprctl clarity ping                     # -> clarity-wm 0.4.0-alpha
 ├── install.sh                         # Arch & Fedora one-click installer
 ├── hyprpm.toml                        # hyprpm manifest for clarity-wm
 ├── apps/
+│   ├── Cargo.toml / Cargo.lock        # Rust workspace (clarity-common + 5 native apps)
+│   ├── clarity-common/                # Shared env, theme, UI, subprocess & formatting crate
 │   ├── clarity-files/                 # Native Wayland CSD file manager (FileManager1)
 │   ├── clarity-monitor/               # Native Wayland CSD task & resource manager
 │   ├── clarity-network/               # Native Wayland CSD network connection manager
+│   ├── clarity-settings/              # Native Wayland CSD 17-page Settings app
 │   └── clarity-term/                  # Native Wayland CSD VTE terminal
 ├── plugins/clarity-wm/                # Unified C++ Hyprland WM plugin (0.4.0-alpha)
 ├── scripts/clarity-wm-ensure.sh       # Self-healing ABI check, rebuild & loader
