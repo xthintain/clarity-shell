@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
@@ -27,7 +27,7 @@ thread_local! {
 struct DialogState {
     id: u64,
     window: adw::Window,
-    parent: Rc<WindowState>,
+    parent: Weak<WindowState>,
 
     type_dd: gtk::DropDown,
     name_row: gtk::Box,
@@ -293,8 +293,10 @@ impl DialogState {
             self.show_err(&msg);
             return;
         }
-        self.parent.flash_status("已创建新网络连接", false);
-        self.parent.reload_connections();
+        if let Some(parent) = self.parent.upgrade() {
+            parent.flash_status("已创建新网络连接", false);
+            parent.reload_connections();
+        }
         self.window.close();
     }
 }
@@ -320,8 +322,12 @@ pub fn present(parent: &Rc<WindowState>, devices: Vec<DeviceSummary>) {
     close_dot.add_css_class("cn-dot-close");
     close_dot.set_valign(gtk::Align::Center);
     {
-        let win = window.clone();
-        close_dot.connect_clicked(move |_| win.close());
+        let weak_win = window.downgrade();
+        close_dot.connect_clicked(move |_| {
+            if let Some(win) = weak_win.upgrade() {
+                win.close();
+            }
+        });
     }
     hbar.append(&close_dot);
 
@@ -452,8 +458,12 @@ pub fn present(parent: &Rc<WindowState>, devices: Vec<DeviceSummary>) {
     let cancel_btn = gtk::Button::with_label("取消");
     cancel_btn.add_css_class("cn-btn");
     {
-        let win = window.clone();
-        cancel_btn.connect_clicked(move |_| win.close());
+        let weak_win = window.downgrade();
+        cancel_btn.connect_clicked(move |_| {
+            if let Some(win) = weak_win.upgrade() {
+                win.close();
+            }
+        });
     }
     foot.append(&cancel_btn);
 
@@ -469,7 +479,7 @@ pub fn present(parent: &Rc<WindowState>, devices: Vec<DeviceSummary>) {
     let state = Rc::new(DialogState {
         id,
         window: window.clone(),
-        parent: parent.clone(),
+        parent: Rc::downgrade(parent),
         type_dd: type_dd.clone(),
         name_row,
         name_entry,
@@ -492,16 +502,28 @@ pub fn present(parent: &Rc<WindowState>, devices: Vec<DeviceSummary>) {
     });
 
     {
-        let st = state.clone();
-        type_dd.connect_selected_notify(move |_| st.on_type_changed());
+        let weak = Rc::downgrade(&state);
+        type_dd.connect_selected_notify(move |_| {
+            if let Some(st) = weak.upgrade() {
+                st.on_type_changed();
+            }
+        });
     }
     {
-        let st = state.clone();
-        browse_btn.connect_clicked(move |_| st.on_pick_vpn_file());
+        let weak = Rc::downgrade(&state);
+        browse_btn.connect_clicked(move |_| {
+            if let Some(st) = weak.upgrade() {
+                st.on_pick_vpn_file();
+            }
+        });
     }
     {
-        let st = state.clone();
-        create_btn.connect_clicked(move |_| st.on_create());
+        let weak = Rc::downgrade(&state);
+        create_btn.connect_clicked(move |_| {
+            if let Some(st) = weak.upgrade() {
+                st.on_create();
+            }
+        });
     }
 
     let close_id = state.id;
@@ -518,4 +540,40 @@ pub fn present(parent: &Rc<WindowState>, devices: Vec<DeviceSummary>) {
 
     state.on_type_changed();
     state.window.present();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn dialog_registry_clearing_allows_state_to_drop() {
+        #[derive(Debug)]
+        struct FakeDialogState {
+            closed: Cell<bool>,
+        }
+
+        let state = Rc::new(FakeDialogState {
+            closed: Cell::new(false),
+        });
+        let registry: RefCell<HashMap<u64, Rc<FakeDialogState>>> =
+            RefCell::new(HashMap::from([(7u64, state.clone())]));
+        let weak_for_signal = Rc::downgrade(&state);
+        let signal = move || {
+            weak_for_signal.upgrade().map(|st| {
+                st.closed.set(true);
+                st.closed.get()
+            })
+        };
+
+        assert_eq!(Rc::strong_count(&state), 2);
+        assert_eq!(signal(), Some(true));
+
+        drop(state);
+        assert_eq!(Rc::strong_count(registry.borrow().get(&7).unwrap()), 1);
+        // Mirrors `close-request` removing the dialog from the registry.
+        registry.borrow_mut().remove(&7);
+        assert_eq!(signal(), None);
+    }
 }

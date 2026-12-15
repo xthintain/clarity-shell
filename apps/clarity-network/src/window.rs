@@ -775,8 +775,12 @@ impl WindowState {
         close_btn.set_tooltip_text(Some("关闭"));
         close_btn.set_focusable(false);
         {
-            let win = window.clone();
-            close_btn.connect_clicked(move |_| win.close());
+            let weak_win = window.downgrade();
+            close_btn.connect_clicked(move |_| {
+                if let Some(win) = weak_win.upgrade() {
+                    win.close();
+                }
+            });
         }
         lights.append(&close_btn);
 
@@ -786,8 +790,12 @@ impl WindowState {
         min_btn.set_tooltip_text(Some("最小化"));
         min_btn.set_focusable(false);
         {
-            let win = window.clone();
-            min_btn.connect_clicked(move |_| win.minimize());
+            let weak_win = window.downgrade();
+            min_btn.connect_clicked(move |_| {
+                if let Some(win) = weak_win.upgrade() {
+                    win.minimize();
+                }
+            });
         }
         lights.append(&min_btn);
 
@@ -797,12 +805,14 @@ impl WindowState {
         max_btn.set_tooltip_text(Some("最大化 / 还原"));
         max_btn.set_focusable(false);
         {
-            let win = window.clone();
+            let weak_win = window.downgrade();
             max_btn.connect_clicked(move |_| {
-                if win.is_maximized() {
-                    win.unmaximize();
-                } else {
-                    win.maximize();
+                if let Some(win) = weak_win.upgrade() {
+                    if win.is_maximized() {
+                        win.unmaximize();
+                    } else {
+                        win.maximize();
+                    }
                 }
             });
         }
@@ -845,13 +855,15 @@ impl WindowState {
         let dbl = gtk::GestureClick::new();
         dbl.set_button(1);
         {
-            let win = window.clone();
+            let weak_win = window.downgrade();
             dbl.connect_pressed(move |_gesture, n_press, _x, _y| {
                 if n_press == 2 {
-                    if win.is_maximized() {
-                        win.unmaximize();
-                    } else {
-                        win.maximize();
+                    if let Some(win) = weak_win.upgrade() {
+                        if win.is_maximized() {
+                            win.unmaximize();
+                        } else {
+                            win.maximize();
+                        }
                     }
                 }
             });
@@ -1096,69 +1108,106 @@ impl WindowState {
             *cell.borrow_mut() = Some(state.clone());
         });
 
-        // ---- Signal wiring ----
+        // ---- Signal wiring (Weak captures; ownership lives in ACTIVE_STATE) ----
         {
-            let st = state.clone();
-            state
-                .search_entry
-                .connect_search_changed(move |_| st.on_search_changed());
+            let weak = Rc::downgrade(&state);
+            state.search_entry.connect_search_changed(move |_| {
+                if let Some(st) = weak.upgrade() {
+                    st.on_search_changed();
+                }
+            });
         }
         {
-            let st = state.clone();
-            state.virt_btn.connect_toggled(move |_| st.on_toggle_virtual());
+            let weak = Rc::downgrade(&state);
+            state.virt_btn.connect_toggled(move |_| {
+                if let Some(st) = weak.upgrade() {
+                    st.on_toggle_virtual();
+                }
+            });
         }
         for btn in [&add_btn, &sb_add] {
-            let st = state.clone();
-            btn.connect_clicked(move |_| st.on_new_connection());
+            let weak = Rc::downgrade(&state);
+            btn.connect_clicked(move |_| {
+                if let Some(st) = weak.upgrade() {
+                    st.on_new_connection();
+                }
+            });
         }
         {
-            let st = state.clone();
-            ref_btn.connect_clicked(move |_| st.reload_connections());
+            let weak = Rc::downgrade(&state);
+            ref_btn.connect_clicked(move |_| {
+                if let Some(st) = weak.upgrade() {
+                    st.reload_connections();
+                }
+            });
         }
         for btn in [state.sb_del.clone(), state.del_btn.clone()] {
-            let st = state.clone();
-            btn.connect_clicked(move |_| st.on_delete_clicked());
+            let weak = Rc::downgrade(&state);
+            btn.connect_clicked(move |_| {
+                if let Some(st) = weak.upgrade() {
+                    st.on_delete_clicked();
+                }
+            });
         }
         {
-            let st = state.clone();
-            state
-                .toggle_conn_btn
-                .connect_clicked(move |_| st.on_toggle_active());
+            let weak = Rc::downgrade(&state);
+            state.toggle_conn_btn.connect_clicked(move |_| {
+                if let Some(st) = weak.upgrade() {
+                    st.on_toggle_active();
+                }
+            });
         }
         {
-            let st = state.clone();
-            reset_btn.connect_clicked(move |_| st.load_selected_detail());
+            let weak = Rc::downgrade(&state);
+            reset_btn.connect_clicked(move |_| {
+                if let Some(st) = weak.upgrade() {
+                    st.load_selected_detail();
+                }
+            });
         }
         {
-            let st = state.clone();
-            state
-                .save_btn
-                .connect_clicked(move |_| st.on_save_clicked());
+            let weak = Rc::downgrade(&state);
+            state.save_btn.connect_clicked(move |_| {
+                if let Some(st) = weak.upgrade() {
+                    st.on_save_clicked();
+                }
+            });
         }
         for (key, _label) in TABS {
             if let Some(btn) = state.tab_buttons.get(key).cloned() {
-                let st = state.clone();
-                btn.connect_clicked(move |_| st.set_active_tab(key));
+                let weak = Rc::downgrade(&state);
+                btn.connect_clicked(move |_| {
+                    if let Some(st) = weak.upgrade() {
+                        st.set_active_tab(key);
+                    }
+                });
             }
         }
         {
-            let st = state.clone();
-            state
-                .f_v4_method
-                .connect_selected_notify(move |_| st.sync_ipv4_sensitivity());
+            let weak = Rc::downgrade(&state);
+            state.f_v4_method.connect_selected_notify(move |_| {
+                if let Some(st) = weak.upgrade() {
+                    st.sync_ipv4_sensitivity();
+                }
+            });
         }
         {
-            let st = state.clone();
-            state
-                .f_v6_method
-                .connect_selected_notify(move |_| st.sync_ipv6_sensitivity());
+            let weak = Rc::downgrade(&state);
+            state.f_v6_method.connect_selected_notify(move |_| {
+                if let Some(st) = weak.upgrade() {
+                    st.sync_ipv6_sensitivity();
+                }
+            });
         }
 
         // ---- Shortcuts ----
         let key_ctrl = gtk::EventControllerKey::new();
         {
-            let st = state.clone();
+            let weak = Rc::downgrade(&state);
             key_ctrl.connect_key_pressed(move |_ctrl, keyval, _keycode, modifiers| {
+                let Some(st) = weak.upgrade() else {
+                    return glib::Propagation::Proceed;
+                };
                 let ctrl_down = modifiers.contains(gdk::ModifierType::CONTROL_MASK);
                 if keyval == gdk::Key::F5
                     || (ctrl_down && (keyval == gdk::Key::r || keyval == gdk::Key::R))
@@ -1213,6 +1262,23 @@ impl WindowState {
         self.theme_name.set(variant);
         theme::apply_adw_color_scheme(variant);
         self.css.load_from_string(&build_css(variant));
+    }
+
+    /// Cancel active timers and drop the settings file watch on close so the
+    /// window state can be deallocated once its active-window slot is cleared.
+    pub fn teardown(&self) {
+        self.disarm_delete();
+        if let Some(id) = self.status_timer_id.borrow_mut().take() {
+            id.remove();
+        }
+        if let Some(watch) = self.settings_watch.borrow_mut().take() {
+            watch.cancel();
+            drop(watch);
+        }
+        self.self_ref.replace(Weak::new());
+        let generation = next_gen();
+        self.load_gen.set(generation);
+        self.detail_gen.set(generation);
     }
 
     fn set_active_tab(&self, key: &'static str) {
@@ -2123,5 +2189,37 @@ mod tests {
         assert!(warm.contains("background-color: #f7f0e4;"));
         assert!(warm.contains("#c05621"));
         assert!(!warm.contains("__"));
+    }
+
+    #[test]
+    fn weak_signal_captures_allow_window_state_to_drop() {
+        #[derive(Debug)]
+        struct FakeWindowState {
+            hits: Cell<u32>,
+        }
+
+        let state = Rc::new(FakeWindowState { hits: Cell::new(0) });
+        // Mirrors the active-window slot + widget signal wiring.
+        let active_slot: RefCell<Option<Rc<FakeWindowState>>> = RefCell::new(Some(state.clone()));
+        let weak_for_signal = Rc::downgrade(&state);
+        let signal = move || {
+            weak_for_signal
+                .upgrade()
+                .map(|st| st.hits.set(st.hits.get() + 1))
+        };
+
+        assert_eq!(Rc::strong_count(&state), 2);
+        assert!(signal().is_some());
+        assert_eq!(state.hits.get(), 1);
+
+        // Clearing the active slot is the only strong owner left.
+        drop(state);
+        assert_eq!(
+            Rc::strong_count(active_slot.borrow().as_ref().unwrap()),
+            1
+        );
+        *active_slot.borrow_mut() = None;
+        // The Weak captured by the widget signal no longer keeps it alive.
+        assert!(signal().is_none());
     }
 }

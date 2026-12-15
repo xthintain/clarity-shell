@@ -17,6 +17,27 @@ use window::WindowState;
 
 const APP_ID: &str = "io.clarity.Network";
 
+/// Detect `-h` / `--help` anywhere in the argument list so option parsing is
+/// bypassed before GTK/GApplication sees the argv.
+pub fn wants_help(argv: &[String]) -> bool {
+    argv.iter()
+        .skip(1)
+        .any(|arg| arg == "-h" || arg == "--help")
+}
+
+/// Concise CLI usage printed for `-h` / `--help`.
+pub fn usage_text() -> &'static str {
+    concat!(
+        "Usage: clarity-network [OPTIONS]\n",
+        "\n",
+        "Network connection manager for Clarity Shell.\n",
+        "\n",
+        "Options:\n",
+        "  -e, --edit <UUID>   Open and select the connection with the given UUID\n",
+        "  -h, --help          Show this help message and exit\n",
+    )
+}
+
 /// Parse the edit UUID from a tolerant nm-connection-editor style argv.
 ///
 /// Supports `--edit <uuid>`, `-e <uuid>` and `--edit=<uuid>` while ignoring
@@ -42,8 +63,12 @@ fn create_window(
     slot: &WindowSlot,
 ) -> Rc<WindowState> {
     let st = WindowState::new(app, uuid);
+    let weak_st = Rc::downgrade(&st);
     let slot_clone = slot.clone();
     let _ = st.window.connect_close_request(move |_| {
+        if let Some(st) = weak_st.upgrade() {
+            st.teardown();
+        }
         *slot_clone.borrow_mut() = None;
         window::clear_active_state();
         glib::Propagation::Proceed
@@ -54,6 +79,16 @@ fn create_window(
 
 fn main() -> glib::ExitCode {
     clarity_common::init_env();
+
+    let args_os: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let args: Vec<String> = args_os
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    if wants_help(&args) {
+        print!("{}", usage_text());
+        return glib::ExitCode::SUCCESS;
+    }
 
     let app = adw::Application::builder()
         .application_id(APP_ID)
@@ -99,16 +134,57 @@ fn main() -> glib::ExitCode {
         });
     }
 
-    let args: Vec<_> = std::env::args_os().collect();
-    app.run_with_args_os(&args)
+    app.run_with_args_os(&args_os)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::parse_edit_uuid;
+    use super::{parse_edit_uuid, usage_text, wants_help};
 
     fn argv(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn wants_help_intercepts_help_flags_anywhere() {
+        assert!(wants_help(&argv(&["clarity-network", "--help"])));
+        assert!(wants_help(&argv(&["clarity-network", "-h"])));
+        assert!(wants_help(&argv(&[
+            "clarity-network",
+            "--unknown-flag",
+            "--help"
+        ])));
+        assert!(wants_help(&argv(&[
+            "clarity-network",
+            "--show",
+            "--create",
+            "--type",
+            "wifi",
+            "-h"
+        ])));
+        assert!(!wants_help(&argv(&["clarity-network", "--helpful"])));
+        assert!(!wants_help(&argv(&[
+            "clarity-network",
+            "--show",
+            "--create",
+            "--type",
+            "wifi",
+            "--edit",
+            "uuid-123"
+        ])));
+        assert!(!wants_help(&argv(&[
+            "clarity-network",
+            "--edit",
+            "uuid-123"
+        ])));
+    }
+
+    #[test]
+    fn usage_text_is_concise_and_documents_options() {
+        let usage = usage_text();
+        assert!(usage.starts_with("Usage: clarity-network"));
+        assert!(usage.contains("--edit <UUID>"));
+        assert!(usage.contains("-h, --help"));
     }
 
     #[test]
