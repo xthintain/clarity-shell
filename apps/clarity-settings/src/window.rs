@@ -4,21 +4,19 @@
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 use std::rc::{Rc, Weak};
-use std::time::Duration;
 
 use clarity_common::gio;
 use clarity_common::glib;
 use clarity_common::proc_util::{run_cmd_timeout, spawn_detached, which};
+use gtk4 as gtk;
 use gtk4::gdk;
 use gtk4::prelude::*;
-use gtk4::{self as gtk, pango};
 use libadwaita as adw;
 use libadwaita::prelude::AdwApplicationWindowExt;
 use serde_json::Value;
 
-use crate::prefs::{read_settings, settings_file, push_shell_pref};
+use crate::prefs::{read_settings, settings_file};
 use crate::sound::SoundState;
 
 pub const APP_ID: &str = "io.clarity.Settings";
@@ -1376,15 +1374,4 @@ fn toggle_maximize_window(window: &adw::ApplicationWindow) {
     } else {
         window.maximize();
     }
-}
-
-#[allow(dead_code)]
-fn _keep_imports(
-    _: Option<pango::EllipsizeMode>,
-    _: Option<Duration>,
-    _: Option<&Path>,
-    _: Option<&Value>,
-    _: Option<fn(&str, Value)>,
-) {
-    let _ = push_shell_pref;
 }

@@ -45,8 +45,8 @@ pub fn network_app_path() -> PathBuf {
     local_bin("clarity-network")
 }
 
-pub fn read_settings() -> Value {
-    if let Ok(text) = std::fs::read_to_string(settings_file()) {
+fn read_settings_at(path: &Path) -> Value {
+    if let Ok(text) = std::fs::read_to_string(path) {
         if let Ok(value) = serde_json::from_str::<Value>(&text) {
             if value.is_object() {
                 return value;
@@ -56,8 +56,17 @@ pub fn read_settings() -> Value {
     json!({})
 }
 
-pub fn write_setting_disk(key: &str, value: &Value) {
-    let mut data = read_settings();
+pub fn read_settings() -> Value {
+    read_settings_at(&settings_file())
+}
+
+static SETTINGS_DISK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn write_setting_disk_at(path: &Path, key: &str, value: &Value) {
+    let _guard = SETTINGS_DISK_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut data = read_settings_at(path);
     if let Some(obj) = data.as_object_mut() {
         obj.insert(key.to_string(), value.clone());
     } else {
@@ -69,7 +78,11 @@ pub fn write_setting_disk(key: &str, value: &Value) {
         Ok(text) => format!("{text}\n"),
         Err(_) => return,
     };
-    let _ = write_text_atomic(settings_file(), &content);
+    let _ = write_text_atomic(path, &content);
+}
+
+pub fn write_setting_disk(key: &str, value: &Value) {
+    write_setting_disk_at(&settings_file(), key, value);
 }
 
 fn pref_raw(value: &Value) -> String {
@@ -120,43 +133,11 @@ pub fn str_args(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| (*s).to_string()).collect()
 }
 
-#[derive(Clone, Copy)]
-enum HelperKind {
-    Desktop,
-    Autostart,
-    Keybinds,
-}
-
 fn resolve_helper(explicit: &Path, name: &str) -> Option<String> {
     if explicit.is_file() {
         return Some(explicit.to_string_lossy().into_owned());
     }
     which(name).map(|p| p.to_string_lossy().into_owned())
-}
-
-fn helper_error_value(err: String, kind: HelperKind) -> Value {
-    if err.contains("exited with code 2") {
-        match kind {
-            HelperKind::Desktop => json!({
-                "ok": false,
-                "duplicate": true,
-                "conflict": true,
-                "error": "检测到重复项（可修改名称/ID，或直接点「确认覆盖更新」）"
-            }),
-            HelperKind::Keybinds => json!({
-                "ok": false,
-                "conflict": true,
-                "error": "快捷键组合冲突（可点击「忽略冲突并覆盖」强制生效）"
-            }),
-            HelperKind::Autostart => json!({
-                "ok": false,
-                "duplicate": true,
-                "error": "已存在同名自启服务"
-            }),
-        }
-    } else {
-        json!({ "ok": false, "error": err })
-    }
 }
 
 fn invoke_helper(
@@ -165,14 +146,13 @@ fn invoke_helper(
     missing_msg: &str,
     args: &[String],
     timeout_ms: u64,
-    kind: HelperKind,
 ) -> Value {
     let Some(helper) = resolve_helper(explicit, name) else {
         return json!({ "ok": false, "error": missing_msg });
     };
     match run_python_helper_json(&helper, args, timeout_ms) {
         Ok(value) => value,
-        Err(err) => helper_error_value(err, kind),
+        Err(err) => json!({ "ok": false, "error": err }),
     }
 }
 
@@ -183,7 +163,6 @@ pub fn run_desktop_json(args: &[String], timeout_ms: u64) -> Value {
         "未找到 clarity-desktop-helper（请重新运行 install.sh）",
         args,
         timeout_ms,
-        HelperKind::Desktop,
     )
 }
 
@@ -194,7 +173,6 @@ pub fn run_autostart_json(args: &[String], timeout_ms: u64) -> Value {
         "未找到 clarity-autostart-helper（请重新运行 install.sh）",
         args,
         timeout_ms,
-        HelperKind::Autostart,
     )
 }
 
@@ -205,7 +183,6 @@ pub fn run_keybinds_json(args: &[String], timeout_ms: u64) -> Value {
         "未找到 clarity-keybinds-helper（请重新运行 install.sh）",
         args,
         timeout_ms,
-        HelperKind::Keybinds,
     )
 }
 
@@ -264,5 +241,87 @@ pub fn json_string_or_empty(value: &Value, key: &str) -> String {
     match value.get(key) {
         Some(Value::String(s)) => s.clone(),
         _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "clarity-settings-prefs-{tag}-{}-{}",
+            std::process::id(),
+            TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn concurrent_write_setting_disk_updates_are_serialized() {
+        let dir = temp_dir("concurrent");
+        let path = dir.join("settings.json");
+        let threads: Vec<_> = (0..32)
+            .map(|i| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    write_setting_disk_at(&path, &format!("key_{i}"), &json!(i));
+                })
+            })
+            .collect();
+        for handle in threads {
+            handle.join().expect("writer thread panicked");
+        }
+        let data = read_settings_at(&path);
+        let obj = data.as_object().expect("settings root is object");
+        assert_eq!(obj.len(), 32, "no concurrent updates may be lost");
+        for i in 0..32 {
+            assert_eq!(
+                obj.get(&format!("key_{i}")),
+                Some(&json!(i)),
+                "missing value for key_{i}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invoke_helper_preserves_structured_json_on_exit_code_2() {
+        let dir = temp_dir("helper");
+        let script = dir.join("conflict_helper.py");
+        std::fs::write(
+            &script,
+            "import json, sys\nprint(json.dumps({'ok': False, 'conflict': True, 'duplicate': True, 'detail': 'existing-entry', 'code': 2}))\nsys.exit(2)\n",
+        )
+        .expect("write helper script");
+
+        let result = invoke_helper(&script, "nonexistent-helper", "missing", &[], 10_000);
+        assert_eq!(result["ok"], json!(false));
+        assert_eq!(result["conflict"], json!(true));
+        assert_eq!(result["duplicate"], json!(true));
+        assert_eq!(result["detail"], json!("existing-entry"));
+        assert_eq!(result["code"], json!(2));
+        assert!(result.get("error").is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invoke_helper_maps_runner_error_to_ok_false() {
+        let dir = temp_dir("helper-err");
+        let script = dir.join("bad_helper.py");
+        std::fs::write(&script, "import sys\nsys.stderr.write('boom\\n')\nsys.exit(3)\n")
+            .expect("write helper script");
+
+        let result = invoke_helper(&script, "nonexistent-helper", "missing", &[], 10_000);
+        assert_eq!(result["ok"], json!(false));
+        assert_eq!(result["error"], json!("boom"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

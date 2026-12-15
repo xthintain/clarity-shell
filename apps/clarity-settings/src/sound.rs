@@ -1289,6 +1289,9 @@ impl SettingsWindow {
                     sh.smooth = smooth as f32;
                 }
             }
+            if let Ok(mut sh) = shared_thread.lock() {
+                sh.smooth = 0.0;
+            }
         });
 
         let st_timer = self.clone();
