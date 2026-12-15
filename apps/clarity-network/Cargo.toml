@@ -1,0 +1,10 @@
+[package]
+name = "clarity-network"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+clarity-common = { path = "../clarity-common" }
+gtk4 = { workspace = true }
+libadwaita = { workspace = true }

@@ -1,0 +1,12 @@
+[package]
+name = "clarity-monitor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+clarity-common = { path = "../clarity-common" }
+gtk4 = { workspace = true }
+libadwaita = { workspace = true }
+libc = { workspace = true }
+libloading = { workspace = true }
