@@ -675,10 +675,12 @@ PanelWindow {
                     onClicked: {
                         dock.dismissMenus();
                         ShellState.closeAll();
-                        if (monitorPill.monitorRunning)
+                        if (monitorPill.monitorRunning) {
                             DockState.activateApp(monitorPill.monitorApp);
-                        else
-                            Quickshell.execDetached(["sh", "-c", "\"$HOME/.local/bin/clarity-monitor\" 2>/dev/null || clarity-monitor"]);
+                        } else {
+                            var h = String(Quickshell.env("HOME") || "");
+                            Quickshell.execDetached([h !== "" ? (h + "/.local/bin/clarity-monitor") : "clarity-monitor"]);
+                        }
                     }
                 }
             }

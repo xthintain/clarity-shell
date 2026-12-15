@@ -525,7 +525,8 @@ PanelWindow {
                         cursorShape: Qt.PointingHandCursor
                         onClicked: {
                             ShellState.closeAll();
-                            Quickshell.execDetached(["sh", "-c", "\"$HOME/.local/bin/clarity-monitor\" 2>/dev/null || clarity-monitor"]);
+                            var h = String(Quickshell.env("HOME") || "");
+                            Quickshell.execDetached([h !== "" ? (h + "/.local/bin/clarity-monitor") : "clarity-monitor"]);
                         }
                     }
                 }
