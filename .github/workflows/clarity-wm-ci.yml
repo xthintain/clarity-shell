@@ -23,7 +23,7 @@ jobs:
           dnf -y install dnf5-plugins git make gcc-c++ pkgconf-pkg-config \
             cargo rustc gtk4-devel libadwaita-devel vte291-gtk4-devel \
             cairo-devel glib2-devel gdk-pixbuf2-devel \
-            lua shellcheck jq pixman-devel libdrm-devel pango-devel cairo-devel \
+            lua shellcheck jq python3 file pixman-devel libdrm-devel pango-devel \
             libinput-devel systemd-devel wayland-devel libxkbcommon-devel \
             libxcb-devel xcb-util-errors-devel
           dnf -y copr enable pm4rcin/Hyprland
@@ -47,4 +47,4 @@ jobs:
           sh -n hypr/scripts/touchpad-toggle.sh
           luac -p hypr/hyprland.lua
           shellcheck -x install.sh scripts/clarity-wm-ensure.sh hypr/scripts/touchpad-toggle.sh
-          ./tests/check.sh || true
+          CLARITY_CHECK_HEADLESS=1 ./tests/check.sh

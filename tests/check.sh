@@ -5,6 +5,13 @@ set -uo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 FAIL=0
+HEADLESS="${CLARITY_CHECK_HEADLESS:-false}"
+
+# rustup installs cargo/rustc under ~/.cargo/bin; make sure it is discoverable.
+if [[ -d "$HOME/.cargo/bin" ]]; then
+    PATH="$HOME/.cargo/bin:$PATH"
+    export PATH
+fi
 
 pass() { printf '  [PASS] %s\n' "$*"; }
 fail() { printf '  [FAIL] %s\n' "$*"; FAIL=1; }
@@ -15,13 +22,17 @@ ver_ge() {
 }
 
 echo "1. Versions"
-if command -v Hyprland >/dev/null 2>&1; then
+if [[ "$HEADLESS" == "true" ]]; then
+    skip "Hyprland and Quickshell version checks skipped (CLARITY_CHECK_HEADLESS=true)"
+elif command -v Hyprland >/dev/null 2>&1; then
     v="$(Hyprland --version 2>/dev/null | awk '/^Hyprland /{print $2; exit}')"
     if ver_ge "${v:-0}" "0.57.0"; then pass "Hyprland $v (>= 0.57)"; else fail "Hyprland ${v:-unknown} < 0.57"; fi
 else
     fail "Hyprland not found"
 fi
-if command -v qs >/dev/null 2>&1; then
+if [[ "$HEADLESS" == "true" ]]; then
+    skip "Quickshell version check skipped (CLARITY_CHECK_HEADLESS=true)"
+elif command -v qs >/dev/null 2>&1; then
     v="$(qs --version 2>/dev/null | awk '/^Quickshell /{print $2; exit}')"
     if ver_ge "${v:-0}" "0.3.2"; then pass "Quickshell $v (>= 0.3.2)"; else fail "Quickshell ${v:-unknown} < 0.3.2"; fi
 else
@@ -33,7 +44,9 @@ QMLROOT=""
 for d in /usr/lib/qt6/qml /usr/lib64/qt6/qml; do
     [[ -d "$d/Quickshell" ]] && { QMLROOT="$d"; break; }
 done
-if [[ -z "$QMLROOT" ]]; then
+if [[ "$HEADLESS" == "true" ]]; then
+    skip "Quickshell QML module checks skipped (CLARITY_CHECK_HEADLESS=true)"
+elif [[ -z "$QMLROOT" ]]; then
     fail "Quickshell QML directory not found under /usr/lib*/qt6/qml"
 else
     missing=()
@@ -52,15 +65,19 @@ else
 fi
 
 echo "3. Commands"
-for c in hyprctl hyprpm hyprpaper hyprlock hyprsunset kitty thunar grim wl-copy wl-paste \
-         cliphist jq brightnessctl magick fcitx5 notify-send \
-         dbus-update-activation-environment dbus-monitor nmcli xdg-open; do
-    if command -v "$c" >/dev/null 2>&1; then
-        pass "$c"
-    else
-        fail "$c not found"
-    fi
-done
+if [[ "$HEADLESS" == "true" ]]; then
+    skip "desktop command checks skipped (CLARITY_CHECK_HEADLESS=true)"
+else
+    for c in hyprctl hyprpm hyprpaper hyprlock hyprsunset kitty thunar grim wl-copy wl-paste \
+             cliphist jq brightnessctl magick fcitx5 notify-send \
+             dbus-update-activation-environment dbus-monitor nmcli xdg-open; do
+        if command -v "$c" >/dev/null 2>&1; then
+            pass "$c"
+        else
+            fail "$c not found"
+        fi
+    done
+fi
 
 UT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/clarity-check-ut.XXXXXX")"
 trap '[[ -n "${UT_DIR:-}" && -d "$UT_DIR" ]] && rm -rf -- "$UT_DIR"' EXIT
@@ -114,6 +131,16 @@ for app in clarity-term clarity-files clarity-network clarity-monitor clarity-se
         skip "$app release binary not built"
     fi
 done
+net_bin="$ROOT/apps/target/release/clarity-network"
+if [[ -f "$net_bin" ]]; then
+    if WAYLAND_DISPLAY= DISPLAY= "$net_bin" --unknown-flag --help >/dev/null 2>&1; then
+        pass "clarity-network --unknown-flag --help exits 0"
+    else
+        fail "clarity-network --unknown-flag --help did not exit 0"
+    fi
+else
+    skip "clarity-network smoke check (release binary not built)"
+fi
 if python3 -m py_compile "$ROOT/scripts/clarity-desktop-helper" 2>/dev/null; then pass "clarity-desktop-helper (python3 py_compile)"; else fail "clarity-desktop-helper syntax"; fi
 if python3 -m py_compile "$ROOT/scripts/clarity-autostart-helper" 2>/dev/null; then pass "clarity-autostart-helper (python3 py_compile)"; else fail "clarity-autostart-helper syntax"; fi
 if python3 -m py_compile "$ROOT/scripts/clarity-keybinds-helper" 2>/dev/null; then pass "clarity-keybinds-helper (python3 py_compile)"; else fail "clarity-keybinds-helper syntax"; fi

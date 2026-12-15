@@ -96,6 +96,7 @@ trap cleanup EXIT
 
 log()  { printf '\033[1;34m[Clarity]\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[Clarity]\033[0m %s\n' "$*" >&2; }
+err()  { printf '\033[1;31m[Clarity]\033[0m %s\n' "$*" >&2; }
 die()  { printf '\033[1;31m[Clarity]\033[0m %s\n' "$*" >&2; exit 1; }
 
 usage() {
@@ -1004,8 +1005,8 @@ deploy_clarity_term() {
     local desk_src="$SCRIPT_DIR/apps/clarity-term/io.clarity.Terminal.desktop"
     local icon_src="$SCRIPT_DIR/apps/clarity-term/io.clarity.Terminal.svg"
     if [[ "$DRY_RUN" != "true" && ! -f "$bin_src" ]]; then
-        warn "Missing compiled binary $bin_src; run cargo build --release --locked."
-        return
+        err "Missing compiled binary $bin_src; run cargo build --release --locked."
+        return 1
     fi
     log "Installing Clarity Terminal to $HOME/.local/bin/clarity-term"
     run mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications" "$HOME/.local/share/icons/hicolor/scalable/apps"
@@ -1027,8 +1028,8 @@ deploy_clarity_monitor() {
     local desk_src="$SCRIPT_DIR/apps/clarity-monitor/io.clarity.Monitor.desktop"
     local icon_src="$SCRIPT_DIR/apps/clarity-monitor/io.clarity.Monitor.svg"
     if [[ "$DRY_RUN" != "true" && ! -f "$bin_src" ]]; then
-        warn "Missing compiled binary $bin_src; run cargo build --release --locked."
-        return
+        err "Missing compiled binary $bin_src; run cargo build --release --locked."
+        return 1
     fi
     log "Installing Clarity Monitor to $HOME/.local/bin/clarity-monitor"
     run mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications" "$HOME/.local/share/icons/hicolor/scalable/apps"
@@ -1051,8 +1052,8 @@ deploy_clarity_files() {
     local bin_dst="$HOME/.local/bin/clarity-files"
     local desk_dst="$HOME/.local/share/applications/io.clarity.Files.desktop"
     if [[ "$DRY_RUN" != "true" && ! -f "$bin_src" ]]; then
-        warn "Missing compiled binary $bin_src; run cargo build --release --locked."
-        return
+        err "Missing compiled binary $bin_src; run cargo build --release --locked."
+        return 1
     fi
     log "Installing Clarity Files to $bin_dst"
     run mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications" \
@@ -1201,8 +1202,8 @@ deploy_clarity_network() {
     local desk_src="$SCRIPT_DIR/apps/clarity-network/io.clarity.Network.desktop"
     local icon_src="$SCRIPT_DIR/apps/clarity-network/io.clarity.Network.svg"
     if [[ "$DRY_RUN" != "true" && ! -f "$bin_src" ]]; then
-        warn "Missing compiled binary $bin_src; run cargo build --release --locked."
-        return
+        err "Missing compiled binary $bin_src; run cargo build --release --locked."
+        return 1
     fi
     log "Installing Clarity Network to $HOME/.local/bin/clarity-network"
     run mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications" \
@@ -1240,8 +1241,8 @@ deploy_clarity_settings() {
     local bin_dst="$HOME/.local/bin/clarity-settings"
     local desk_dst="$HOME/.local/share/applications/io.clarity.Settings.desktop"
     if [[ "$DRY_RUN" != "true" && ! -f "$bin_src" ]]; then
-        warn "Missing compiled binary $bin_src; run cargo build --release --locked."
-        return
+        err "Missing compiled binary $bin_src; run cargo build --release --locked."
+        return 1
     fi
     log "Installing Clarity Settings to $bin_dst"
     run mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications" \
@@ -2189,13 +2190,14 @@ build_clarity_apps() {
     export PATH="$HOME/.cargo/bin:$PATH"
     local manifest="$SCRIPT_DIR/apps/Cargo.toml"
     if [[ "$DRY_RUN" == "true" ]]; then
-        printf '  [dry-run] cargo build --manifest-path %s --release --locked\n' "$manifest"
+        printf '  [dry-run] cargo build --manifest-path %s --target-dir %s --release --locked\n' \
+            "$manifest" "$SCRIPT_DIR/apps/target"
         return 0
     fi
     command -v cargo >/dev/null 2>&1 \
         || die "cargo not found; install Rust or add \$HOME/.cargo/bin to PATH."
     log "Building Clarity native Rust applications (release, locked)."
-    cargo build --manifest-path "$manifest" --release --locked
+    cargo build --manifest-path "$manifest" --target-dir "$SCRIPT_DIR/apps/target" --release --locked
 }
 
 step_deploy_apps() {
