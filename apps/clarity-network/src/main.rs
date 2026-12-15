@@ -1,11 +1,168 @@
-//! Clarity Network (scaffold for T001; full implementation lands in T004).
+//! Clarity Network — native Wayland CSD Network Connection Manager for
+//! Clarity Shell (GTK4 + Libadwaita + nmcli).
 
-fn main() {
+mod new_dialog;
+mod nmcli;
+mod window;
+
+use std::cell::RefCell;
+use std::rc::{Rc, Weak};
+
+use clarity_common::adw;
+use clarity_common::gio;
+use clarity_common::glib;
+use clarity_common::adw::prelude::*;
+
+use window::WindowState;
+
+const APP_ID: &str = "io.clarity.Network";
+
+/// Parse the edit UUID from a tolerant nm-connection-editor style argv.
+///
+/// Supports `--edit <uuid>`, `-e <uuid>` and `--edit=<uuid>` while ignoring
+/// unknown flags such as `--show`, `--create`, `--type <t>` and `--help`.
+pub fn parse_edit_uuid(argv: &[String]) -> String {
+    for i in 1..argv.len() {
+        let arg = &argv[i];
+        if (arg == "--edit" || arg == "-e") && i + 1 < argv.len() {
+            return argv[i + 1].trim().to_string();
+        }
+        if let Some(value) = arg.strip_prefix("--edit=") {
+            return value.trim().to_string();
+        }
+    }
+    String::new()
+}
+
+type WindowSlot = Rc<RefCell<Option<Weak<WindowState>>>>;
+
+fn create_window(
+    app: &adw::Application,
+    uuid: String,
+    slot: &WindowSlot,
+) -> Rc<WindowState> {
+    let st = WindowState::new(app, uuid);
+    let slot_clone = slot.clone();
+    let _ = st.window.connect_close_request(move |_| {
+        *slot_clone.borrow_mut() = None;
+        window::clear_active_state();
+        glib::Propagation::Proceed
+    });
+    *slot.borrow_mut() = Some(Rc::downgrade(&st));
+    st
+}
+
+fn main() -> glib::ExitCode {
     clarity_common::init_env();
 
-    // Touch every declared dependency so this scaffold compiles with zero
-    // unused-crate-dependency warnings before Wave 2 fills in the app.
-    let _common = std::any::type_name::<clarity_common::theme::ThemeVariant>();
-    let _gtk = std::any::type_name::<gtk4::Window>();
-    let _adw = std::any::type_name::<libadwaita::Application>();
+    let app = adw::Application::builder()
+        .application_id(APP_ID)
+        .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE)
+        .build();
+
+    let win_slot: WindowSlot = Rc::new(RefCell::new(None));
+
+    {
+        let slot = win_slot.clone();
+        app.connect_command_line(move |app, cmdline| {
+            let args: Vec<String> = cmdline
+                .arguments()
+                .into_iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            let edit_uuid = parse_edit_uuid(&args);
+            let existing = slot.borrow().as_ref().and_then(|w| w.upgrade());
+            if let Some(st) = existing {
+                if !edit_uuid.is_empty() {
+                    st.select_uuid(edit_uuid);
+                } else {
+                    st.reload_connections();
+                }
+                st.window.present();
+            } else {
+                let st = create_window(app, edit_uuid, &slot);
+                st.window.present();
+            }
+            glib::ExitCode::SUCCESS
+        });
+    }
+    {
+        let slot = win_slot.clone();
+        app.connect_activate(move |app| {
+            let existing = slot.borrow().as_ref().and_then(|w| w.upgrade());
+            if let Some(st) = existing {
+                st.window.present();
+            } else {
+                let st = create_window(app, String::new(), &slot);
+                st.window.present();
+            }
+        });
+    }
+
+    let args: Vec<_> = std::env::args_os().collect();
+    app.run_with_args_os(&args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_edit_uuid;
+
+    fn argv(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn parse_edit_uuid_accepts_all_supported_forms() {
+        assert_eq!(
+            parse_edit_uuid(&argv(&["clarity-network", "--edit", "uuid-123"])),
+            "uuid-123"
+        );
+        assert_eq!(
+            parse_edit_uuid(&argv(&["clarity-network", "-e", "  uuid-456  "])),
+            "uuid-456"
+        );
+        assert_eq!(
+            parse_edit_uuid(&argv(&["clarity-network", "--edit=uuid-789"])),
+            "uuid-789"
+        );
+        assert_eq!(
+            parse_edit_uuid(&argv(&[
+                "nm-connection-editor",
+                "--show",
+                "--create",
+                "--type",
+                "wifi",
+                "--edit",
+                "after-flags"
+            ])),
+            "after-flags"
+        );
+        assert_eq!(
+            parse_edit_uuid(&argv(&["clarity-network", "--edit=trimmed ", "extra"])),
+            "trimmed"
+        );
+    }
+
+    #[test]
+    fn parse_edit_uuid_tolerates_unknown_and_missing_flags() {
+        assert_eq!(parse_edit_uuid(&argv(&["clarity-network"])), "");
+        assert_eq!(
+            parse_edit_uuid(&argv(&[
+                "clarity-network",
+                "--unknown-flag",
+                "--help",
+                "--show",
+                "--create",
+                "--type",
+                "ethernet"
+            ])),
+            ""
+        );
+        assert_eq!(parse_edit_uuid(&argv(&["clarity-network", "--edit"])), "");
+        assert_eq!(parse_edit_uuid(&argv(&["clarity-network", "-e"])), "");
+        assert_eq!(
+            parse_edit_uuid(&argv(&["clarity-network", "--edit="])),
+            ""
+        );
+    }
 }
