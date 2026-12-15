@@ -42,6 +42,20 @@ fn join_output(handle: Option<JoinHandle<Vec<u8>>>) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+/// Kill the direct child and (on Unix) its entire process group.
+fn kill_process_tree(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id() as libc::pid_t;
+        if pid > 0 {
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
+}
+
 fn spawn_failure(cmd: &Command, err: &io::Error) -> CmdResult {
     let program = cmd.get_program().to_string_lossy();
     if err.kind() == io::ErrorKind::NotFound {
@@ -74,6 +88,18 @@ fn run_command_timeout(
         cmd.stdin(Stdio::null());
     }
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    // Put the child in its own process group so any grandchildren it spawns
+    // can be killed together with it on timeout.
+    #[cfg(unix)]
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
 
     let mut child = match cmd.spawn() {
         Ok(child) => child,
@@ -123,7 +149,7 @@ fn run_command_timeout(
             Ok(None) => {
                 if Instant::now() >= deadline {
                     timed_out = true;
-                    let _ = child.kill();
+                    kill_process_tree(&mut child);
                     let _ = child.wait();
                     status = None;
                     break;
@@ -132,7 +158,7 @@ fn run_command_timeout(
             }
             Err(err) => {
                 wait_error = Some(err);
-                let _ = child.kill();
+                kill_process_tree(&mut child);
                 let _ = child.wait();
                 status = None;
                 break;
@@ -140,22 +166,23 @@ fn run_command_timeout(
         }
     }
 
-    if let Some(handle) = stdin_thread {
-        let _ = handle.join();
-    }
-    let stdout = join_output(stdout_thread);
-    let stderr = join_output(stderr_thread);
-
-    if let Some(err) = wait_error {
-        return CmdResult {
-            code: 1,
-            stdout,
-            stderr: format!("failed while waiting for child: {err}"),
-            timed_out: false,
-        };
-    }
-
-    if timed_out {
+    // On timeout (or wait error) leaked grandchildren may still hold the
+    // stdout/stderr pipes open; joining the reader threads could block
+    // forever, so only drain them on the normal exit path.
+    if timed_out || wait_error.is_some() {
+        if let Some(handle) = stdin_thread {
+            drop(handle);
+        }
+        drop(stdout_thread);
+        drop(stderr_thread);
+        if let Some(err) = wait_error {
+            return CmdResult {
+                code: 1,
+                stdout: String::new(),
+                stderr: format!("failed while waiting for child: {err}"),
+                timed_out: false,
+            };
+        }
         return CmdResult {
             code: 124,
             stdout: String::new(),
@@ -163,6 +190,12 @@ fn run_command_timeout(
             timed_out: true,
         };
     }
+
+    if let Some(handle) = stdin_thread {
+        let _ = handle.join();
+    }
+    let stdout = join_output(stdout_thread);
+    let stderr = join_output(stderr_thread);
 
     let code = match status {
         Some(st) => st.code().unwrap_or_else(|| {
@@ -256,6 +289,22 @@ where
     let result = run_command_timeout(cmd, timeout_ms, None);
     if result.timed_out {
         return Err("helper timed out".to_string());
+    }
+    if !result.stdout.trim().is_empty() {
+        match serde_json::from_str(&result.stdout) {
+            Ok(value) => return Ok(value),
+            Err(parse_err) => {
+                if result.code != 0 {
+                    let stderr = result.stderr.trim();
+                    return Err(if stderr.is_empty() {
+                        format!("helper exited with code {}", result.code)
+                    } else {
+                        stderr.to_string()
+                    });
+                }
+                return Err(format!("invalid helper JSON: {parse_err}"));
+            }
+        }
     }
     if result.code != 0 {
         let stderr = result.stderr.trim();
@@ -671,6 +720,55 @@ mod tests {
         assert!(err.contains("timed out"), "unexpected error: {err}");
         assert!(start.elapsed() < Duration::from_secs(3));
         assert_no_direct_children();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_cmd_timeout_kills_process_tree_with_inherited_pipes() {
+        let _lock = PROC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let start = Instant::now();
+        // The background sleep inherits stdout/stderr and stays alive after the
+        // shell itself exits or is killed; process-group SIGKILL must clean it
+        // up, and the timeout path must not block joining pipe reader threads.
+        let result = run_cmd_timeout(
+            &["/bin/sh", "-c", "sleep 30 & sleep 30"],
+            300,
+            None,
+        );
+        let elapsed = start.elapsed();
+        assert!(result.timed_out);
+        assert_eq!(result.code, 124);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "run_command_timeout hung on leaked grandchildren: {elapsed:?}"
+        );
+        assert_no_direct_children();
+    }
+
+    #[test]
+    fn run_python_helper_json_accepts_structured_json_on_nonzero_exit() {
+        let _lock = PROC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = unique_dir("helper-nonzero");
+        let conflict = dir.join("conflict.py");
+        fs::write(
+            &conflict,
+            "import json, sys\nprint(json.dumps({'status': 'conflict', 'key': 'x'}))\nsys.exit(2)\n",
+        )
+        .unwrap();
+        let value = run_python_helper_json(&conflict, &[] as &[&str], 5000)
+            .expect("structured JSON on exit 2 should be Ok");
+        assert_eq!(value["status"], serde_json::Value::String("conflict".to_string()));
+        assert_eq!(value["key"], serde_json::Value::String("x".to_string()));
+
+        let non_json = dir.join("non_json.py");
+        fs::write(
+            &non_json,
+            "import sys\nprint('plain failure')\nsys.stderr.write('bad things\\n')\nsys.exit(2)\n",
+        )
+        .unwrap();
+        let err = run_python_helper_json(&non_json, &[] as &[&str], 5000).unwrap_err();
+        assert!(err.contains("bad things"), "unexpected error: {err}");
 
         let _ = fs::remove_dir_all(&dir);
     }

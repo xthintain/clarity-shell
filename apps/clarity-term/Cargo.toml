@@ -7,6 +7,5 @@ license.workspace = true
 [dependencies]
 clarity-common = { path = "../clarity-common" }
 gtk4 = { workspace = true }
-libadwaita = { workspace = true }
 vte4 = { workspace = true }
 libc = { workspace = true }

@@ -104,7 +104,6 @@ dependencies = [
  "gtk4",
  "libadwaita",
  "libc",
- "serde",
  "serde_json",
 ]
 
@@ -114,7 +113,6 @@ version = "0.4.0"
 dependencies = [
  "clarity-common",
  "gtk4",
- "libadwaita",
  "libc",
  "vte4",
 ]
