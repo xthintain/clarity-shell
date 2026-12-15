@@ -1,0 +1,1390 @@
+//! Main settings window: shared state, exact Clarity theme CSS, CSD header,
+//! sidebar navigation, lazy page stack, live settings sync and window-level
+//! shortcut controllers.
+
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::rc::{Rc, Weak};
+use std::time::Duration;
+
+use clarity_common::gio;
+use clarity_common::glib;
+use clarity_common::proc_util::{run_cmd_timeout, spawn_detached, which};
+use gtk4::gdk;
+use gtk4::prelude::*;
+use gtk4::{self as gtk, pango};
+use libadwaita as adw;
+use libadwaita::prelude::AdwApplicationWindowExt;
+use serde_json::Value;
+
+use crate::prefs::{read_settings, settings_file, push_shell_pref};
+use crate::sound::SoundState;
+
+pub const APP_ID: &str = "io.clarity.Settings";
+pub const APP_VERSION: &str = "v4.3";
+
+pub(crate) const NAV_GROUPS: &[&[(&str, &str, &str, &str)]] = &[
+    &[("about", "关于本机", "help-about-symbolic", "#0A84FF")],
+    &[
+        ("network", "网络", "network-wireless-symbolic", "#0A84FF"),
+        ("bluetooth", "蓝牙", "bluetooth-symbolic", "#0A84FF"),
+    ],
+    &[
+        ("appearance", "外观", "video-display-symbolic", "#1C1C1E"),
+        (
+            "wallpaper",
+            "墙纸",
+            "preferences-desktop-wallpaper-symbolic",
+            "#5E5CE6",
+        ),
+        ("dock", "桌面与程序坞", "user-desktop-symbolic", "#30B0C7"),
+        ("apps", "应用快捷方式", "view-app-grid-symbolic", "#34C759"),
+        ("autostart", "启动项与服务", "system-run-symbolic", "#FF9F0A"),
+        (
+            "displays",
+            "显示器",
+            "preferences-desktop-display-symbolic",
+            "#5856D6",
+        ),
+        (
+            "power",
+            "电源与休眠",
+            "preferences-system-power-symbolic",
+            "#34C759",
+        ),
+    ],
+    &[
+        (
+            "notifications",
+            "通知",
+            "preferences-system-notifications-symbolic",
+            "#FF3B30",
+        ),
+        ("sound", "声音", "audio-volume-high-symbolic", "#FF2D55"),
+    ],
+    &[
+        (
+            "keyboard",
+            "键盘",
+            "preferences-desktop-keyboard-symbolic",
+            "#8E8E93",
+        ),
+        (
+            "shortcuts",
+            "快捷键",
+            "preferences-desktop-keyboard-shortcuts-symbolic",
+            "#5856D6",
+        ),
+        ("touchpad", "触摸板", "input-touchpad-symbolic", "#48484A"),
+        ("fonts", "字体", "font-x-generic-symbolic", "#AF52DE"),
+    ],
+    &[(
+        "language",
+        "语言与地区",
+        "preferences-desktop-locale-symbolic",
+        "#636366",
+    )],
+];
+
+pub(crate) const APP_CATEGORIES: &[(&str, &str)] = &[
+    ("Utility", "实用工具"),
+    ("Development", "开发工具"),
+    ("Network", "网络应用"),
+    ("Graphics", "图形图像"),
+    ("AudioVideo", "影音娱乐"),
+    ("Office", "办公文档"),
+    ("Game", "游戏"),
+    ("System", "系统工具"),
+];
+
+#[allow(dead_code)]
+#[derive(Clone, Copy)]
+struct ThemeTokens {
+    bg: &'static str,
+    sidebar: &'static str,
+    surface: &'static str,
+    surface_alt: &'static str,
+    bar_bg: &'static str,
+    bar_border: &'static str,
+    card_bg: &'static str,
+    card_border: &'static str,
+    hover: &'static str,
+    sel: &'static str,
+    sel_border: &'static str,
+    text: &'static str,
+    text_sec: &'static str,
+    text_muted: &'static str,
+    accent: &'static str,
+    accent_soft: &'static str,
+    success: &'static str,
+    success_soft: &'static str,
+    danger: &'static str,
+    danger_soft: &'static str,
+    dark_scheme: bool,
+}
+
+fn theme_tokens(name: &str) -> ThemeTokens {
+    match name {
+        "light" => ThemeTokens {
+            bg: "#f7f9fc",
+            sidebar: "#eef2f7",
+            surface: "#ffffff",
+            surface_alt: "#f1f5f9",
+            bar_bg: "#f4f6fa",
+            bar_border: "rgba(16, 24, 40, 0.10)",
+            card_bg: "rgba(16, 24, 40, 0.03)",
+            card_border: "rgba(16, 24, 40, 0.09)",
+            hover: "rgba(16, 24, 40, 0.055)",
+            sel: "rgba(47, 111, 235, 0.14)",
+            sel_border: "rgba(47, 111, 235, 0.45)",
+            text: "#101828",
+            text_sec: "#344054",
+            text_muted: "#667085",
+            accent: "#2f6feb",
+            accent_soft: "rgba(47, 111, 235, 0.14)",
+            success: "#0e9f6e",
+            success_soft: "rgba(14, 159, 110, 0.14)",
+            danger: "#dc2626",
+            danger_soft: "rgba(220, 38, 38, 0.12)",
+            dark_scheme: false,
+        },
+        "warm" => ThemeTokens {
+            bg: "#f7f0e4",
+            sidebar: "#f1e7d6",
+            surface: "#fbf5ea",
+            surface_alt: "#efe4d2",
+            bar_bg: "#faf3e6",
+            bar_border: "rgba(42, 26, 8, 0.12)",
+            card_bg: "rgba(42, 26, 8, 0.035)",
+            card_border: "rgba(42, 26, 8, 0.10)",
+            hover: "rgba(42, 26, 8, 0.06)",
+            sel: "rgba(192, 86, 33, 0.16)",
+            sel_border: "rgba(192, 86, 33, 0.45)",
+            text: "#2a2118",
+            text_sec: "#514236",
+            text_muted: "#7e6c59",
+            accent: "#c05621",
+            accent_soft: "rgba(192, 86, 33, 0.16)",
+            success: "#4a7c36",
+            success_soft: "rgba(74, 124, 54, 0.15)",
+            danger: "#b91c1c",
+            danger_soft: "rgba(185, 28, 28, 0.13)",
+            dark_scheme: false,
+        },
+        _ => ThemeTokens {
+            bg: "#11151e",
+            sidebar: "#151a25",
+            surface: "#181d28",
+            surface_alt: "#1f2634",
+            bar_bg: "#181d28",
+            bar_border: "rgba(255, 255, 255, 0.08)",
+            card_bg: "rgba(255, 255, 255, 0.045)",
+            card_border: "rgba(255, 255, 255, 0.09)",
+            hover: "rgba(255, 255, 255, 0.07)",
+            sel: "rgba(91, 155, 248, 0.22)",
+            sel_border: "rgba(91, 155, 248, 0.55)",
+            text: "#f1f5f9",
+            text_sec: "#cbd5e1",
+            text_muted: "#94a3b8",
+            accent: "#5b9bf8",
+            accent_soft: "rgba(91, 155, 248, 0.20)",
+            success: "#34d399",
+            success_soft: "rgba(52, 211, 153, 0.16)",
+            danger: "#f87171",
+            danger_soft: "rgba(248, 113, 113, 0.18)",
+            dark_scheme: true,
+        },
+    }
+}
+
+const CSS_TEMPLATE: &str = r##"
+        window.clarity-settings-win {
+            background-color: @BG@;
+            color: @TEXT@;
+        }
+        .cs-header {
+            background-color: @BAR_BG@;
+            border-bottom: 1px solid @BAR_BORDER@;
+            padding: 8px 14px;
+        }
+        .cs-dot {
+            min-width: 12px; min-height: 12px;
+            padding: 0; margin: 0;
+            border-radius: 999px;
+            border: 1px solid rgba(0, 0, 0, 0.18);
+        }
+        .cs-dot-close { background-color: #ff5f57; }
+        .cs-dot-min   { background-color: #febc2e; }
+        .cs-dot-max   { background-color: #28c840; }
+        .cs-win-title {
+            font-weight: 600;
+            font-size: 13px;
+            color: @TEXT@;
+        }
+        .cs-sidebar {
+            background-color: @SIDEBAR@;
+        }
+        .cs-paned > separator {
+            background-color: @BAR_BORDER@;
+            min-width: 1px;
+        }
+        .cs-nav-btn {
+            background: transparent;
+            border: 1px solid transparent;
+            border-radius: 9px;
+            padding: 6px 10px;
+            margin: 1px 8px;
+            color: @TEXT@;
+        }
+        .cs-nav-btn:hover {
+            background-color: @HOVER@;
+        }
+        .cs-nav-btn.active {
+            background-color: @ACCENT@;
+            color: #ffffff;
+        }
+        .cs-nav-btn.active label {
+            color: #ffffff;
+            font-weight: 600;
+        }
+        .cs-nav-badge {
+            min-width: 24px; min-height: 24px;
+            border-radius: 6px;
+        }
+        .cs-nav-badge image {
+            color: #ffffff;
+        }
+        .cs-page-title {
+            font-size: 20px;
+            font-weight: 700;
+            color: @TEXT@;
+        }
+        .cs-section-hdr {
+            font-size: 11.5px;
+            font-weight: 700;
+            color: @TEXT_MUTED@;
+            margin-top: 4px;
+            margin-bottom: 2px;
+            margin-left: 4px;
+        }
+        .cs-card {
+            background-color: @SURFACE@;
+            border: 1px solid @CARD_BORDER@;
+            border-radius: 12px;
+        }
+        .cs-row {
+            padding: 10px 14px;
+            min-height: 26px;
+        }
+        .cs-row-title {
+            font-size: 13px;
+            color: @TEXT@;
+        }
+        .cs-muted {
+            font-size: 11.5px;
+            color: @TEXT_MUTED@;
+        }
+        .cs-mono {
+            font-family: "JetBrains Mono", monospace;
+            font-size: 12px;
+            color: @TEXT@;
+        }
+        .cs-sep {
+            background-color: @BAR_BORDER@;
+            min-height: 1px;
+            margin-left: 14px;
+        }
+        .cs-btn {
+            background-color: @CARD_BG@;
+            border: 1px solid @CARD_BORDER@;
+            border-radius: 8px;
+            padding: 5px 12px;
+            color: @TEXT@;
+            font-size: 12px;
+        }
+        .cs-btn:hover {
+            background-color: @HOVER@;
+        }
+        .cs-btn.active {
+            background-color: @ACCENT_SOFT@;
+            border-color: @SEL_BORDER@;
+            color: @ACCENT@;
+            font-weight: 600;
+        }
+        .cs-btn-primary {
+            background-color: @ACCENT@;
+            border: 1px solid @ACCENT@;
+            border-radius: 8px;
+            padding: 6px 15px;
+            color: #ffffff;
+            font-weight: 600;
+            font-size: 12.5px;
+        }
+        .cs-btn-success {
+            background-color: @SUCCESS@;
+            border: 1px solid @SUCCESS@;
+            border-radius: 8px;
+            padding: 6px 15px;
+            color: #ffffff;
+            font-weight: 600;
+            font-size: 12.5px;
+        }
+        .cs-btn-danger {
+            background-color: @DANGER_SOFT@;
+            border: 1px solid @DANGER@;
+            border-radius: 8px;
+            padding: 5px 11px;
+            color: @DANGER@;
+            font-weight: 600;
+            font-size: 12px;
+        }
+        .cs-chip {
+            background-color: @CARD_BG@;
+            border: 1px solid @CARD_BORDER@;
+            border-radius: 999px;
+            padding: 3px 11px;
+            font-size: 11.5px;
+            color: @TEXT_SEC@;
+        }
+        .cs-chip:hover {
+            background-color: @HOVER@;
+        }
+        .cs-chip.active {
+            background-color: @ACCENT@;
+            border-color: @ACCENT@;
+            color: #ffffff;
+            font-weight: 600;
+        }
+        .cs-theme-tile {
+            background-color: @SURFACE_ALT@;
+            border: 2px solid @CARD_BORDER@;
+            border-radius: 12px;
+            padding: 12px;
+        }
+        .cs-theme-tile.active {
+            border-color: @ACCENT@;
+        }
+        .cs-icon-box {
+            background-color: @SURFACE_ALT@;
+            border: 1px solid @CARD_BORDER@;
+            border-radius: 14px;
+        }
+        .cs-cand-btn {
+            background-color: @SURFACE_ALT@;
+            border: 1px solid @CARD_BORDER@;
+            border-radius: 9px;
+            padding: 4px;
+        }
+        .cs-cand-btn.active {
+            border: 2px solid @ACCENT@;
+            background-color: @ACCENT_SOFT@;
+        }
+        .cs-action-bar {
+            background-color: @SURFACE@;
+            border: 1px solid @CARD_BORDER@;
+            border-radius: 12px;
+            padding: 10px 14px;
+            min-height: 36px;
+        }
+        .cs-action-bar.success {
+            background-color: @SUCCESS_SOFT@;
+            border-color: @SUCCESS@;
+        }
+        .cs-action-bar.error {
+            background-color: @DANGER_SOFT@;
+            border-color: @DANGER@;
+        }
+        .cs-ok-text {
+            color: @SUCCESS@;
+            font-size: 12.5px;
+            font-weight: 600;
+        }
+        .cs-err-text {
+            color: @DANGER@;
+            font-size: 12.5px;
+            font-weight: 600;
+        }
+        .cs-pill-on {
+            background-color: @SUCCESS_SOFT@;
+            color: @SUCCESS@;
+            border-radius: 999px;
+            padding: 2px 9px;
+            font-size: 11px;
+            font-weight: 600;
+        }
+        .cs-pill-err {
+            background-color: @DANGER_SOFT@;
+            color: @DANGER@;
+            border-radius: 999px;
+            padding: 2px 9px;
+            font-size: 11px;
+            font-weight: 600;
+        }
+        .cs-pill-off {
+            background-color: @CARD_BG@;
+            color: @TEXT_MUTED@;
+            border-radius: 999px;
+            padding: 2px 9px;
+            font-size: 11px;
+            font-weight: 600;
+        }
+        .cs-keycap {
+            background-color: @SURFACE_ALT@;
+            color: @TEXT@;
+            border: 1px solid @CARD_BORDER@;
+            border-bottom-width: 2px;
+            border-radius: 6px;
+            padding: 2px 7px;
+            font-family: "JetBrains Mono", monospace;
+            font-size: 11px;
+            font-weight: 600;
+        }
+        .cs-keycap-btn {
+            background-color: transparent;
+            border: 1px solid transparent;
+            border-radius: 9px;
+            padding: 4px 8px;
+            min-height: 30px;
+        }
+        .cs-keycap-btn:hover {
+            background-color: @HOVER@;
+            border-color: @CARD_BORDER@;
+        }
+        .cs-keycap-btn.recording {
+            background-color: @ACCENT_SOFT@;
+            border: 1.5px solid @ACCENT@;
+            color: @ACCENT@;
+        }
+        .cs-keycap-rec-lbl {
+            color: @ACCENT@;
+            font-size: 12px;
+            font-weight: 600;
+            padding: 0 4px;
+        }
+        .cs-badge-mod {
+            background-color: rgba(255, 159, 10, 0.18);
+            color: #ff9f0a;
+            border-radius: 999px;
+            padding: 1px 7px;
+            font-size: 10.5px;
+            font-weight: 600;
+        }
+        .cs-badge-custom {
+            background-color: @ACCENT_SOFT@;
+            color: @ACCENT@;
+            border-radius: 999px;
+            padding: 1px 7px;
+            font-size: 10.5px;
+            font-weight: 600;
+        }
+        .cs-recorder-box {
+            background-color: @SURFACE_ALT@;
+            border: 2px dashed @ACCENT@;
+            border-radius: 12px;
+            padding: 18px 14px;
+        }
+        progressbar.cs-audio-meter trough {
+            min-height: 7px;
+            border-radius: 999px;
+            background-color: @CARD_BG@;
+            border: 1px solid @CARD_BORDER@;
+        }
+        progressbar.cs-audio-meter progress {
+            min-height: 7px;
+            border-radius: 999px;
+            background-color: @SUCCESS@;
+        }
+        .cs-dev-icon {
+            color: @TEXT_SEC@;
+        }
+        entry {
+            background-color: @SURFACE_ALT@;
+            color: @TEXT@;
+            border: 1px solid @CARD_BORDER@;
+            border-radius: 8px;
+            min-height: 30px;
+        }
+"##;
+
+fn build_css(name: &str) -> String {
+    let t = theme_tokens(name);
+    let mut css = CSS_TEMPLATE
+        .replace("@BG@", t.bg)
+        .replace("@SIDEBAR@", t.sidebar)
+        .replace("@SURFACE_ALT@", t.surface_alt)
+        .replace("@SURFACE@", t.surface)
+        .replace("@BAR_BG@", t.bar_bg)
+        .replace("@BAR_BORDER@", t.bar_border)
+        .replace("@CARD_BG@", t.card_bg)
+        .replace("@CARD_BORDER@", t.card_border)
+        .replace("@HOVER@", t.hover)
+        .replace("@SEL_BORDER@", t.sel_border)
+        .replace("@TEXT_MUTED@", t.text_muted)
+        .replace("@TEXT_SEC@", t.text_sec)
+        .replace("@TEXT@", t.text)
+        .replace("@ACCENT_SOFT@", t.accent_soft)
+        .replace("@ACCENT@", t.accent)
+        .replace("@SUCCESS_SOFT@", t.success_soft)
+        .replace("@SUCCESS@", t.success)
+        .replace("@DANGER_SOFT@", t.danger_soft)
+        .replace("@DANGER@", t.danger);
+    for (key, bg_hex, accent_hex) in [
+        ("dark", "#11151e", "#5b9bf8"),
+        ("light", "#f7f9fc", "#2f6feb"),
+        ("warm", "#f7f0e4", "#c05621"),
+    ] {
+        css.push_str(&format!(
+            ".sw-{key} {{ background: linear-gradient(135deg, {bg_hex} 65%, {accent_hex} 100%); border-radius: 8px; border: 1px solid rgba(128,128,128,0.25); }}\n"
+        ));
+    }
+    for group in NAV_GROUPS {
+        for (key, _label, _icon, badge_hex) in group.iter() {
+            css.push_str(&format!(
+                ".badge-{key} {{ background-color: {badge_hex}; }}\n"
+            ));
+        }
+    }
+    css
+}
+
+#[derive(Clone)]
+pub(crate) struct PwrStage {
+    pub label: gtk::Label,
+    pub spin: gtk::SpinButton,
+    pub presets: Vec<(i64, gtk::Button)>,
+}
+
+thread_local! {
+    static CURRENT_WINDOW: RefCell<Weak<SettingsWindow>> = RefCell::new(Weak::new());
+}
+
+pub(crate) fn current_settings_window() -> Rc<SettingsWindow> {
+    CURRENT_WINDOW.with(|slot| {
+        slot.borrow()
+            .upgrade()
+            .expect("settings window anchor is initialized while callbacks run")
+    })
+}
+
+/// Launch a detached process matching Python `_launch_detached`.
+pub(crate) fn launch_detached(argv: &[String]) {
+    let _ = spawn_detached(argv, None);
+}
+
+pub(crate) struct SettingsWindow {
+    pub(crate) window: adw::ApplicationWindow,
+    css: gtk::CssProvider,
+    pub(crate) theme_name: RefCell<String>,
+    pub(crate) current_page: RefCell<String>,
+    pub(crate) syncing_controls: Cell<bool>,
+    pub(crate) stack: gtk::Stack,
+    pub(crate) side_box: gtk::Box,
+    pub(crate) header_title: gtk::Label,
+    pub(crate) search_entry: gtk::SearchEntry,
+    pub(crate) nav_buttons: RefCell<HashMap<String, gtk::Button>>,
+    pub(crate) nav_items: RefCell<Vec<(String, String, gtk::Button)>>,
+    pub(crate) nav_groups_ui:
+        RefCell<Vec<(Option<gtk::Separator>, Vec<(String, String, gtk::Button)>)>>,
+    pub(crate) nav_empty_lbl: gtk::Label,
+    pub(crate) built_pages: RefCell<HashSet<String>>,
+    pub(crate) settings: RefCell<Value>,
+    settings_mon: RefCell<Option<gio::FileMonitor>>,
+
+    // About
+    pub(crate) about_hypr: OnceCell<gtk::Label>,
+    pub(crate) about_wm: OnceCell<gtk::Label>,
+
+    // Network
+    pub(crate) net_wifi_sw: OnceCell<gtk::Switch>,
+    pub(crate) net_list_card: OnceCell<gtk::Box>,
+
+    // Bluetooth
+    pub(crate) bt_sw: OnceCell<gtk::Switch>,
+    pub(crate) bt_list_card: OnceCell<gtk::Box>,
+
+    // Appearance
+    pub(crate) theme_tiles: RefCell<HashMap<String, gtk::Button>>,
+
+    // Wallpaper
+    pub(crate) wp_flow: OnceCell<gtk::FlowBox>,
+
+    // Dock
+    pub(crate) dock_sz_lbl: OnceCell<gtk::Label>,
+    pub(crate) fm_lbl: OnceCell<gtk::Label>,
+
+    // Desktop app creator
+    pub(crate) app_src_entry: OnceCell<gtk::Entry>,
+    pub(crate) app_dst_entry: OnceCell<gtk::Entry>,
+    pub(crate) app_name_entry: OnceCell<gtk::Entry>,
+    pub(crate) app_slug_entry: OnceCell<gtk::Entry>,
+    pub(crate) app_cmt_entry: OnceCell<gtk::Entry>,
+    pub(crate) app_args_entry: OnceCell<gtk::Entry>,
+    pub(crate) app_wm_entry: OnceCell<gtk::Entry>,
+    pub(crate) app_inspect_btn: OnceCell<gtk::Button>,
+    pub(crate) app_kind_lbl: OnceCell<gtk::Label>,
+    pub(crate) app_dl_flow: OnceCell<gtk::FlowBox>,
+    pub(crate) app_icon_preview: OnceCell<gtk::Image>,
+    pub(crate) app_icon_title: OnceCell<gtk::Label>,
+    pub(crate) app_icon_path_lbl: OnceCell<gtk::Label>,
+    pub(crate) app_cand_box: OnceCell<gtk::Box>,
+    pub(crate) app_archive_exec_dd: OnceCell<gtk::DropDown>,
+    pub(crate) app_archive_row: OnceCell<gtk::Box>,
+    pub(crate) app_mode_desc_row: OnceCell<gtk::Box>,
+    pub(crate) app_term_sw: OnceCell<gtk::Switch>,
+    pub(crate) app_pin_sw: OnceCell<gtk::Switch>,
+    pub(crate) app_action_bar: OnceCell<gtk::Box>,
+    pub(crate) app_status_lbl: OnceCell<gtk::Label>,
+    pub(crate) app_launch_new_btn: OnceCell<gtk::Button>,
+    pub(crate) app_overwrite_btn: OnceCell<gtk::Button>,
+    pub(crate) app_create_btn: OnceCell<gtk::Button>,
+    pub(crate) app_managed_hdr: OnceCell<gtk::Label>,
+    pub(crate) app_managed_card: OnceCell<gtk::Box>,
+    pub(crate) app_selected_icon: RefCell<String>,
+    pub(crate) app_selected_icon_label: RefCell<String>,
+    pub(crate) app_copy_mode: RefCell<String>,
+    pub(crate) app_category: RefCell<String>,
+    pub(crate) app_last_entry: RefCell<Option<Value>>,
+    pub(crate) app_created_timer: RefCell<Option<glib::SourceId>>,
+    pub(crate) app_cat_buttons: RefCell<HashMap<String, gtk::Button>>,
+    pub(crate) app_mode_buttons: RefCell<HashMap<String, gtk::Button>>,
+    pub(crate) app_preset_buttons: RefCell<Vec<(String, gtk::Button)>>,
+    pub(crate) app_is_archive: Cell<bool>,
+    pub(crate) app_archive_execs: RefCell<Vec<String>>,
+
+    // Autostart & systemd manager
+    pub(crate) as_sess_pill: OnceCell<gtk::Label>,
+    pub(crate) as_xdg_pill: OnceCell<gtk::Label>,
+    pub(crate) as_summary_lbl: OnceCell<gtk::Label>,
+    pub(crate) as_name_entry: OnceCell<gtk::Entry>,
+    pub(crate) as_exec_entry: OnceCell<gtk::Entry>,
+    pub(crate) as_delay_buttons: RefCell<HashMap<i64, gtk::Button>>,
+    pub(crate) as_delay: Cell<i64>,
+    pub(crate) as_icon: RefCell<String>,
+    pub(crate) as_restart_sw: OnceCell<gtk::Switch>,
+    pub(crate) as_startnow_sw: OnceCell<gtk::Switch>,
+    pub(crate) as_action_bar: OnceCell<gtk::Box>,
+    pub(crate) as_status_lbl: OnceCell<gtk::Label>,
+    pub(crate) as_add_btn: OnceCell<gtk::Button>,
+    pub(crate) as_list_hdr: OnceCell<gtk::Label>,
+    pub(crate) as_svc_hdr: OnceCell<gtk::Label>,
+    pub(crate) as_list_card: OnceCell<gtk::Box>,
+    pub(crate) as_svc_card: OnceCell<gtk::Box>,
+    pub(crate) as_installed_apps: RefCell<Vec<Value>>,
+
+    // Displays
+    pub(crate) disp_card: OnceCell<gtk::Box>,
+
+    // Power
+    pub(crate) pwr_status_pill: OnceCell<gtk::Label>,
+    pub(crate) pwr_profile_box: OnceCell<gtk::Box>,
+    pub(crate) pwr_profile_buttons: RefCell<HashMap<String, gtk::Button>>,
+    pub(crate) pwr_idle_sw: OnceCell<gtk::Switch>,
+    pub(crate) pwr_ac_sw: OnceCell<gtk::Switch>,
+    pub(crate) pwr_msg_lbl: OnceCell<gtk::Label>,
+    pub(crate) pwr_stage_controls: RefCell<HashMap<String, PwrStage>>,
+
+    // Notifications: local controls only
+
+    // Sound
+    pub(crate) snd_summary_lbl: OnceCell<gtk::Label>,
+    pub(crate) snd_sink_card: OnceCell<gtk::Box>,
+    pub(crate) snd_source_card: OnceCell<gtk::Box>,
+    pub(crate) vol_lbl: OnceCell<gtk::Label>,
+    pub(crate) mic_lbl: OnceCell<gtk::Label>,
+    pub(crate) vol_scale: OnceCell<gtk::Scale>,
+    pub(crate) mic_scale: OnceCell<gtk::Scale>,
+    pub(crate) vol_mute_btn: OnceCell<gtk::Button>,
+    pub(crate) mic_mute_btn: OnceCell<gtk::Button>,
+    pub(crate) vol_sub_lbl: OnceCell<gtk::Label>,
+    pub(crate) mic_sub_lbl: OnceCell<gtk::Label>,
+    pub(crate) snd_test_btns: RefCell<Vec<gtk::Button>>,
+    pub(crate) snd_test_sub_lbl: OnceCell<gtk::Label>,
+    pub(crate) snd_meter: OnceCell<gtk::ProgressBar>,
+    pub(crate) snd_meter_lbl: OnceCell<gtk::Label>,
+    pub(crate) sound: RefCell<SoundState>,
+
+    // Shortcuts manager
+    pub(crate) kb_search_entry: OnceCell<gtk::SearchEntry>,
+    pub(crate) kb_count_pill: OnceCell<gtk::Label>,
+    pub(crate) kb_cat_filter: RefCell<String>,
+    pub(crate) kb_mod_filter: RefCell<String>,
+    pub(crate) kb_cat_buttons: RefCell<HashMap<String, gtk::Button>>,
+    pub(crate) kb_mod_buttons: RefCell<HashMap<String, gtk::Button>>,
+    pub(crate) kb_keycap_btns: RefCell<HashMap<String, gtk::Button>>,
+    pub(crate) kb_recording_id: RefCell<String>,
+    pub(crate) kb_recording_item: RefCell<Option<Value>>,
+    pub(crate) kb_pending_conflict: RefCell<Option<(Value, String)>>,
+    pub(crate) kb_status_bar: OnceCell<gtk::Box>,
+    pub(crate) kb_status_lbl: OnceCell<gtk::Label>,
+    pub(crate) kb_force_btn: OnceCell<gtk::Button>,
+    pub(crate) kb_list_card: OnceCell<gtk::Box>,
+    pub(crate) kb_items: RefCell<Vec<Value>>,
+
+    // Touchpad
+    pub(crate) tp_sw: OnceCell<gtk::Switch>,
+
+    // Fonts: local controls only
+
+    // Language
+    pub(crate) lang_lbl: OnceCell<gtk::Label>,
+    pub(crate) tz_lbl: OnceCell<gtk::Label>,
+}
+
+impl SettingsWindow {
+    pub(crate) fn new(app: &impl IsA<gtk::Application>, initial_page: &str) -> Rc<Self> {
+        let window = adw::ApplicationWindow::new(app);
+        window.set_title(Some("系统设置"));
+        window.add_css_class("clarity-settings-win");
+        window.set_default_size(960, 680);
+        window.set_size_request(760, 520);
+
+        let css = gtk::CssProvider::new();
+        if let Some(display) = gdk::Display::default() {
+            gtk::style_context_add_provider_for_display(
+                &display,
+                &css,
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
+        }
+
+        let settings = read_settings();
+        let mut theme_name = settings
+            .get("themeVariant")
+            .and_then(Value::as_str)
+            .unwrap_or("dark")
+            .to_lowercase();
+        if !matches!(theme_name.as_str(), "dark" | "light" | "warm") {
+            theme_name = "dark".to_string();
+        }
+
+        let window_clone = window.clone();
+        let (header_title, search_entry, stack, side_box) = Self::build_chrome(&window_clone);
+
+        let st = Rc::new(Self {
+            window,
+            css,
+            theme_name: RefCell::new(theme_name),
+            current_page: RefCell::new(initial_page.to_string()),
+            syncing_controls: Cell::new(false),
+            stack,
+            side_box,
+            header_title,
+            search_entry,
+            nav_buttons: RefCell::new(HashMap::new()),
+            nav_items: RefCell::new(Vec::new()),
+            nav_groups_ui: RefCell::new(Vec::new()),
+            nav_empty_lbl: gtk::Label::new(Some("未找到匹配的设置项")),
+            built_pages: RefCell::new(HashSet::new()),
+            settings: RefCell::new(settings),
+            settings_mon: RefCell::new(None),
+            about_hypr: OnceCell::new(),
+            about_wm: OnceCell::new(),
+            net_wifi_sw: OnceCell::new(),
+            net_list_card: OnceCell::new(),
+            bt_sw: OnceCell::new(),
+            bt_list_card: OnceCell::new(),
+            theme_tiles: RefCell::new(HashMap::new()),
+            wp_flow: OnceCell::new(),
+            dock_sz_lbl: OnceCell::new(),
+            fm_lbl: OnceCell::new(),
+            app_src_entry: OnceCell::new(),
+            app_dst_entry: OnceCell::new(),
+            app_name_entry: OnceCell::new(),
+            app_slug_entry: OnceCell::new(),
+            app_cmt_entry: OnceCell::new(),
+            app_args_entry: OnceCell::new(),
+            app_wm_entry: OnceCell::new(),
+            app_inspect_btn: OnceCell::new(),
+            app_kind_lbl: OnceCell::new(),
+            app_dl_flow: OnceCell::new(),
+            app_icon_preview: OnceCell::new(),
+            app_icon_title: OnceCell::new(),
+            app_icon_path_lbl: OnceCell::new(),
+            app_cand_box: OnceCell::new(),
+            app_archive_exec_dd: OnceCell::new(),
+            app_archive_row: OnceCell::new(),
+            app_mode_desc_row: OnceCell::new(),
+            app_term_sw: OnceCell::new(),
+            app_pin_sw: OnceCell::new(),
+            app_action_bar: OnceCell::new(),
+            app_status_lbl: OnceCell::new(),
+            app_launch_new_btn: OnceCell::new(),
+            app_overwrite_btn: OnceCell::new(),
+            app_create_btn: OnceCell::new(),
+            app_managed_hdr: OnceCell::new(),
+            app_managed_card: OnceCell::new(),
+            app_selected_icon: RefCell::new(String::new()),
+            app_selected_icon_label: RefCell::new(String::new()),
+            app_copy_mode: RefCell::new("file".to_string()),
+            app_category: RefCell::new("Utility".to_string()),
+            app_last_entry: RefCell::new(None),
+            app_created_timer: RefCell::new(None),
+            app_cat_buttons: RefCell::new(HashMap::new()),
+            app_mode_buttons: RefCell::new(HashMap::new()),
+            app_preset_buttons: RefCell::new(Vec::new()),
+            app_is_archive: Cell::new(false),
+            app_archive_execs: RefCell::new(Vec::new()),
+            as_sess_pill: OnceCell::new(),
+            as_xdg_pill: OnceCell::new(),
+            as_summary_lbl: OnceCell::new(),
+            as_name_entry: OnceCell::new(),
+            as_exec_entry: OnceCell::new(),
+            as_delay_buttons: RefCell::new(HashMap::new()),
+            as_delay: Cell::new(0),
+            as_icon: RefCell::new("system-run-symbolic".to_string()),
+            as_restart_sw: OnceCell::new(),
+            as_startnow_sw: OnceCell::new(),
+            as_action_bar: OnceCell::new(),
+            as_status_lbl: OnceCell::new(),
+            as_add_btn: OnceCell::new(),
+            as_list_hdr: OnceCell::new(),
+            as_svc_hdr: OnceCell::new(),
+            as_list_card: OnceCell::new(),
+            as_svc_card: OnceCell::new(),
+            as_installed_apps: RefCell::new(Vec::new()),
+            disp_card: OnceCell::new(),
+            pwr_status_pill: OnceCell::new(),
+            pwr_profile_box: OnceCell::new(),
+            pwr_profile_buttons: RefCell::new(HashMap::new()),
+            pwr_idle_sw: OnceCell::new(),
+            pwr_ac_sw: OnceCell::new(),
+            pwr_msg_lbl: OnceCell::new(),
+            pwr_stage_controls: RefCell::new(HashMap::new()),
+            snd_summary_lbl: OnceCell::new(),
+            snd_sink_card: OnceCell::new(),
+            snd_source_card: OnceCell::new(),
+            vol_lbl: OnceCell::new(),
+            mic_lbl: OnceCell::new(),
+            vol_scale: OnceCell::new(),
+            mic_scale: OnceCell::new(),
+            vol_mute_btn: OnceCell::new(),
+            mic_mute_btn: OnceCell::new(),
+            vol_sub_lbl: OnceCell::new(),
+            mic_sub_lbl: OnceCell::new(),
+            snd_test_btns: RefCell::new(Vec::new()),
+            snd_test_sub_lbl: OnceCell::new(),
+            snd_meter: OnceCell::new(),
+            snd_meter_lbl: OnceCell::new(),
+            sound: RefCell::new(SoundState::default()),
+            kb_search_entry: OnceCell::new(),
+            kb_count_pill: OnceCell::new(),
+            kb_cat_filter: RefCell::new("all".to_string()),
+            kb_mod_filter: RefCell::new("all".to_string()),
+            kb_cat_buttons: RefCell::new(HashMap::new()),
+            kb_mod_buttons: RefCell::new(HashMap::new()),
+            kb_keycap_btns: RefCell::new(HashMap::new()),
+            kb_recording_id: RefCell::new(String::new()),
+            kb_recording_item: RefCell::new(None),
+            kb_pending_conflict: RefCell::new(None),
+            kb_status_bar: OnceCell::new(),
+            kb_status_lbl: OnceCell::new(),
+            kb_force_btn: OnceCell::new(),
+            kb_list_card: OnceCell::new(),
+            kb_items: RefCell::new(Vec::new()),
+            tp_sw: OnceCell::new(),
+            lang_lbl: OnceCell::new(),
+            tz_lbl: OnceCell::new(),
+        });
+
+        CURRENT_WINDOW.with(|slot| {
+            *slot.borrow_mut() = Rc::downgrade(&st);
+        });
+
+        st.populate_sidebar();
+        st.install_shortcuts();
+        let theme = st.theme_name.borrow().clone();
+        st.apply_theme(&theme);
+        st.watch_settings();
+
+        let st_close = st.clone();
+        st.window.connect_close_request(move |_| {
+            st_close.sound_stop_monitors();
+            glib::Propagation::Proceed
+        });
+
+        st.select_page(initial_page);
+        st
+    }
+
+    fn build_chrome(
+        window: &adw::ApplicationWindow,
+    ) -> (gtk::Label, gtk::SearchEntry, gtk::Stack, gtk::Box) {
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+
+        let handle = gtk::WindowHandle::new();
+        let hbar = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        hbar.add_css_class("cs-header");
+
+        let lights = gtk::Box::new(gtk::Orientation::Horizontal, 7);
+        lights.set_valign(gtk::Align::Center);
+
+        let close_btn = gtk::Button::new();
+        close_btn.add_css_class("cs-dot");
+        close_btn.add_css_class("cs-dot-close");
+        close_btn.set_tooltip_text(Some("关闭"));
+        close_btn.set_focusable(false);
+        {
+            let w = window.clone();
+            close_btn.connect_clicked(move |_| w.close());
+        }
+        lights.append(&close_btn);
+
+        let min_btn = gtk::Button::new();
+        min_btn.add_css_class("cs-dot");
+        min_btn.add_css_class("cs-dot-min");
+        min_btn.set_tooltip_text(Some("最小化"));
+        min_btn.set_focusable(false);
+        {
+            let w = window.clone();
+            min_btn.connect_clicked(move |_| w.minimize());
+        }
+        lights.append(&min_btn);
+
+        let max_btn = gtk::Button::new();
+        max_btn.add_css_class("cs-dot");
+        max_btn.add_css_class("cs-dot-max");
+        max_btn.set_tooltip_text(Some("最大化 / 还原"));
+        max_btn.set_focusable(false);
+        {
+            let w = window.clone();
+            max_btn.connect_clicked(move |_| toggle_maximize_window(&w));
+        }
+        lights.append(&max_btn);
+        hbar.append(&lights);
+
+        let header_title = gtk::Label::new(Some("系统设置"));
+        header_title.add_css_class("cs-win-title");
+        header_title.set_margin_start(6);
+        hbar.append(&header_title);
+
+        let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        spacer.set_hexpand(true);
+        hbar.append(&spacer);
+
+        let search_entry = gtk::SearchEntry::new();
+        search_entry.set_placeholder_text(Some("搜索设置项…"));
+        search_entry.set_size_request(210, -1);
+        hbar.append(&search_entry);
+
+        let dbl = gtk::GestureClick::new();
+        dbl.set_button(1);
+        {
+            let w = window.clone();
+            dbl.connect_pressed(move |_g, n_press, _x, _y| {
+                if n_press == 2 {
+                    toggle_maximize_window(&w);
+                }
+            });
+        }
+        hbar.add_controller(dbl);
+
+        handle.set_child(Some(&hbar));
+        root.append(&handle);
+
+        let paned = gtk::Paned::new(gtk::Orientation::Horizontal);
+        paned.add_css_class("cs-paned");
+        paned.set_vexpand(true);
+        paned.set_position(236);
+        paned.set_shrink_start_child(false);
+        paned.set_shrink_end_child(false);
+
+        let side_scroll = gtk::ScrolledWindow::new();
+        side_scroll.add_css_class("cs-sidebar");
+        side_scroll.set_size_request(210, -1);
+        side_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+
+        let side_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        side_box.set_margin_top(10);
+        side_box.set_margin_bottom(12);
+        side_scroll.set_child(Some(&side_box));
+        paned.set_start_child(Some(&side_scroll));
+
+        let stack = gtk::Stack::new();
+        stack.set_transition_type(gtk::StackTransitionType::Crossfade);
+        stack.set_transition_duration(120);
+        stack.set_hexpand(true);
+        stack.set_vexpand(true);
+        paned.set_end_child(Some(&stack));
+
+        root.append(&paned);
+        window.set_content(Some(&root));
+
+        (header_title, search_entry, stack, side_box)
+    }
+
+    fn populate_sidebar(self: &Rc<Self>) {
+        let side_box = self.side_box.clone();
+
+        for (gi_idx, group) in NAV_GROUPS.iter().enumerate() {
+            let sep = if gi_idx > 0 {
+                let sep = gtk::Separator::new(gtk::Orientation::Horizontal);
+                sep.set_margin_top(5);
+                sep.set_margin_bottom(5);
+                sep.set_margin_start(14);
+                sep.set_margin_end(14);
+                side_box.append(&sep);
+                Some(sep)
+            } else {
+                None
+            };
+            let mut group_items = Vec::new();
+            for (key, label, icon_name, badge_hex) in group.iter() {
+                let btn = self.make_nav_button(key, label, icon_name, badge_hex);
+                self.nav_buttons
+                    .borrow_mut()
+                    .insert((*key).to_string(), btn.clone());
+                let entry = ((*key).to_string(), (*label).to_string(), btn.clone());
+                self.nav_items.borrow_mut().push(entry.clone());
+                group_items.push(entry);
+                side_box.append(&btn);
+            }
+            self.nav_groups_ui.borrow_mut().push((sep, group_items));
+        }
+
+        self.nav_empty_lbl.set_margin_top(24);
+        self.nav_empty_lbl.set_halign(gtk::Align::Center);
+        self.nav_empty_lbl.set_visible(false);
+        self.nav_empty_lbl.add_css_class("cs-muted");
+        side_box.append(&self.nav_empty_lbl);
+    }
+
+    fn make_nav_button(
+        self: &Rc<Self>,
+        key: &str,
+        label: &str,
+        icon_name: &str,
+        _badge_hex: &str,
+    ) -> gtk::Button {
+        let btn = gtk::Button::new();
+        btn.add_css_class("cs-nav-btn");
+        btn.set_has_frame(false);
+
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        let badge = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        badge.add_css_class("cs-nav-badge");
+        badge.add_css_class(&format!("badge-{key}"));
+        badge.set_valign(gtk::Align::Center);
+        badge.set_halign(gtk::Align::Center);
+
+        let ic = gtk::Image::from_icon_name(icon_name);
+        ic.set_pixel_size(14);
+        ic.set_margin_start(5);
+        ic.set_margin_end(5);
+        ic.set_margin_top(5);
+        ic.set_margin_bottom(5);
+        badge.append(&ic);
+        row.append(&badge);
+
+        let lbl = gtk::Label::new(Some(label));
+        lbl.set_xalign(0.0);
+        lbl.set_hexpand(true);
+        row.append(&lbl);
+
+        btn.set_child(Some(&row));
+        let st = self.clone();
+        let key_s = key.to_string();
+        btn.connect_clicked(move |_| st.select_page(&key_s));
+        btn
+    }
+
+    fn watch_settings(self: &Rc<Self>) {
+        let file = gio::File::for_path(settings_file());
+        if let Ok(mon) = file.monitor_file(gio::FileMonitorFlags::empty(), None::<&gio::Cancellable>) {
+            let st = Rc::downgrade(self);
+            mon.connect_changed(move |_m, _f, _other, _ev| {
+                if let Some(st) = st.upgrade() {
+                    st.on_settings_file_changed();
+                }
+            });
+            *self.settings_mon.borrow_mut() = Some(mon);
+        }
+    }
+
+    fn on_settings_file_changed(&self) {
+        let settings = read_settings();
+        *self.settings.borrow_mut() = settings.clone();
+        let nxt = settings
+            .get("themeVariant")
+            .and_then(Value::as_str)
+            .unwrap_or("dark")
+            .to_lowercase();
+        if matches!(nxt.as_str(), "dark" | "light" | "warm")
+            && nxt != self.theme_name.borrow().as_str()
+        {
+            self.apply_theme(&nxt);
+        }
+    }
+
+    pub(crate) fn apply_theme(&self, name: &str) {
+        let name = if matches!(name, "dark" | "light" | "warm") {
+            name
+        } else {
+            "dark"
+        };
+        *self.theme_name.borrow_mut() = name.to_string();
+        let t = theme_tokens(name);
+        let sm = adw::StyleManager::default();
+        sm.set_color_scheme(if t.dark_scheme {
+            adw::ColorScheme::ForceDark
+        } else {
+            adw::ColorScheme::ForceLight
+        });
+        self.css.load_from_string(&build_css(name));
+    }
+
+    fn install_shortcuts(self: &Rc<Self>) {
+        let rec_ctrl = gtk::EventControllerKey::new();
+        rec_ctrl.set_propagation_phase(gtk::PropagationPhase::Capture);
+        {
+            let st = self.clone();
+            rec_ctrl.connect_key_pressed(move |ctrl, keyval, keycode, state| {
+                st.on_kb_capture_key_pressed(ctrl, keyval, keycode, state)
+            });
+        }
+        {
+            let st = self.clone();
+            rec_ctrl.connect_key_released(move |ctrl, keyval, keycode, state| {
+                st.on_kb_capture_key_released(ctrl, keyval, keycode, state);
+            });
+        }
+        self.window.add_controller(rec_ctrl);
+
+        let ctrl = gtk::EventControllerKey::new();
+        {
+            let st = self.clone();
+            ctrl.connect_key_pressed(move |_ctrl, keyval, _keycode, state| {
+                st.on_key_pressed(keyval, state)
+            });
+        }
+        self.window.add_controller(ctrl);
+
+        // Search wiring once chrome exists.
+        let se = self.search_entry.clone();
+        {
+            let st = self.clone();
+            se.connect_search_changed(move |entry| st.on_search_changed(entry));
+        }
+        {
+            let st = self.clone();
+            se.connect_activate(move |_entry| st.on_search_activate());
+        }
+        {
+            let st = self.clone();
+            let focus = gtk::EventControllerFocus::new();
+            focus.connect_enter(move |_c| st.kb_cancel_recording(false));
+            se.add_controller(focus);
+        }
+    }
+
+    pub(crate) fn on_search_changed(&self, entry: &gtk::SearchEntry) {
+        let q = entry.text().trim().to_lowercase();
+        let mut seen_visible_group = false;
+        let mut total_visible = 0usize;
+        let groups = self.nav_groups_ui.borrow().clone();
+        for (sep, items) in groups {
+            let mut group_has_visible = false;
+            for (key, label, btn) in &items {
+                let vis = q.is_empty()
+                    || label.to_lowercase().contains(&q)
+                    || key.to_lowercase().contains(&q);
+                btn.set_visible(vis);
+                if vis {
+                    group_has_visible = true;
+                    total_visible += 1;
+                }
+            }
+            if let Some(sep) = sep {
+                sep.set_visible(group_has_visible && seen_visible_group);
+            }
+            if group_has_visible {
+                seen_visible_group = true;
+            }
+        }
+        self.nav_empty_lbl.set_visible(total_visible == 0);
+    }
+
+    pub(crate) fn on_search_activate(&self) {
+        let items = self.nav_items.borrow().clone();
+        for (key, _label, btn) in items {
+            if btn.is_visible() {
+                let st = current_settings_window();
+                st.select_page(&key);
+                break;
+            }
+        }
+    }
+
+    pub(crate) fn on_key_pressed(
+        &self,
+        keyval: gdk::Key,
+        state: gdk::ModifierType,
+    ) -> glib::Propagation {
+        if !self.kb_recording_id.borrow().is_empty() {
+            return glib::Propagation::Stop;
+        }
+        if keyval == gdk::Key::Escape {
+            self.window.close();
+            return glib::Propagation::Stop;
+        }
+        if state.contains(gdk::ModifierType::CONTROL_MASK)
+            && (keyval == gdk::Key::w || keyval == gdk::Key::q)
+        {
+            self.window.close();
+            return glib::Propagation::Stop;
+        }
+        if state.contains(gdk::ModifierType::CONTROL_MASK) && keyval == gdk::Key::f {
+            if *self.current_page.borrow() == "shortcuts" {
+                if let Some(entry) = self.kb_search_entry.get() {
+                    let _ = entry.grab_focus();
+                }
+            } else {
+                let _ = self.search_entry.grab_focus();
+            }
+            return glib::Propagation::Stop;
+        }
+        glib::Propagation::Proceed
+    }
+
+    pub(crate) fn select_page(self: &Rc<Self>, key: &str) {
+        let mut key = key.to_string();
+        if page_title(&key).is_none() {
+            key = "appearance".to_string();
+        }
+        if !self.kb_recording_id.borrow().is_empty() && key != "shortcuts" {
+            self.kb_cancel_recording(false);
+        }
+        if *self.current_page.borrow() == "sound" && key != "sound" {
+            self.sound_stop_monitors();
+        }
+        *self.current_page.borrow_mut() = key.clone();
+
+        let buttons: Vec<(String, gtk::Button)> = self
+            .nav_buttons
+            .borrow()
+            .iter()
+            .map(|(k, b)| (k.clone(), b.clone()))
+            .collect();
+        for (k, b) in buttons {
+            if k == key {
+                b.add_css_class("active");
+            } else {
+                b.remove_css_class("active");
+            }
+        }
+
+        let title = page_title(&key).unwrap_or(key.as_str());
+        self.header_title.set_text(&format!("系统设置 — {title}"));
+
+        if !self.built_pages.borrow().contains(&key) {
+            let inner = match key.as_str() {
+                "about" => self.build_about_page(),
+                "network" => self.build_network_page(),
+                "bluetooth" => self.build_bluetooth_page(),
+                "appearance" => self.build_appearance_page(),
+                "wallpaper" => self.build_wallpaper_page(),
+                "dock" => self.build_dock_page(),
+                "apps" => self.build_apps_page(),
+                "autostart" => self.build_autostart_page(),
+                "displays" => self.build_displays_page(),
+                "power" => self.build_power_page(),
+                "notifications" => self.build_notifications_page(),
+                "sound" => self.build_sound_page(),
+                "keyboard" => self.build_keyboard_page(),
+                "shortcuts" => self.build_shortcuts_page(),
+                "touchpad" => self.build_touchpad_page(),
+                "fonts" => self.build_fonts_page(),
+                "language" => self.build_language_page(),
+                _ => self.build_appearance_page(),
+            };
+            let scroll = gtk::ScrolledWindow::new();
+            scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+            scroll.set_hexpand(true);
+            scroll.set_vexpand(true);
+
+            let wrap = gtk::Box::new(gtk::Orientation::Vertical, 12);
+            wrap.set_margin_top(20);
+            wrap.set_margin_bottom(24);
+            wrap.set_margin_start(28);
+            wrap.set_margin_end(28);
+
+            let hdr = gtk::Label::new(Some(title));
+            hdr.set_xalign(0.0);
+            hdr.add_css_class("cs-page-title");
+            wrap.append(&hdr);
+            wrap.append(&inner);
+
+            scroll.set_child(Some(&wrap));
+            self.stack.add_named(&scroll, Some(&key));
+            self.built_pages.borrow_mut().insert(key.clone());
+        }
+
+        self.stack.set_visible_child_name(&key);
+        if key == "sound" {
+            self.sound_start_watcher();
+        }
+        self.run_page_refresher(&key);
+    }
+
+    fn run_page_refresher(self: &Rc<Self>, key: &str) {
+        match key {
+            "about" => self.refresh_about(),
+            "network" => self.refresh_network(),
+            "bluetooth" => self.refresh_bluetooth(),
+            "appearance" => {}
+            "wallpaper" => self.refresh_wallpaper(),
+            "dock" => self.refresh_dock(),
+            "apps" => {
+                self.apps_scan_downloads();
+                self.apps_refresh_managed();
+            }
+            "autostart" => self.as_refresh_all(),
+            "displays" => self.refresh_displays(),
+            "power" => self.refresh_power(),
+            "notifications" => {}
+            "sound" => self.refresh_sound(),
+            "keyboard" => {}
+            "shortcuts" => self.kb_refresh(),
+            "touchpad" => self.refresh_touchpad(),
+            "fonts" => {}
+            "language" => self.refresh_language(),
+            _ => {}
+        }
+    }
+}
+
+pub(crate) fn page_title(key: &str) -> Option<&'static str> {
+    for group in NAV_GROUPS {
+        for (k, label, _icon, _hex) in group.iter() {
+            if *k == key {
+                return Some(label);
+            }
+        }
+    }
+    None
+}
+
+fn toggle_maximize_window(window: &adw::ApplicationWindow) {
+    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() && which("hyprctl").is_some() {
+        let res = run_cmd_timeout(&["hyprctl", "clarity", "maximize"], 2000, None);
+        if res.success() {
+            return;
+        }
+    }
+    if window.is_maximized() {
+        window.unmaximize();
+    } else {
+        window.maximize();
+    }
+}
+
+#[allow(dead_code)]
+fn _keep_imports(
+    _: Option<pango::EllipsizeMode>,
+    _: Option<Duration>,
+    _: Option<&Path>,
+    _: Option<&Value>,
+    _: Option<fn(&str, Value)>,
+) {
+    let _ = push_shell_pref;
+}
