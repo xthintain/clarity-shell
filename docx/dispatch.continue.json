@@ -1,0 +1,41 @@
+{
+  "mode": "workflow",
+  "maxConcurrency": 2,
+  "effort": "max",
+  "taskTimeoutMs": 2400000,
+  "specFiles": [
+    "docx/SPEC.md",
+    "docx/PLAN.md",
+    "docx/TASKS.md",
+    "docx/AUDIT.md"
+  ],
+  "tasks": [
+    {
+      "id": "T003",
+      "title": "Finish clarity-files Rust implementation (main.rs FileManager1 D-Bus + compile & tests)",
+      "dependsOn": [],
+      "ownedPaths": ["apps/clarity-files/src/"],
+      "worktree": false,
+      "prompt": "Continue and complete T003 inside apps/clarity-files/src/. The previous worker already wrote 8 modules (`actions.rs`, `css.rs`, `model.rs`, `ops.rs`, `sidebar.rs`, `thumbs.rs`, `ui.rs`, `window.rs`) and timed out before writing `main.rs` and running `cargo check` / `cargo test`.\n\nSTRICT BOUNDARY: Only edit files inside apps/clarity-files/src/. NEVER modify apps/Cargo.toml, apps/Cargo.lock, apps/clarity-files/Cargo.toml, or apps/clarity-common/.\n\n1. Inspect all existing files in `apps/clarity-files/src/` and cross-check against `apps/clarity-files/clarity-files` (especially lines 2338-2512 for `ClarityFilesApp`, `_uri_to_path`, `org.freedesktop.FileManager1` D-Bus service, and `--dbus-service` / `--gapplication-service` 8s hold).\n2. Implement `apps/clarity-files/src/main.rs` (and fix any missing wiring/signatures across `apps/clarity-files/src/*.rs`) honoring all `docx/AUDIT.md` guardrails:\n   - A-04: Verify `thumbs.rs` constructs `gdk::MemoryTexture` and keeps LRU cache strictly on GTK main thread (worker threads only decode/scale to `glib::Bytes` + metadata).\n   - A-09: Call `clarity_common::init_env()` on line 1 of `main()`; `APP_ID = \"io.clarity.Files\"`, `ApplicationFlags::HANDLES_COMMAND_LINE`. Subclass `adw::Application` via `glib::ObjectSubclass` overriding `dbus_register` / `dbus_unregister` to register `/org/freedesktop/FileManager1` on `gio::DBusConnection` (NOT zbus) and own `org.freedesktop.FileManager1` with `ALLOW_REPLACEMENT | REPLACE`. Implement `ShowFolders`, `ShowItems` (auto-enabling hidden files when any requested name starts with `.`), and `ShowItemProperties`. Call `invocation.return_value(None)` immediately before `glib::idle_add_local_once`. Hold an 8-second `ApplicationHoldGuard` when invoked with `--dbus-service` or `--gapplication-service`.\n   - A-10: Use `clarity_common::proc_util::spawn_detached` for external launches (`xdg-open`, `clarity-term -d <dir>`, `wl-copy`).\n3. Ensure unit tests exist for URI parsing, effective POSIX permissions, PlaceStore LFU eviction & JSON persistence, and conflict-free target naming.\n4. Run `cd apps && CARGO_BUILD_JOBS=2 cargo check --locked --offline -p clarity-files && CARGO_BUILD_JOBS=2 cargo test --locked --offline -p clarity-files` and fix all errors/warnings until completely clean."
+    },
+    {
+      "id": "T007",
+      "title": "Integrate Rust build into install.sh, tests/check.sh, CI, .gitignore, and remove legacy Python app scripts",
+      "dependsOn": ["T003"],
+      "ownedPaths": [
+        "install.sh",
+        "tests/check.sh",
+        ".github/workflows/clarity-wm-ci.yml",
+        ".gitignore",
+        "README.md",
+        "apps/clarity-term/",
+        "apps/clarity-files/",
+        "apps/clarity-network/",
+        "apps/clarity-monitor/",
+        "apps/clarity-settings/"
+      ],
+      "worktree": false,
+      "prompt": "Implement T007 strictly per docx/SPEC.md, docx/PLAN.md, and docx/AUDIT.md (A-06, A-08).\n\n1. Remove the 5 legacy Python app scripts (`apps/clarity-term/clarity-term`, `apps/clarity-files/clarity-files`, `apps/clarity-network/clarity-network`, `apps/clarity-monitor/clarity-monitor`, `apps/clarity-settings/clarity-settings`) and any `apps/*/__pycache__` directories. Strictly KEEP all `io.clarity.*.desktop`, `io.clarity.*.svg`, `Cargo.toml`, and `src/**` files.\n2. Update `.gitignore`: add `apps/target/`, `target/`, and `docx/runs/`.\n3. Update `install.sh`:\n   - `arch_packages()`: add `rust` (keep `python` for `scripts/*-helper` and `scripts/pkg`; `gtk4`, `libadwaita`, `vte4` already include headers on Arch).\n   - `fedora_packages()`: add `cargo`, `rustc`, `gtk4-devel`, `libadwaita-devel`, `vte291-gtk4-devel`, `cairo-devel`, `glib2-devel`, `gdk-pixbuf2-devel` (keep `python3` for `scripts/*-helper` and `scripts/pkg`).\n   - Add `build_clarity_apps()` called ONCE at the start of `step_deploy_apps()`:\n     - Ensure `PATH=\"$HOME/.cargo/bin:$PATH\"`.\n     - When `DRY_RUN == true`, print `[dry-run] cargo build --manifest-path ... --release --locked` and do NOT invoke cargo.\n     - Otherwise run `cargo build --manifest-path \"$SCRIPT_DIR/apps/Cargo.toml\" --release --locked`.\n   - Update `deploy_clarity_term`, `deploy_clarity_monitor`, `deploy_clarity_files`, `deploy_clarity_network`, `deploy_clarity_settings` to install from `$SCRIPT_DIR/apps/target/release/clarity-<name>` (and under `DRY_RUN == true`, still emit the planned `[dry-run] install ...` lines even if the release binary isn't built yet so `tests/check.sh` unit test 6q passes!).\n   - Check `check_environment` free-space hint (warn if < 2 GiB).\n4. Update `tests/check.sh`:\n   - Replace the 5 `python3 -m py_compile` checks for `apps/clarity-*` (lines 72–76) with Rust workspace verification: confirm `apps/Cargo.toml` & `apps/Cargo.lock` exist, confirm no legacy Python script remains under `apps/clarity-*/clarity-*`, run `cargo check --manifest-path \"$ROOT/apps/Cargo.toml\" --workspace --locked` and `cargo test --manifest-path \"$ROOT/apps/Cargo.toml\" --workspace --locked` (skipping gracefully only if `cargo` is missing), and if release binaries exist verify `file` reports ELF executable.\n   - Keep `py_compile` for `scripts/clarity-desktop-helper`, `scripts/clarity-autostart-helper`, `scripts/clarity-keybinds-helper`, `scripts/pkg`.\n5. Update `.github/workflows/clarity-wm-ci.yml`:\n   - Install `cargo rustc gtk4-devel libadwaita-devel vte291-gtk4-devel cairo-devel glib2-devel gdk-pixbuf2-devel` in the Fedora 44 container.\n   - Add a dedicated strict step (NO `|| true`) running `cargo check --manifest-path apps/Cargo.toml --workspace --locked && cargo test --manifest-path apps/Cargo.toml --workspace --locked`.\n6. Update `README.md` Native Applications & Dependencies sections to reflect that all 5 Clarity apps are now compiled Rust (GTK4 + Libadwaita + VTE4) native ELF executables.\n7. Run full verification:\n   - `cargo build --manifest-path apps/Cargo.toml --release --locked`\n   - `cargo test --manifest-path apps/Cargo.toml --workspace --locked`\n   - `file apps/target/release/clarity-{term,files,network,monitor,settings}`\n   - `bash -n install.sh && ./tests/check.sh`\n   Fix any compilation, test, or syntax issue until all gates pass cleanly."
+    }
+  ]
+}

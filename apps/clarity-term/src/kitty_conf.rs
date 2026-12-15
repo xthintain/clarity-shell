@@ -66,7 +66,9 @@ impl KittyProfile {
                 }
                 "font_size" => {
                     if let Ok(size) = val.parse::<f64>() {
-                        profile.font_size = Some(size);
+                        if size.is_finite() && size > 0.0 {
+                            profile.font_size = Some(size);
+                        }
                     }
                 }
                 "background_image" => {
@@ -318,6 +320,17 @@ mod tests {
 
         let missing = KittyProfile::parse_text_with_probe(text, |_| None);
         assert_eq!(missing.background_image, None);
+    }
+
+    #[test]
+    fn rejects_non_finite_zero_and_negative_font_sizes() {
+        for bad in ["NaN", "nan", "inf", "-inf", "infinity", "0", "0.0", "-0.0", "-12", "-0.5"] {
+            let text = format!("font_size {bad}\n");
+            let profile = KittyProfile::parse_text_with_probe(&text, |_| None);
+            assert_eq!(profile.font_size, None, "font_size {bad:?} should be rejected");
+        }
+        let valid = KittyProfile::parse_text_with_probe("font_size 14.25\n", |_| None);
+        assert_eq!(valid.font_size, Some(14.25));
     }
 
     #[test]

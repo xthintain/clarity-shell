@@ -40,6 +40,10 @@ use vte_spawn::vte_spawn_async_no_child_setup;
 
 const APP_ID: &str = "io.clarity.Terminal";
 
+/// Spawn flags for VTE children: `SEARCH_PATH` lets `-e <bare-cmd>` (and
+/// default shells) resolve executables via `PATH`.
+const TERMINAL_SPAWN_FLAGS: glib::SpawnFlags = glib::SpawnFlags::SEARCH_PATH;
+
 const DEFAULT_ANSI_DARK: [&str; 16] = [
     "#1e2430", "#f87171", "#34d399", "#fbbf24", "#60a5fa", "#c084fc", "#22d3ee", "#e2e8f0",
     "#64748b", "#fca5a5", "#6ee7b7", "#fde68a", "#93c5fd", "#d8b4fe", "#67e8f9", "#ffffff",
@@ -445,7 +449,7 @@ impl TerminalTab {
             Some(workdir.as_str()),
             &argv_refs,
             Some(envv_refs.as_slice()),
-            glib::SpawnFlags::DEFAULT,
+            TERMINAL_SPAWN_FLAGS,
             -1,
             None::<&gio::Cancellable>,
             move |result| match result {
@@ -1368,6 +1372,12 @@ mod tests {
                 command: None,
             })
         );
+    }
+
+    #[test]
+    fn terminal_spawn_flags_search_path_for_bare_commands() {
+        assert_eq!(TERMINAL_SPAWN_FLAGS, glib::SpawnFlags::SEARCH_PATH);
+        assert!(TERMINAL_SPAWN_FLAGS.contains(glib::SpawnFlags::SEARCH_PATH));
     }
 
     #[test]
