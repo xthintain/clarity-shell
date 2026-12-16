@@ -119,6 +119,23 @@ Item {
         return out;
     }
 
+    function _effectiveAppId(rawAppId, rawTitle) {
+        var id = String(rawAppId || "").trim();
+        if (id !== "")
+            return id;
+        var title = String(rawTitle || "").trim();
+        if (title !== "")
+            return "title:" + title;
+        return "";
+    }
+
+    function _stripTitlePrefix(appId) {
+        var s = String(appId || "").trim();
+        if (s.indexOf("title:") === 0)
+            return s.slice(6).trim();
+        return s;
+    }
+
     // Strict app-class matcher: exact match or `.`-delimited prefix match
     // (never bare substring/prefix, so `code` never merges `code-insiders` and
     // `st` never merges `steam`).
@@ -503,7 +520,7 @@ Item {
         var out = [];
         var w = root.windows;
         for (var i = 0; i < w.length; i++) {
-            if (root._matches(w[i].appId, app))
+            if (root._matches(root._effectiveAppId(w[i].appId, w[i].title), app))
                 out.push(w[i]);
         }
         return out;
@@ -527,7 +544,7 @@ Item {
             var top = candidates[i];
             if (!top)
                 continue;
-            var tApp = String(top.appId || "").toLowerCase();
+            var tApp = root._effectiveAppId(top.appId, top.title).toLowerCase();
             var tTitle = String(top.title || "");
             for (var j = 0; j < clients.length; j++) {
                 if (usedClient[j])
@@ -552,7 +569,7 @@ Item {
             var top2 = candidates[i2];
             if (!top2)
                 continue;
-            var tApp2 = String(top2.appId || "").toLowerCase();
+            var tApp2 = root._effectiveAppId(top2.appId, top2.title).toLowerCase();
             for (var j2 = 0; j2 < clients.length; j2++) {
                 if (usedClient[j2])
                     continue;
@@ -659,9 +676,10 @@ Item {
                 continue;
             var wsId = Number(c.workspaceId || 0);
             var isMin = Boolean(c.minimized);
+            var effClass = root._effectiveAppId(c.class, c.title);
             allList.push({
                 address: c.address,
-                class: String(c.class || ""),
+                class: effClass,
                 title: String(c.title || ""),
                 workspaceId: wsId,
                 workspaceName: String(c.workspaceName || ""),
@@ -679,7 +697,7 @@ Item {
                 continue;
             out.push({
                 address: c.address,
-                class: String(c.class || ""),
+                class: effClass,
                 title: String(c.title || ""),
                 origWs: wsId,
                 minimizedSeq: Number(c.minimizedSeq || 0)
@@ -731,7 +749,7 @@ Item {
             var szArr = (c.size && c.size.length >= 2) ? c.size : [0, 0];
             allList.push({
                 address: c.address,
-                class: String(c.class || ""),
+                class: root._effectiveAppId(c.class, c.title),
                 title: String(c.title || ""),
                 workspaceId: wsId,
                 workspaceName: wsName,
@@ -914,7 +932,7 @@ Item {
     //   3. reverse-DNS last segment exact match
     // No bidirectional substring `indexOf` hijacking.
     function _desktopEntryFor(appId) {
-        var low = String(appId || "").trim().toLowerCase();
+        var low = root._stripTitlePrefix(appId).toLowerCase();
         if (low === "" || !DesktopEntries || !DesktopEntries.applications || !DesktopEntries.applications.values)
             return null;
         var clean = root._stripDesktop(low);
@@ -992,11 +1010,13 @@ Item {
         if (root._iconSourceCache[low] !== undefined)
             return root._iconSourceCache[low];
         var res = "";
-        var direct = Quickshell.iconPath(raw, true);
+        var lookup = root._stripTitlePrefix(raw);
+        var lookupLow = lookup.toLowerCase();
+        var direct = Quickshell.iconPath(lookup, true);
         if (direct !== "") {
             res = direct;
         } else {
-            var directLow = Quickshell.iconPath(low, true);
+            var directLow = Quickshell.iconPath(lookupLow, true);
             if (directLow !== "") {
                 res = directLow;
             } else {
@@ -1007,8 +1027,8 @@ Item {
                         res = ep;
                 }
                 if (res === "") {
-                    var seg = root._lastDnsSegment(raw);
-                    if (seg !== "" && seg !== low) {
+                    var seg = root._lastDnsSegment(lookup);
+                    if (seg !== "" && seg !== lookupLow) {
                         var segPath = Quickshell.iconPath(seg, true);
                         if (segPath !== "")
                             res = segPath;
@@ -1085,17 +1105,20 @@ Item {
     property var _dynamicOrder: []
 
     function _dynamicEntry(appId) {
-        var shortName = appId;
-        var parts = appId.split(".");
-        if (parts.length > 1)
-            shortName = parts[parts.length - 1];
-        shortName = shortName.charAt(0).toUpperCase() + shortName.slice(1);
+        var stripped = root._stripTitlePrefix(appId);
+        var shortName = stripped;
+        if (String(appId || "").indexOf("title:") !== 0) {
+            var parts = stripped.split(".");
+            if (parts.length > 1)
+                shortName = parts[parts.length - 1];
+            shortName = shortName.charAt(0).toUpperCase() + shortName.slice(1);
+        }
         var iconName = root.resolveIconNameForAppId(appId);
         return {
             name: shortName,
             appId: appId,
-            cmd: appId,
-            icon: iconName || appId,
+            cmd: stripped,
+            icon: iconName || stripped,
             iconSource: root.resolveIconForAppId(appId),
             match: [appId],
             pinned: false
@@ -1127,7 +1150,7 @@ Item {
         var wins = root.windows;
         for (var i = 0; i < wins.length; i++) {
             if (wins[i])
-                consider(wins[i].appId);
+                consider(root._effectiveAppId(wins[i].appId, wins[i].title));
         }
         for (var m = 0; m < root.minimizedClients.length; m++) {
             var mc = root.minimizedClients[m];

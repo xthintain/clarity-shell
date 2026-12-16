@@ -251,6 +251,25 @@ hl.window_rule({
     persistent_size = false,
 })
 
+-- Wayland apps that omit xdg_toplevel.set_app_id (empty class, non-empty title)
+-- must still float so they are not trapped beneath floating windows in the tiled layer.
+hl.window_rule({
+    name = "clarity-floating-empty-class",
+    match = {
+        class = "^$",
+        title = "negative:^(|Picture-in-Picture|Picture in picture)$",
+        xwayland = false,
+        modal = false,
+        float = false,
+    },
+    float = true,
+    size = { "monitor_w * 0.72", "monitor_h * 0.78" },
+    min_size = { 420, 300 },
+    max_size = { "monitor_w - 24", "monitor_h - 72" },
+    center = true,
+    persistent_size = false,
+})
+
 -- Empty class/title XWayland popups (e.g. WeChat/Steam/Electron menus & tooltips):
 -- preserve natural size, disable blur/shadow/animation, and never steal focus.
 hl.window_rule({

@@ -52,16 +52,23 @@ namespace Clarity::WM {
     } // namespace
 
     bool isIgnoredClass(const std::string& cls) {
-        return cls.empty() || kIgnoredClasses.contains(cls);
+        return !cls.empty() && kIgnoredClasses.contains(cls);
     }
 
     bool isManagedWindow(const PHLWINDOW& win) {
         if (!Compat::validMappedWindow(win))
             return false;
-        if (isIgnoredClass(Compat::windowClass(win)))
-            return false;
         if (win->backend().traits().overrideRedirect)
             return false;
+        const auto cls = Compat::windowClass(win);
+        if (isIgnoredClass(cls))
+            return false;
+        // Ignore anonymous popups (empty class AND either XWayland or empty title);
+        // keep real Wayland application windows that omit xdg_toplevel.set_app_id.
+        if (cls.empty()) {
+            if (win->backend().isX11() || Compat::windowTitle(win).empty())
+                return false;
+        }
         return true;
     }
 
@@ -460,7 +467,7 @@ namespace Clarity::WM {
             return &it->second;
         }
 
-        if (!isIgnoredClass(Compat::windowClass(win)) && !win->backend().traits().overrideRedirect)
+        if (isManagedWindow(win))
             win->fullscreenPolicy().setRequestSuppression({.fullscreen = false, .maximize = true, .fullscreenOutput = false});
 
         PHLWINDOWREF weakWin = win;
