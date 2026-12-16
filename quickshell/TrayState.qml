@@ -115,10 +115,10 @@ Item {
         // or misses the symbolic variant in Adwaita.
         if (root.svgFallbacks[low] !== undefined)
             return root.svgFallbacks[low];
-        var p = Quickshell.iconPath(n, true);
+        var p = IconFallback.resolve(n);
         if (p !== "")
             return p;
-        var ps = Quickshell.iconPath(n + "-symbolic", true);
+        var ps = IconFallback.resolve(n + "-symbolic");
         if (ps !== "")
             return ps;
         return "";

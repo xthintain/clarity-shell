@@ -227,7 +227,7 @@ Item {
     function iconFor(entry) {
         if (!entry || !entry.icon)
             return "";
-        return Quickshell.iconPath(entry.icon, true);
+        return IconFallback.resolve(entry.icon);
     }
 
     function initial(entry) {

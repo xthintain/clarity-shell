@@ -454,7 +454,7 @@ arch_packages() {
         networkmanager wpa_supplicant bluez bluez-utils linux-firmware
         upower power-profiles-daemon
         fcitx5 fcitx5-configtool
-        inter-font ttf-jetbrains-mono-nerd noto-fonts-cjk
+        inter-font ttf-jetbrains-mono-nerd noto-fonts-cjk noto-fonts-emoji
         pam
         cmake ninja meson cpio pkgconf git gcc make rust
         pixman libdrm pango libinput systemd-libs wayland libxkbcommon
@@ -476,7 +476,7 @@ fedora_packages() {
         NetworkManager NetworkManager-wifi NetworkManager-ppp wpa_supplicant linux-firmware bluez
         upower power-profiles-daemon
         fcitx5 fcitx5-configtool
-        rsms-inter-fonts jetbrains-mono-fonts google-noto-sans-cjk-fonts
+        rsms-inter-fonts jetbrains-mono-fonts google-noto-sans-cjk-fonts google-noto-color-emoji-fonts default-fonts-core-emoji
         pam
         cmake ninja-build meson cpio pkgconf-pkg-config git gcc-c++ make
         pixman-devel libdrm-devel pango-devel libinput-devel systemd-devel

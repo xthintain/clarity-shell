@@ -189,7 +189,7 @@ Installed automatically by `install.sh`:
 | **Audio & Media** | `pipewire`, `pipewire-pulse`, `wireplumber`, `playerctl` | `pipewire`, `pipewire-pulseaudio`, `wireplumber`, `playerctl` |
 | **Network & Bluetooth** | `networkmanager`, `wpa_supplicant`, `bluez`, `bluez-utils`, `linux-firmware` | `NetworkManager`, `NetworkManager-wifi`, `NetworkManager-ppp`, `wpa_supplicant`, `bluez`, `linux-firmware` |
 | **Power & Brightness** | `upower`, `power-profiles-daemon`, `brightnessctl` | `upower`, `power-profiles-daemon` *(or `tuned-ppd`)*, `brightnessctl` |
-| **Input Method & Fonts** | `fcitx5`, `fcitx5-configtool`, `inter-font`, `ttf-jetbrains-mono-nerd`, `noto-fonts-cjk` | `fcitx5`, `fcitx5-configtool`, `rsms-inter-fonts`, `jetbrains-mono-fonts`, `google-noto-sans-cjk-fonts` |
+| **Input Method & Fonts** | `fcitx5`, `fcitx5-configtool`, `inter-font`, `ttf-jetbrains-mono-nerd`, `noto-fonts-cjk`, `noto-fonts-emoji` | `fcitx5`, `fcitx5-configtool`, `rsms-inter-fonts`, `jetbrains-mono-fonts`, `google-noto-sans-cjk-fonts`, `google-noto-color-emoji-fonts`, `default-fonts-core-emoji` |
 | **Utilities, PAM & Portal** | `jq`, `curl`, `pam`, `xdg-desktop-portal-hyprland` | `jq`, `curl`, `dbus-tools`, `dnf5-plugins`/`dnf-plugins-core`, `pam`, `xdg-desktop-portal-hyprland` *(COPR)* |
 | **Plugin Build Toolchain** | `cmake`, `ninja`, `meson`, `cpio`, `pkgconf`, `git`, `gcc`, `make`, `pixman`, `libdrm`, `pango`, `libinput`, `systemd-libs`, `wayland`, `libxkbcommon` | `cmake`, `ninja-build`, `meson`, `cpio`, `pkgconf-pkg-config`, `git`, `gcc-c++`, `make`, `pixman-devel`, `libdrm-devel`, `pango-devel`, `libinput-devel`, `systemd-devel`, `wayland-devel`, `libxkbcommon-devel` |
 | **Optional** | `keyd`, `vicinae-bin` (AUR), `snipaste` | *(not packaged)* |

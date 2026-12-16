@@ -189,11 +189,8 @@ Item {
     function _resolvePinnedIconSource(iconName, appId, legacySource) {
         var iconStr = String(iconName || "").trim();
         var src = "";
-        if (iconStr !== "") {
-            src = Quickshell.iconPath(iconStr, true);
-            if (src === "")
-                src = Quickshell.iconPath(iconStr.toLowerCase(), true);
-        }
+        if (iconStr !== "")
+            src = IconFallback.resolve(iconStr);
         if (src === "" && appId && String(appId).trim() !== "")
             src = root.resolveIconForAppId(appId);
         if (src === "" && legacySource && String(legacySource).trim() !== "")
@@ -1012,27 +1009,22 @@ Item {
         var res = "";
         var lookup = root._stripTitlePrefix(raw);
         var lookupLow = lookup.toLowerCase();
-        var direct = Quickshell.iconPath(lookup, true);
+        var direct = IconFallback.resolve(lookup);
         if (direct !== "") {
             res = direct;
         } else {
-            var directLow = Quickshell.iconPath(lookupLow, true);
-            if (directLow !== "") {
-                res = directLow;
-            } else {
-                var entry = root._desktopEntryFor(raw);
-                if (entry && entry.icon) {
-                    var ep = Quickshell.iconPath(String(entry.icon), true);
-                    if (ep !== "")
-                        res = ep;
-                }
-                if (res === "") {
-                    var seg = root._lastDnsSegment(lookup);
-                    if (seg !== "" && seg !== lookupLow) {
-                        var segPath = Quickshell.iconPath(seg, true);
-                        if (segPath !== "")
-                            res = segPath;
-                    }
+            var entry = root._desktopEntryFor(raw);
+            if (entry && entry.icon) {
+                var ep = IconFallback.resolve(String(entry.icon));
+                if (ep !== "")
+                    res = ep;
+            }
+            if (res === "") {
+                var seg = root._lastDnsSegment(lookup);
+                if (seg !== "" && seg !== lookupLow) {
+                    var segPath = IconFallback.resolve(seg);
+                    if (segPath !== "")
+                        res = segPath;
                 }
             }
         }
@@ -1051,11 +1043,11 @@ Item {
             var curSrc = String(p.iconSource || "");
             var newSrc = curSrc;
             var newIcon = p.icon;
-            if (curSrc === "" && p.appId) {
+            if (curSrc === "" && (p.appId || p.icon)) {
                 var resolved = root._resolvePinnedIconSource(p.icon, p.appId, "");
                 if (resolved !== "") {
                     newSrc = resolved;
-                    newIcon = root.resolveIconNameForAppId(p.appId) || p.icon;
+                    newIcon = (p.appId ? root.resolveIconNameForAppId(p.appId) : "") || p.icon;
                     pinnedChanged = true;
                 }
             }
@@ -1095,6 +1087,11 @@ Item {
     Connections {
         target: DesktopEntries.applications
         function onValuesChanged() { root.refreshIcons(); }
+    }
+
+    Connections {
+        target: IconFallback
+        function onRevisionChanged() { root.refreshIcons(); }
     }
 
     // Dynamic list of running desktop apps that are NOT in pinnedApps.

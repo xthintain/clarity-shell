@@ -391,7 +391,7 @@ QtObject {
     readonly property int dockIconImage:  Math.round(dockIconSize * 0.69)
 
     function themedIcon(name, fallbackPath) {
-        var p = Quickshell.iconPath(name, true);
+        var p = IconFallback.resolve(name);
         if (p !== "")
             return p;
         return fallbackPath ? fallbackPath : "";
