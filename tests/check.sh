@@ -642,9 +642,19 @@ assert unit_file.is_file(), unit_file
 unit_text = unit_file.read_text("utf-8")
 assert "WantedBy=clarity-session.target" in unit_text, unit_text
 assert "Restart=on-failure" in unit_text, unit_text
+assert "StartLimitIntervalSec=30" in unit_text and "StartLimitBurst=5" in unit_text, unit_text
 assert "sleep 5" in unit_text, unit_text
 wants_link = cfg_home / "systemd" / "user" / "clarity-session.target.wants" / "clarity-autostart-test-sync.service"
 assert wants_link.is_symlink(), wants_link
+
+# Adding a non-executable local binary automatically grants +x (prevents 203/EXEC restart loops)
+non_exec = base / "non-exec-app"
+non_exec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+os.chmod(non_exec, 0o644)
+assert not os.access(non_exec, os.X_OK)
+added_nx = run_json("add", "--name", "Auto Chmod App", "--exec", str(non_exec), "--restart")
+assert added_nx["ok"] is True and os.access(non_exec, os.X_OK), added_nx
+run_json("remove", "--kind", "managed", "--id", added_nx["unit"])
 
 listed = run_json("list")
 apps = [a for a in listed["items"] if a.get("group") == "autostart"]

@@ -434,6 +434,19 @@ def cmd_add(args: argparse.Namespace) -> None:
                 resolved = str(local_cand)
         if resolved:
             exe0 = resolved
+    else:
+        exe_path = Path(exe0)
+        if not exe_path.exists():
+            jprint({"ok": False, "error": f"找不到可执行文件：{exe0}"}, 1)
+        if exe_path.is_dir():
+            jprint({"ok": False, "error": f"目标路径是目录，无法直接执行：{exe0}"}, 1)
+        if exe_path.is_file() and not os.access(exe_path, os.X_OK):
+            try:
+                cur_mode = exe_path.stat().st_mode
+                new_mode = cur_mode | ((cur_mode & 0o444) >> 2) | 0o100
+                os.chmod(exe_path, new_mode)
+            except OSError as exc:
+                jprint({"ok": False, "error": f"目标程序缺少可执行权限且无法自动赋予 +x：{exe0} ({exc})"}, 1)
     tokens[0] = exe0
     formatted_exec = " ".join(
         (f'"{t}"' if any(ch in t for ch in " \t") else t) for t in tokens
@@ -447,6 +460,11 @@ def cmd_add(args: argparse.Namespace) -> None:
     ]
     if comment:
         lines.append(f"X-Clarity-Comment={comment}")
+    if args.restart:
+        lines.extend([
+            "StartLimitIntervalSec=30",
+            "StartLimitBurst=5",
+        ])
     lines.extend([
         f"PartOf={SESSION_TARGET}",
         f"After={SESSION_TARGET}",
