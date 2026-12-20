@@ -220,6 +220,9 @@ Item {
             if (entry) {
                 addTok(entry.startupClass);
                 addTok(entry.id);
+                var exeClasses = AppRegistry.classesForDesktopId(entry.id);
+                for (var ex = 0; ex < exeClasses.length; ex++)
+                    addTok(exeClasses[ex]);
             }
         }
         var cmdFirst = String(cmd || "").trim().split(/\s+/)[0] || "";
@@ -453,29 +456,26 @@ Item {
         return true;
     }
 
-    // Launch a dock entry safely: NEVER pass untrusted appId/cmd through sh -c.
-    // Dynamic and user-pinned entries launch via DesktopEntry.execute(); built-in
-    // entries with explicit safe `cmd` launch directly via execDetached(argv).
+    // Launch a dock entry safely via AppLauncher (NEVER pass untrusted
+    // appId/cmd through sh -c). Dynamic and user-pinned entries launch via
+    // clarity-app-launch / DesktopEntry.execute(); built-in entries with
+    // explicit safe `cmd` launch directly without invoking a shell.
     function launchApp(app) {
         if (!app)
             return false;
         if (app.appId && app.appId !== "") {
             var entry = root._desktopEntryFor(app.appId);
-            if (entry) {
-                entry.execute();
-                return true;
-            }
+            if (entry)
+                return AppLauncher.launchDesktopId(app.appId, entry);
             if (app.cmd && app.cmd !== "" && app.cmd !== app.appId) {
                 var alt = root._desktopEntryFor(app.cmd);
-                if (alt) {
-                    alt.execute();
-                    return true;
-                }
+                if (alt)
+                    return AppLauncher.launchDesktopId(app.cmd, alt);
             }
             return false;
         }
-        // Built-in pinned entry (no appId): prefer DesktopEntry if available or
-        // execute explicit safe command directly without invoking a shell.
+        // Built-in pinned entry (no appId): execute explicit safe command
+        // directly without invoking a shell.
         var rawCmd = String(app.cmd || "").trim();
         if (rawCmd === "")
             return false;
@@ -486,16 +486,7 @@ Item {
             if (!root._isSafeExecToken(parts[i]))
                 return false;
         }
-        var home = String(Quickshell.env("HOME") || "");
-        var curPath = String(Quickshell.env("PATH") || "/usr/local/bin:/usr/bin:/bin");
-        var localBin = home !== "" ? (home + "/.local/bin") : "";
-        if (localBin !== "" && parts[0].indexOf("/") === -1
-                && (":" + curPath + ":").indexOf(":" + localBin + ":") === -1) {
-            Quickshell.execDetached(["env", "PATH=" + localBin + ":" + curPath].concat(parts));
-        } else {
-            Quickshell.execDetached(parts);
-        }
-        return true;
+        return AppLauncher.launchExec(parts, app.name || parts[0]);
     }
 
     // Toplevels belonging to one app across all workspaces (0 = not running).
@@ -908,140 +899,21 @@ Item {
         return false;
     }
 
-    // Multi-pass DesktopEntry resolution:
-    //   1. exact id / startupClass / name
-    //   2. stripped `.desktop` exact id / startupClass
-    //   3. reverse-DNS last segment exact match
-    //   4. trailing `-app` suffix stripped (Electron desktopName mismatch)
-    // No bidirectional substring `indexOf` hijacking.
+    // Delegated to AppRegistry (single source of truth shared with LauncherState).
     function _desktopEntryFor(appId) {
-        var low = String(appId || "").trim().toLowerCase();
-        if (low === "" || !DesktopEntries || !DesktopEntries.applications || !DesktopEntries.applications.values)
-            return null;
-        var clean = root._stripDesktop(low);
-        var seg = root._lastDnsSegment(clean);
-        var vals = DesktopEntries.applications.values;
-
-        // Pass 1: exact id / startupClass / name
-        for (var i = 0; i < vals.length; i++) {
-            var e = vals[i];
-            if (!e)
-                continue;
-            var eid = String(e.id || "").trim().toLowerCase();
-            var sc = String(e.startupClass || "").trim().toLowerCase();
-            var nm = String(e.name || "").trim().toLowerCase();
-            if (eid === low || sc === low || nm === low)
-                return e;
-        }
-
-        // Pass 2: stripped .desktop exact match
-        for (var j = 0; j < vals.length; j++) {
-            var e2 = vals[j];
-            if (!e2)
-                continue;
-            var eid2 = root._stripDesktop(e2.id);
-            var sc2 = root._stripDesktop(e2.startupClass);
-            if (eid2 === clean || (sc2 !== "" && sc2 === clean))
-                return e2;
-        }
-
-        // Pass 3: reverse-DNS last segment exact match
-        if (seg !== "") {
-            for (var k = 0; k < vals.length; k++) {
-                var e3 = vals[k];
-                if (!e3)
-                    continue;
-                var eid3 = root._stripDesktop(e3.id);
-                var eSeg = root._lastDnsSegment(eid3);
-                var sc3 = root._stripDesktop(e3.startupClass);
-                var scSeg = root._lastDnsSegment(sc3);
-                var nm3 = String(e3.name || "").trim().toLowerCase();
-                if (eSeg === seg || (scSeg !== "" && scSeg === seg) || nm3 === seg)
-                    return e3;
-            }
-        }
-
-        // Pass 4: strip trailing "-app" suffix (e.g. Electron desktopName
-        // "foo-app.desktop" while system entry remains "foo.desktop").
-        if (seg.length > 4 && seg.slice(-4) === "-app") {
-            var baseSeg = seg.slice(0, -4);
-            for (var p4 = 0; p4 < vals.length; p4++) {
-                var e4 = vals[p4];
-                if (!e4)
-                    continue;
-                var eid4 = root._stripDesktop(e4.id);
-                var eSeg4 = root._lastDnsSegment(eid4);
-                var sc4 = root._stripDesktop(e4.startupClass);
-                var scSeg4 = root._lastDnsSegment(sc4);
-                var nm4 = String(e4.name || "").trim().toLowerCase();
-                if (eSeg4 === baseSeg || (scSeg4 !== "" && scSeg4 === baseSeg) || nm4 === baseSeg)
-                    return e4;
-            }
-        }
-        return null;
+        return AppRegistry.desktopEntryFor(appId);
     }
-
-    // Cached O(1) lookups for running appId -> iconName / iconSource; cleared
-    // whenever DesktopEntries updates in refreshIcons().
-    property var _iconNameCache: ({})
-    property var _iconSourceCache: ({})
 
     function resolveIconNameForAppId(appId) {
-        var raw = String(appId || "").trim();
-        if (raw === "")
-            return "";
-        var key = raw.toLowerCase();
-        if (root._iconNameCache[key] !== undefined)
-            return root._iconNameCache[key];
-        var entry = root._desktopEntryFor(raw);
-        var res = (entry && entry.icon && String(entry.icon).trim() !== "")
-            ? String(entry.icon).trim()
-            : raw;
-        root._iconNameCache[key] = res;
-        return res;
+        return AppRegistry.iconNameForAppId(appId);
     }
 
-    // Resolve a running appId to a real icon URL via Quickshell icon theme or
-    // multi-pass DesktopEntries lookup (no arbitrary substring hijacking).
     function resolveIconForAppId(appId) {
-        var raw = String(appId || "").trim();
-        if (raw === "")
-            return "";
-        var low = raw.toLowerCase();
-        if (root._iconSourceCache[low] !== undefined)
-            return root._iconSourceCache[low];
-        var res = "";
-        var direct = Quickshell.iconPath(raw, true);
-        if (direct !== "") {
-            res = direct;
-        } else {
-            var directLow = Quickshell.iconPath(low, true);
-            if (directLow !== "") {
-                res = directLow;
-            } else {
-                var entry = root._desktopEntryFor(raw);
-                if (entry && entry.icon) {
-                    var ep = Quickshell.iconPath(String(entry.icon), true);
-                    if (ep !== "")
-                        res = ep;
-                }
-                if (res === "") {
-                    var seg = root._lastDnsSegment(raw);
-                    if (seg !== "" && seg !== low) {
-                        var segPath = Quickshell.iconPath(seg, true);
-                        if (segPath !== "")
-                            res = segPath;
-                    }
-                }
-            }
-        }
-        root._iconSourceCache[low] = res;
-        return res;
+        return AppRegistry.iconSourceForAppId(appId);
     }
 
     function refreshIcons() {
-        root._iconNameCache = ({});
-        root._iconSourceCache = ({});
+        AppRegistry.clearCaches();
         var pinnedChanged = false;
         var matchEnriched = false;
         var nextPinned = [];
@@ -1094,6 +966,11 @@ Item {
     Connections {
         target: DesktopEntries.applications
         function onValuesChanged() { root.refreshIcons(); }
+    }
+
+    Connections {
+        target: AppRegistry
+        function onExeMapChanged() { root.refreshIcons(); }
     }
 
     // Dynamic list of running desktop apps that are NOT in pinnedApps.
@@ -1177,8 +1054,15 @@ Item {
         root._dynamicOrder = order;
 
         var out = [];
-        for (var k = 0; k < order.length; k++)
-            out.push(byKey[order[k]]);
+        var needsExeResolve = false;
+        for (var k = 0; k < order.length; k++) {
+            var dynItem = byKey[order[k]];
+            out.push(dynItem);
+            if (!dynItem.iconSource || dynItem.iconSource === "")
+                needsExeResolve = true;
+        }
+        if (needsExeResolve)
+            AppRegistry.scheduleResolveRunning();
         // Same identities in the same order (and no newly resolved icon) ->
         // keep the existing array so the dynamic Repeater does not recreate
         // its delegates (which resets hover state and replays animations).

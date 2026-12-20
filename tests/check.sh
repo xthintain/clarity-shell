@@ -75,6 +75,7 @@ if python3 -m py_compile "$ROOT/apps/clarity-files/clarity-files" 2>/dev/null; t
 if python3 -m py_compile "$ROOT/apps/clarity-network/clarity-network" 2>/dev/null; then pass "clarity-network (python3 py_compile)"; else fail "clarity-network syntax"; fi
 if python3 -m py_compile "$ROOT/apps/clarity-settings/clarity-settings" 2>/dev/null; then pass "clarity-settings (python3 py_compile)"; else fail "clarity-settings syntax"; fi
 if python3 -m py_compile "$ROOT/scripts/clarity-desktop-helper" 2>/dev/null; then pass "clarity-desktop-helper (python3 py_compile)"; else fail "clarity-desktop-helper syntax"; fi
+if python3 -m py_compile "$ROOT/scripts/clarity-app-launch" 2>/dev/null; then pass "clarity-app-launch (python3 py_compile)"; else fail "clarity-app-launch syntax"; fi
 if python3 -m py_compile "$ROOT/scripts/clarity-autostart-helper" 2>/dev/null; then pass "clarity-autostart-helper (python3 py_compile)"; else fail "clarity-autostart-helper syntax"; fi
 if python3 -m py_compile "$ROOT/scripts/clarity-keybinds-helper" 2>/dev/null; then pass "clarity-keybinds-helper (python3 py_compile)"; else fail "clarity-keybinds-helper syntax"; fi
 if python3 -m py_compile "$ROOT/scripts/pkg" 2>/dev/null; then pass "pkg (python3 py_compile)"; else fail "pkg syntax"; fi
@@ -945,6 +946,146 @@ if (
     pass "install.sh: configure_terminal_shell, idempotent deploy_quickshell, and --update"
 else
     fail "install.sh: configure_terminal_shell, idempotent deploy_quickshell, and --update"
+fi
+
+# 6r. clarity-app-launch: Exec parsing, symlink exe resolution, failure reporting, stale lock safety
+if python3 - "$ROOT/scripts/clarity-app-launch" "$UT_DIR/app-launch-ut" <<'PY'
+import importlib.machinery
+import importlib.util
+import json
+import os
+import socket
+import subprocess
+import sys
+from pathlib import Path
+
+script_path = sys.argv[1]
+base = Path(sys.argv[2])
+base.mkdir(parents=True, exist_ok=True)
+data_home = base / "data"
+apps_dir = data_home / "applications"
+apps_dir.mkdir(parents=True, exist_ok=True)
+cfg_home = base / "config"
+cfg_home.mkdir(parents=True, exist_ok=True)
+bin_dir = base / "bin"
+bin_dir.mkdir(parents=True, exist_ok=True)
+
+# Mock real binary + symlink chain (mirrors antigravity -> antigravity-app)
+real_bin = bin_dir / "mock-foo-app"
+real_bin.write_text("#!/bin/sh\nsleep 0\n")
+real_bin.chmod(0o755)
+sym_bin = bin_dir / "mock-foo"
+sym_bin.symlink_to(real_bin)
+
+fail_bin = bin_dir / "mock-fail"
+fail_bin.write_text("#!/bin/sh\necho 'boom: bad flag' >&2\nexit 7\n")
+fail_bin.chmod(0o755)
+
+# User .desktop files
+(apps_dir / "mock-foo.desktop").write_text(
+    f"[Desktop Entry]\nType=Application\nName=Mock Foo\nExec=env FOO_ENV=1 {sym_bin} %U\n"
+    f"Icon=mock-foo\nStartupWMClass=MockFoo\n"
+)
+(apps_dir / "mock-fail.desktop").write_text(
+    f"[Desktop Entry]\nType=Application\nName=Mock Fail\nExec={fail_bin} %F\nIcon=mock-fail\n"
+)
+
+# Also add a PWA-like wrapper sharing real_bin; resolve-running must prefer mock-foo.desktop
+(apps_dir / "a-mock-foo-pwa.desktop").write_text(
+    f"[Desktop Entry]\nType=Application\nName=Mock Foo PWA\nExec={sym_bin} --app-id=abc --profile-directory=Default\n"
+)
+
+# Mock hyprctl returning a running sleep-like binary mapped to a renamed class
+mock_hyprctl = bin_dir / "hyprctl"
+unique_sleep = bin_dir / "clarity-ut-sleep-app"
+unique_sleep.write_bytes(Path("/bin/sleep").read_bytes())
+unique_sleep.chmod(0o755)
+unique_link = bin_dir / "clarity-ut-sleep"
+unique_link.symlink_to(unique_sleep)
+(apps_dir / "clarity-ut-sleep.desktop").write_text(
+    f"[Desktop Entry]\nType=Application\nName=UT Sleep\nExec={unique_link} %U\nIcon=ut-sleep\nStartupWMClass=UtSleep\n"
+)
+(apps_dir / "a-clarity-ut-sleep-pwa.desktop").write_text(
+    f"[Desktop Entry]\nType=Application\nName=UT Sleep PWA\nExec={unique_link} --app-id=xyz\nIcon=ut-pwa\n"
+)
+sleep_proc = subprocess.Popen([str(unique_sleep), "30"])
+try:
+    mock_hyprctl.write_text(
+        f"#!/bin/sh\necho '[{{\"class\":\"clarity-ut-sleep-app\",\"pid\":{sleep_proc.pid}}}]'\n"
+    )
+    mock_hyprctl.chmod(0o755)
+
+    env = dict(os.environ)
+    env["XDG_DATA_HOME"] = str(data_home)
+    env["XDG_DATA_DIRS"] = ""
+    env["XDG_CONFIG_HOME"] = str(cfg_home)
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+
+    # Set env in-process for direct module helper checks
+    os.environ["XDG_DATA_HOME"] = str(data_home)
+    os.environ["XDG_DATA_DIRS"] = ""
+    os.environ["XDG_CONFIG_HOME"] = str(cfg_home)
+
+    # 1. Exec parsing with env prefix + %U stripped
+    loader = importlib.machinery.SourceFileLoader("clarity_app_launch_ut", script_path)
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    entries = [e for e in mod.load_desktop_entries() if e["id"] == "mock-foo"]
+    argv, extra_env = mod.parse_exec_command(entries[0])
+    assert argv == [str(sym_bin)], f"unexpected argv: {argv}"
+    assert extra_env == {"FOO_ENV": "1"}, f"unexpected env: {extra_env}"
+
+    # 2. Electron "-app" suffix fallback in find_desktop_entry
+    assert mod.find_desktop_entry("mock-foo-app", entries) is not None
+
+    # 3. resolve-running follows symlinks and prefers primary entry over PWA
+    r = subprocess.run([script_path, "resolve-running"], env=env, capture_output=True, text=True, check=True)
+    res = json.loads(r.stdout)
+    assert res["ok"] is True
+    hit = res["byClass"].get("clarity-ut-sleep-app")
+    assert hit and hit["desktopId"] == "clarity-ut-sleep", f"unexpected resolve-running: {res}"
+
+    # 4. launch reports non-zero exit + stderr
+    r2 = subprocess.run([script_path, "launch", "--desktop-id", "mock-fail", "--wait-ms", "1500"], env=env, capture_output=True, text=True)
+    assert r2.returncode == 1
+    res2 = json.loads(r2.stdout)
+    assert res2["ok"] is False and res2["code"] == 7 and "boom: bad flag" in res2["error"], f"unexpected launch fail: {res2}"
+
+    # 5. stale Chromium SingletonLock detection + safe unlock-lock
+    stale_dir = cfg_home / "fake-chrome"
+    stale_dir.mkdir()
+    (stale_dir / "SingletonLock").symlink_to("other-host-999999")
+    (stale_dir / "SingletonCookie").symlink_to("12345")
+    (stale_dir / "SingletonSocket").symlink_to("/tmp/nonexistent-sock")
+    detected = mod._find_stale_lock_for_error(
+        "ERROR: The profile appears to be in use by another Google Chrome process (999999) on another computer (other-host)."
+    )
+    assert detected and detected["profileDir"] == str(stale_dir), f"unexpected stale lock detection: {detected}"
+
+    r3 = subprocess.run([script_path, "unlock-lock", "--profile-dir", str(stale_dir)], env=env, capture_output=True, text=True, check=True)
+    assert json.loads(r3.stdout)["ok"] is True
+    assert not (stale_dir / "SingletonLock").is_symlink()
+
+    live_dir = cfg_home / "live-chrome"
+    live_dir.mkdir()
+    (live_dir / "SingletonLock").symlink_to(f"{socket.gethostname()}-{os.getpid()}")
+    r4 = subprocess.run([script_path, "unlock-lock", "--profile-dir", str(live_dir)], env=env, capture_output=True, text=True)
+    assert r4.returncode == 1 and (live_dir / "SingletonLock").is_symlink()
+
+    outside = base / "outside"
+    outside.mkdir()
+    (outside / "SingletonLock").symlink_to("other-host-1")
+    r5 = subprocess.run([script_path, "unlock-lock", "--profile-dir", str(outside)], env=env, capture_output=True, text=True)
+    assert r5.returncode == 1 and (outside / "SingletonLock").is_symlink()
+finally:
+    sleep_proc.terminate()
+    sleep_proc.wait(timeout=5)
+PY
+then
+    pass "clarity-app-launch: Exec parsing, exe resolution, failure reporting, and safe unlock-lock"
+else
+    fail "clarity-app-launch: Exec parsing, exe resolution, failure reporting, and safe unlock-lock"
 fi
 
 echo

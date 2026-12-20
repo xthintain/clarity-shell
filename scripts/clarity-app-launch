@@ -1,0 +1,740 @@
+#!/usr/bin/env python3
+"""clarity-app-launch — unified DesktopEntry launcher & exe-based identity resolver.
+
+Subcommands (JSON on stdout):
+  launch --desktop-id ID [--wait-ms MS] [--notify]
+  launch-exec --name NAME [--wait-ms MS] [--notify] -- CMD [ARGS...]
+  resolve-running
+  unlock-lock --profile-dir DIR
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+GENERIC_WRAPPERS = {
+    "sh",
+    "bash",
+    "dash",
+    "zsh",
+    "fish",
+    "env",
+    "python",
+    "python3",
+    "node",
+    "nodejs",
+    "electron",
+    "java",
+    "flatpak",
+    "bwrap",
+    "xdg-open",
+    "gio",
+    "gtk-launch",
+}
+
+FIELD_CODES_DROP = {"%f", "%F", "%u", "%U", "%d", "%D", "%n", "%N", "%v", "%m"}
+SAFE_EXEC_RE = re.compile(r"^[A-Za-z0-9._/:@%+=,-]+$")
+SINGLETON_ERR_RE = re.compile(
+    r"profile appears to be in use.*?\((\d+)\).*?on another computer \(([^)]+)\)",
+    re.IGNORECASE | re.DOTALL,
+)
+MAX_STDERR_BYTES = 16384
+
+
+def jprint(obj: dict[str, Any], exit_code: int = 0) -> None:
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+    if exit_code != 0:
+        sys.exit(exit_code)
+
+
+def _strip_desktop_ext(value: str) -> str:
+    low = value.strip().lower()
+    if low.endswith(".desktop") and len(low) > 8:
+        return low[:-8]
+    return low
+
+
+def _last_dns_segment(value: str) -> str:
+    clean = _strip_desktop_ext(value)
+    idx = clean.rfind(".")
+    return clean[idx + 1 :] if idx >= 0 else clean
+
+
+def _xdg_app_dirs() -> list[Path]:
+    dirs: list[Path] = []
+    data_home = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
+    dirs.append(data_home / "applications")
+    raw_data_dirs = os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share"
+    for part in raw_data_dirs.split(":"):
+        p = part.strip()
+        if p:
+            cand = Path(p) / "applications"
+            if cand not in dirs:
+                dirs.append(cand)
+    return dirs
+
+
+def _desktop_id_for_path(app_dir: Path, path: Path) -> str:
+    rel = path.relative_to(app_dir)
+    # FreeDesktop spec replaces '/' in subdirectories with '-'
+    return "-".join(rel.parts)[:-8] if rel.name.endswith(".desktop") else "-".join(rel.parts)
+
+
+def _parse_desktop_file(app_dir: Path, path: Path) -> dict[str, Any] | None:
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    in_entry = False
+    fields: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            in_entry = line == "[Desktop Entry]"
+            continue
+        if not in_entry or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        # Keep unlocalized base keys; ignore localized keys like Name[zh_CN]
+        if "[" in key:
+            continue
+        fields[key] = val.strip()
+
+    if fields.get("Type", "") != "Application":
+        return None
+    if fields.get("Hidden", "").lower() == "true":
+        return None
+    exec_line = fields.get("Exec", "")
+    if not exec_line:
+        return None
+    desktop_id = _desktop_id_for_path(app_dir, path)
+    return {
+        "id": desktop_id,
+        "path": str(path),
+        "name": fields.get("Name", desktop_id),
+        "icon": fields.get("Icon", ""),
+        "exec": exec_line,
+        "tryExec": fields.get("TryExec", ""),
+        "workDir": fields.get("Path", ""),
+        "startupClass": fields.get("StartupWMClass", ""),
+        "terminal": fields.get("Terminal", "").lower() == "true",
+        "noDisplay": fields.get("NoDisplay", "").lower() == "true",
+    }
+
+
+def load_desktop_entries() -> list[dict[str, Any]]:
+    seen_ids: set[str] = set()
+    entries: list[dict[str, Any]] = []
+    for app_dir in _xdg_app_dirs():
+        if not app_dir.is_dir():
+            continue
+        files = sorted(app_dir.rglob("*.desktop"))
+        for f in files:
+            if not f.is_file():
+                continue
+            did = _desktop_id_for_path(app_dir, f)
+            if did in seen_ids:
+                continue
+            parsed = _parse_desktop_file(app_dir, f)
+            if parsed is None:
+                continue
+            seen_ids.add(did)
+            entries.append(parsed)
+    return entries
+
+
+def find_desktop_entry(app_id: str, entries: list[dict[str, Any]]) -> dict[str, Any] | None:
+    low = app_id.strip().lower()
+    if not low:
+        return None
+    clean = _strip_desktop_ext(low)
+    seg = _last_dns_segment(clean)
+
+    # Pass 1: exact id / startupClass / name
+    for e in entries:
+        if (
+            e["id"].lower() == low
+            or e["startupClass"].lower() == low
+            or e["name"].lower() == low
+        ):
+            return e
+
+    # Pass 2: stripped .desktop exact id / startupClass
+    for e in entries:
+        if _strip_desktop_ext(e["id"]) == clean or (
+            e["startupClass"] and _strip_desktop_ext(e["startupClass"]) == clean
+        ):
+            return e
+
+    # Pass 3: reverse-DNS last segment exact match
+    if seg:
+        for e in entries:
+            e_seg = _last_dns_segment(e["id"])
+            sc_seg = _last_dns_segment(e["startupClass"]) if e["startupClass"] else ""
+            if e_seg == seg or (sc_seg and sc_seg == seg) or e["name"].lower() == seg:
+                return e
+
+    # Pass 4: trailing "-app" suffix stripped (Electron desktopName mismatch)
+    if len(seg) > 4 and seg.endswith("-app"):
+        base_seg = seg[:-4]
+        for e in entries:
+            e_seg = _last_dns_segment(e["id"])
+            sc_seg = _last_dns_segment(e["startupClass"]) if e["startupClass"] else ""
+            if (
+                e_seg == base_seg
+                or (sc_seg and sc_seg == base_seg)
+                or e["name"].lower() == base_seg
+            ):
+                return e
+
+    return None
+
+
+def _build_launch_env() -> dict[str, str]:
+    env = dict(os.environ)
+    home = str(Path.home())
+    local_bin = os.path.join(home, ".local", "bin")
+    cur_path = env.get("PATH") or "/usr/local/bin:/usr/bin:/bin"
+    if local_bin and f":{local_bin}:" not in f":{cur_path}:":
+        env["PATH"] = f"{local_bin}:{cur_path}"
+    return env
+
+
+def _unescape_desktop_exec(raw: str) -> str:
+    # FreeDesktop Exec value applies desktop string unescaping before tokenizing.
+    out: list[str] = []
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = raw[i + 1]
+            if nxt == "s":
+                out.append(" ")
+            elif nxt == "n":
+                out.append("\n")
+            elif nxt == "t":
+                out.append("\t")
+            elif nxt == "r":
+                out.append("\r")
+            elif nxt == "\\":
+                out.append("\\")
+            else:
+                out.append(nxt)
+            i += 2
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def parse_exec_command(entry: dict[str, Any]) -> tuple[list[str], dict[str, str]]:
+    """Parse a DesktopEntry Exec line into (argv, extra_env)."""
+    unescaped = _unescape_desktop_exec(entry["exec"])
+    try:
+        tokens = shlex.split(unescaped, posix=True)
+    except ValueError:
+        tokens = unescaped.split()
+
+    cleaned: list[str] = []
+    for tok in tokens:
+        if tok in FIELD_CODES_DROP:
+            continue
+        if tok == "%i":
+            if entry.get("icon"):
+                cleaned.extend(["--icon", entry["icon"]])
+            continue
+        if tok == "%c":
+            cleaned.append(entry.get("name", ""))
+            continue
+        if tok == "%k":
+            cleaned.append(entry.get("path", ""))
+            continue
+        # Strip inline field codes like --uri=%u only if standalone wasn't matched
+        cleaned.append(tok.replace("%%", "%"))
+
+    extra_env: dict[str, str] = {}
+    if cleaned and os.path.basename(cleaned[0]) == "env":
+        idx = 1
+        while idx < len(cleaned):
+            tok = cleaned[idx]
+            if tok == "--":
+                idx += 1
+                break
+            if "=" in tok and not tok.startswith("-"):
+                k, v = tok.split("=", 1)
+                if k:
+                    extra_env[k] = v
+                idx += 1
+            else:
+                break
+        if idx < len(cleaned):
+            cleaned = cleaned[idx:]
+
+    if entry.get("terminal") and cleaned:
+        term = shutil.which("clarity-term") or str(Path.home() / ".local" / "bin" / "clarity-term")
+        if os.path.exists(term):
+            cleaned = [term, "-e", *cleaned]
+
+    return cleaned, extra_env
+
+
+def _resolve_binary_realpath(argv: list[str], search_path: str) -> str:
+    if not argv:
+        return ""
+    head = argv[0]
+    base = os.path.basename(head).lower()
+    if base in GENERIC_WRAPPERS or base.startswith("python"):
+        return ""
+    if "/" in head:
+        cand = head
+    else:
+        cand = shutil.which(head, path=search_path) or ""
+    if not cand or not os.path.exists(cand):
+        return ""
+    try:
+        real = os.path.realpath(cand)
+    except OSError:
+        return ""
+    real_base = os.path.basename(real).lower()
+    if real_base in GENERIC_WRAPPERS or real_base.startswith("python"):
+        return ""
+    return real
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _config_base() -> Path:
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    return Path(xdg) if xdg else (Path.home() / ".config")
+
+
+def _find_stale_lock_for_error(stderr_text: str) -> dict[str, Any] | None:
+    m = SINGLETON_ERR_RE.search(stderr_text)
+    if not m:
+        return None
+    lock_pid = int(m.group(1))
+    lock_host = m.group(2).strip()
+    current_host = socket.gethostname()
+    cfg = _config_base()
+    matched_dir = ""
+    if cfg.is_dir():
+        for child in cfg.iterdir():
+            sl = child / "SingletonLock"
+            if sl.is_symlink():
+                try:
+                    target = os.readlink(sl)
+                except OSError:
+                    continue
+                if target == f"{lock_host}-{lock_pid}":
+                    matched_dir = str(child)
+                    break
+    if not matched_dir:
+        return None
+    if lock_host == current_host and _is_pid_alive(lock_pid):
+        return None
+    return {
+        "profileDir": matched_dir,
+        "lockHost": lock_host,
+        "lockPid": lock_pid,
+        "currentHost": current_host,
+    }
+
+
+def _short_error(stderr_text: str, fallback: str) -> str:
+    for line in stderr_text.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if "ERROR:" in s:
+            s = s.split("ERROR:", 1)[1].strip()
+        return s[:220]
+    return fallback
+
+
+def _notify_failure(title: str, body: str) -> None:
+    notify_bin = shutil.which("notify-send")
+    if not notify_bin:
+        return
+    try:
+        subprocess.run(
+            [
+                notify_bin,
+                "--app-name=Clarity Shell",
+                "--urgency=normal",
+                "--icon=dialog-error",
+                title,
+                body,
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def _spawn_and_monitor(
+    argv: list[str],
+    display_name: str,
+    desktop_id: str,
+    extra_env: dict[str, str],
+    cwd: str | None,
+    wait_ms: int,
+    notify: bool,
+) -> dict[str, Any]:
+    env = _build_launch_env()
+    env.update(extra_env)
+    if not argv:
+        res = {
+            "ok": False,
+            "status": "failed",
+            "code": -1,
+            "name": display_name,
+            "desktopId": desktop_id,
+            "error": "启动命令为空",
+            "staleLock": None,
+        }
+        if notify:
+            _notify_failure(f"{display_name} 启动失败", res["error"])
+        return res
+
+    use_cwd = cwd if (cwd and os.path.isdir(cwd)) else None
+    err_file = tempfile.TemporaryFile(mode="w+b")
+    try:
+        try:
+            proc = subprocess.Popen(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=err_file,
+                cwd=use_cwd,
+                env=env,
+                start_new_session=True,
+                close_fds=True,
+            )
+        except OSError as exc:
+            err_msg = f"无法执行 {argv[0]}: {exc.strerror or exc}"
+            res = {
+                "ok": False,
+                "status": "failed",
+                "code": 127,
+                "name": display_name,
+                "desktopId": desktop_id,
+                "error": err_msg,
+                "staleLock": None,
+            }
+            if notify:
+                _notify_failure(f"{display_name} 启动失败", err_msg)
+            return res
+
+        deadline = time.monotonic() + max(0, wait_ms) / 1000.0
+        rc: int | None = None
+        while True:
+            rc = proc.poll()
+            if rc is not None:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.05, remaining))
+
+        if rc is None:
+            return {
+                "ok": True,
+                "status": "running",
+                "pid": proc.pid,
+                "name": display_name,
+                "desktopId": desktop_id,
+            }
+        if rc == 0:
+            return {
+                "ok": True,
+                "status": "exited_ok",
+                "code": 0,
+                "name": display_name,
+                "desktopId": desktop_id,
+            }
+
+        err_file.seek(0)
+        raw_err = err_file.read(MAX_STDERR_BYTES).decode("utf-8", errors="replace")
+        stale = _find_stale_lock_for_error(raw_err)
+        if stale:
+            err_msg = (
+                f"配置锁指向旧主机名 {stale['lockHost']} (PID {stale['lockPid']})。"
+                f"可执行: clarity-app-launch unlock-lock --profile-dir \"{stale['profileDir']}\""
+            )
+        else:
+            err_msg = _short_error(raw_err, f"进程异常退出（退出码 {rc}）")
+
+        res = {
+            "ok": False,
+            "status": "failed",
+            "code": rc,
+            "name": display_name,
+            "desktopId": desktop_id,
+            "error": err_msg,
+            "staleLock": stale,
+        }
+        if notify:
+            _notify_failure(f"{display_name} 启动失败", err_msg)
+        return res
+    finally:
+        err_file.close()
+
+
+def cmd_launch(args: argparse.Namespace) -> None:
+    entries = load_desktop_entries()
+    entry = find_desktop_entry(args.desktop_id, entries)
+    if entry is None:
+        res = {
+            "ok": False,
+            "status": "not_found",
+            "code": -1,
+            "name": args.desktop_id,
+            "desktopId": args.desktop_id,
+            "error": f"找不到桌面快捷方式: {args.desktop_id}",
+            "staleLock": None,
+        }
+        if args.notify:
+            _notify_failure(f"{args.desktop_id} 启动失败", res["error"])
+        jprint(res, exit_code=1)
+
+    argv, extra_env = parse_exec_command(entry)
+    res = _spawn_and_monitor(
+        argv=argv,
+        display_name=entry["name"],
+        desktop_id=entry["id"],
+        extra_env=extra_env,
+        cwd=entry.get("workDir") or None,
+        wait_ms=args.wait_ms,
+        notify=args.notify,
+    )
+    jprint(res, exit_code=0 if res["ok"] else 1)
+
+
+def cmd_launch_exec(args: argparse.Namespace) -> None:
+    argv = list(args.cmd)
+    if argv and argv[0] == "--":
+        argv = argv[1:]
+    if not argv or not SAFE_EXEC_RE.match(argv[0]):
+        jprint(
+            {
+                "ok": False,
+                "status": "invalid",
+                "code": -1,
+                "name": args.name,
+                "desktopId": "",
+                "error": "非法的可执行命令",
+                "staleLock": None,
+            },
+            exit_code=1,
+        )
+    res = _spawn_and_monitor(
+        argv=argv,
+        display_name=args.name or os.path.basename(argv[0]),
+        desktop_id="",
+        extra_env={},
+        cwd=None,
+        wait_ms=args.wait_ms,
+        notify=args.notify,
+    )
+    jprint(res, exit_code=0 if res["ok"] else 1)
+
+
+def cmd_resolve_running(_args: argparse.Namespace) -> None:
+    env = _build_launch_env()
+    search_path = env.get("PATH", "/usr/local/bin:/usr/bin:/bin")
+    hyprctl = shutil.which("hyprctl", path=search_path)
+    if not hyprctl:
+        jprint({"ok": False, "byClass": {}, "error": "hyprctl not found"})
+        return
+
+    try:
+        out = subprocess.run(
+            [hyprctl, "clients", "-j"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+            check=False,
+            text=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        jprint({"ok": False, "byClass": {}, "error": "hyprctl failed"})
+        return
+
+    if out.returncode != 0:
+        jprint({"ok": False, "byClass": {}, "error": "hyprctl exited non-zero"})
+        return
+
+    try:
+        clients = json.loads(out.stdout or "[]")
+    except json.JSONDecodeError:
+        jprint({"ok": False, "byClass": {}, "error": "invalid hyprctl json"})
+        return
+
+    entries = load_desktop_entries()
+    by_exe: dict[str, tuple[int, dict[str, Any]]] = {}
+    for e in entries:
+        argv, _ = parse_exec_command(e)
+        real = _resolve_binary_realpath(argv, search_path)
+        if not real:
+            continue
+        # Prefer primary app entries over Chrome PWA / profile-specific / URL-handler wrappers.
+        args_low = " ".join(argv[1:]).lower()
+        rank = 0
+        if "--app-id=" in args_low or "--app=" in args_low:
+            rank += 20
+        if "--profile-directory=" in args_low:
+            rank += 10
+        if "--open-url" in args_low or "--handle-uri" in args_low:
+            rank += 30
+        if e.get("noDisplay"):
+            rank += 5
+        rank += len(argv)
+        prev = by_exe.get(real)
+        if prev is None or rank < prev[0]:
+            by_exe[real] = (rank, e)
+
+    by_class: dict[str, dict[str, Any]] = {}
+    for c in clients if isinstance(clients, list) else []:
+        if not isinstance(c, dict):
+            continue
+        cls = str(c.get("class") or "").strip()
+        pid = int(c.get("pid") or 0)
+        if not cls or pid <= 0:
+            continue
+        low = cls.lower()
+        if low in by_class:
+            continue
+        exe_link = f"/proc/{pid}/exe"
+        try:
+            real_exe = os.path.realpath(exe_link)
+        except OSError:
+            continue
+        found = by_exe.get(real_exe)
+        if found is None:
+            continue
+        matched = found[1]
+        by_class[low] = {
+            "class": cls,
+            "desktopId": matched["id"],
+            "name": matched["name"],
+            "icon": matched["icon"],
+            "startupClass": matched["startupClass"],
+            "exe": real_exe,
+        }
+
+    jprint({"ok": True, "byClass": by_class})
+
+
+def cmd_unlock_lock(args: argparse.Namespace) -> None:
+    cfg = _config_base().resolve()
+    raw_dir = Path(args.profile_dir).expanduser()
+    try:
+        profile_dir = raw_dir.resolve(strict=True)
+    except OSError:
+        jprint({"ok": False, "error": "profile 目录不存在"}, exit_code=1)
+
+    if profile_dir == cfg or cfg not in profile_dir.parents:
+        jprint({"ok": False, "error": "仅允许清理 XDG_CONFIG_HOME 下的配置锁"}, exit_code=1)
+
+    lock_path = profile_dir / "SingletonLock"
+    if not lock_path.is_symlink():
+        jprint({"ok": False, "error": "未找到 SingletonLock 符号链接"}, exit_code=1)
+
+    try:
+        target = os.readlink(lock_path)
+    except OSError as exc:
+        jprint({"ok": False, "error": f"读取 SingletonLock 失败: {exc}"}, exit_code=1)
+
+    if "-" not in target:
+        jprint({"ok": False, "error": f"无法识别的 SingletonLock 目标: {target}"}, exit_code=1)
+
+    lock_host, pid_str = target.rsplit("-", 1)
+    try:
+        lock_pid = int(pid_str)
+    except ValueError:
+        jprint({"ok": False, "error": f"无法识别的 PID: {target}"}, exit_code=1)
+
+    current_host = socket.gethostname()
+    if lock_host == current_host and _is_pid_alive(lock_pid):
+        jprint(
+            {
+                "ok": False,
+                "error": f"进程 {lock_pid} 仍在当前主机运行，拒绝清理锁文件",
+            },
+            exit_code=1,
+        )
+
+    removed: list[str] = []
+    for fname in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
+        p = profile_dir / fname
+        if p.is_symlink() or p.exists():
+            try:
+                p.unlink()
+                removed.append(fname)
+            except OSError:
+                pass
+
+    jprint({"ok": True, "profileDir": str(profile_dir), "removed": removed})
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(prog="clarity-app-launch")
+    sub = parser.add_subparsers(dest="subcommand", required=True)
+
+    p_launch = sub.add_parser("launch")
+    p_launch.add_argument("--desktop-id", required=True)
+    p_launch.add_argument("--wait-ms", type=int, default=2000)
+    p_launch.add_argument("--notify", action="store_true")
+    p_launch.set_defaults(func=cmd_launch)
+
+    p_exec = sub.add_parser("launch-exec")
+    p_exec.add_argument("--name", default="")
+    p_exec.add_argument("--wait-ms", type=int, default=2000)
+    p_exec.add_argument("--notify", action="store_true")
+    p_exec.add_argument("cmd", nargs=argparse.REMAINDER)
+    p_exec.set_defaults(func=cmd_launch_exec)
+
+    p_res = sub.add_parser("resolve-running")
+    p_res.set_defaults(func=cmd_resolve_running)
+
+    p_unlock = sub.add_parser("unlock-lock")
+    p_unlock.add_argument("--profile-dir", required=True)
+    p_unlock.set_defaults(func=cmd_unlock_lock)
+
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
