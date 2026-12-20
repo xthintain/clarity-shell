@@ -912,6 +912,7 @@ Item {
     //   1. exact id / startupClass / name
     //   2. stripped `.desktop` exact id / startupClass
     //   3. reverse-DNS last segment exact match
+    //   4. trailing `-app` suffix stripped (Electron desktopName mismatch)
     // No bidirectional substring `indexOf` hijacking.
     function _desktopEntryFor(appId) {
         var low = String(appId || "").trim().toLowerCase();
@@ -957,6 +958,24 @@ Item {
                 var nm3 = String(e3.name || "").trim().toLowerCase();
                 if (eSeg === seg || (scSeg !== "" && scSeg === seg) || nm3 === seg)
                     return e3;
+            }
+        }
+
+        // Pass 4: strip trailing "-app" suffix (e.g. Electron desktopName
+        // "foo-app.desktop" while system entry remains "foo.desktop").
+        if (seg.length > 4 && seg.slice(-4) === "-app") {
+            var baseSeg = seg.slice(0, -4);
+            for (var p4 = 0; p4 < vals.length; p4++) {
+                var e4 = vals[p4];
+                if (!e4)
+                    continue;
+                var eid4 = root._stripDesktop(e4.id);
+                var eSeg4 = root._lastDnsSegment(eid4);
+                var sc4 = root._stripDesktop(e4.startupClass);
+                var scSeg4 = root._lastDnsSegment(sc4);
+                var nm4 = String(e4.name || "").trim().toLowerCase();
+                if (eSeg4 === baseSeg || (scSeg4 !== "" && scSeg4 === baseSeg) || nm4 === baseSeg)
+                    return e4;
             }
         }
         return null;
