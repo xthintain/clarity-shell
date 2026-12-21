@@ -19,8 +19,8 @@ Item {
         if (rt !== "") {
             Quickshell.execDetached(["sh", "-c",
                 "systemctl --user stop clarity-session.target >/dev/null 2>&1 || true; "
-                + "rm -f \"$1\" && exec hyprctl dispatch 'hl.dsp.exit()'",
-                "_", rt + "/clarity-boot-unlocked"]);
+                + "rm -f \"$1\" \"$2\" && exec hyprctl dispatch 'hl.dsp.exit()'",
+                "_", rt + "/clarity-boot-unlocked", rt + "/clarity-session-locked"]);
         } else {
             Quickshell.execDetached(["sh", "-c",
                 "systemctl --user stop clarity-session.target >/dev/null 2>&1 || true; "

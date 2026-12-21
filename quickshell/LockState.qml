@@ -15,13 +15,22 @@ Item {
     // ---- state --------------------------------------------------------------
     // Boot login gate: hyprland.lua sets CLARITY_LOCK_ON_START=1 when the
     // per-boot tmpfs marker ($XDG_RUNTIME_DIR/clarity-boot-unlocked) does not
-    // exist yet, so WlSessionLock engages on frame 1 before the desktop maps.
-    property bool bootLogin: String(Quickshell.env("CLARITY_LOCK_ON_START") || "") === "1"
-    property bool locked: bootLogin
+    // exist yet. Evaluate markers synchronously in Component.onCompleted so
+    // soft reloads never re-engage the boot login screen once unlocked (even
+    // though CLARITY_LOCK_ON_START remains in the process environment), while
+    // keeping an active session locked across reloads via _lockedMarkerPath.
+    property bool bootLogin: false
+    property bool locked: false
     readonly property string _bootMarkerPath: {
         var rt = String(Quickshell.env("XDG_RUNTIME_DIR") || "");
         return rt !== "" ? (rt + "/clarity-boot-unlocked") : "";
     }
+    readonly property string _lockedMarkerPath: {
+        var rt = String(Quickshell.env("XDG_RUNTIME_DIR") || "");
+        return rt !== "" ? (rt + "/clarity-session-locked") : "";
+    }
+    property bool _bootUnlockedMarker: false
+    property bool _sessionLockedMarker: false
     property string password: ""
     property string statusText: ""
     property bool authenticating: false
@@ -101,6 +110,24 @@ Item {
             SwitcherState.closeSwitcher();
     }
 
+    FileView {
+        id: bootMarkerFile
+        path: root._bootMarkerPath
+        printErrors: false
+        preload: true
+        onLoaded: root._bootUnlockedMarker = true
+        onLoadFailed: root._bootUnlockedMarker = false
+    }
+
+    FileView {
+        id: lockedMarkerFile
+        path: root._lockedMarkerPath
+        printErrors: false
+        preload: true
+        onLoaded: root._sessionLockedMarker = true
+        onLoadFailed: root._sessionLockedMarker = false
+    }
+
     function lock() {
         root._closeAllOverlays();
         if (root.locked)
@@ -115,6 +142,8 @@ Item {
         root.lastResult = "locked";
         root.locked = true;
         ShellState.locked = true;
+        if (root._lockedMarkerPath !== "")
+            Quickshell.execDetached(["sh", "-c", "umask 077 && : > \"$1\"", "_", root._lockedMarkerPath]);
     }
 
     function unlock() {
@@ -127,12 +156,29 @@ Item {
         root.statusText = "";
         root.authenticating = false;
         root.lastResult = "unlocked";
-        if (root._bootMarkerPath !== "")
+        if (root._bootMarkerPath !== "" && root._lockedMarkerPath !== "")
+            Quickshell.execDetached(["sh", "-c", "umask 077 && : > \"$1\" && rm -f \"$2\"", "_", root._bootMarkerPath, root._lockedMarkerPath]);
+        else if (root._bootMarkerPath !== "")
             Quickshell.execDetached(["sh", "-c", "umask 077 && : > \"$1\"", "_", root._bootMarkerPath]);
+        else if (root._lockedMarkerPath !== "")
+            Quickshell.execDetached(["rm", "-f", root._lockedMarkerPath]);
     }
 
     Component.onCompleted: {
-        if (root.locked) {
+        if (root._bootMarkerPath !== "")
+            bootMarkerFile.waitForJob();
+        if (root._lockedMarkerPath !== "")
+            lockedMarkerFile.waitForJob();
+
+        var envBootLock = String(Quickshell.env("CLARITY_LOCK_ON_START") || "") === "1";
+        if (root._sessionLockedMarker) {
+            root.bootLogin = envBootLock && !root._bootUnlockedMarker;
+            root.locked = true;
+            root.lastResult = "locked";
+            ShellState.locked = true;
+        } else if (envBootLock && !root._bootUnlockedMarker) {
+            root.bootLogin = true;
+            root.locked = true;
             root.lastResult = "locked";
             ShellState.locked = true;
         }

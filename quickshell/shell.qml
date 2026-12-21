@@ -58,9 +58,11 @@ ShellRoot {
         // Full dock pinned list (JSON); "" keeps DockState's built-in set.
         property string pinnedDockApps: ""
 
-        onLoaded:   root.applyPersisted(false)
-        onReloaded: root.applyPersisted(true)
+        onLoaded:   { root.applyPersisted(false); root._persistReady = true; }
+        onReloaded: { root.applyPersisted(true);  root._persistReady = true; }
     }
+
+    property bool _persistReady: false
 
     Binding { target: persist; property: "controlCenterOpen";       value: ShellState.controlCenterOpen }
     Binding { target: persist; property: "trayOpen";                value: ShellState.trayOpen }
@@ -73,7 +75,7 @@ ShellRoot {
     Binding { target: persist; property: "launcherOpen";            value: ShellState.launcherOpen }
     Binding { target: persist; property: "settingsOpen";            value: ShellState.settingsOpen }
     Binding { target: persist; property: "finderOpen";              value: ShellState.finderOpen }
-    Binding { target: persist; property: "locked";                  value: LockState.locked }
+    Binding { target: persist; property: "locked";                  value: LockState.locked; when: root._persistReady }
     Binding { target: persist; property: "themeVariant";            value: Theme.variant }
     Binding { target: persist; property: "dockIconSize";            value: ShellState.dockIconSize }
     Binding { target: persist; property: "toastCount";              value: ShellState.toastCount }
