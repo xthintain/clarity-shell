@@ -19,27 +19,8 @@ Item {
     property int selectedIndex: 0
     property string lastAction: "none"
 
-    // All launchable entries, noDisplay filtered out, name-sorted.
-    readonly property var entries: {
-        if (!DesktopEntries.applications)
-            return [];
-        var v = DesktopEntries.applications.values;
-        if (!v)
-            return [];
-        var out = [];
-        for (var i = 0; i < v.length; i++) {
-            var e = v[i];
-            if (!e || e.noDisplay)
-                continue;
-            if (!e.name || e.name === "")
-                continue;
-            out.push(e);
-        }
-        out.sort(function (a, b) {
-            return String(a.name).toLowerCase() < String(b.name).toLowerCase() ? -1 : 1;
-        });
-        return out;
-    }
+    // All launchable entries, delegated to AppRegistry (shared with DockState).
+    readonly property var entries: AppRegistry.launchableEntries
 
     readonly property int count: root.entries.length
 
@@ -264,7 +245,7 @@ Item {
         var e = root.filtered[i];
         if (!e)
             return false;
-        e.execute();
+        AppLauncher.launchEntry(e);
         root.lastAction = "launch:" + (e.id || e.name);
         return true;
     }

@@ -1234,6 +1234,14 @@ deploy_desktop_helper() {
     run install -Dm755 "$bin_src" "$HOME/.local/bin/clarity-desktop-helper"
 }
 
+deploy_app_launch_helper() {
+    local bin_src="$SCRIPT_DIR/scripts/clarity-app-launch"
+    [[ -f "$bin_src" ]] || return
+    log "Installing Clarity App Launch helper to $HOME/.local/bin/clarity-app-launch"
+    run mkdir -p "$HOME/.local/bin"
+    run install -Dm755 "$bin_src" "$HOME/.local/bin/clarity-app-launch"
+}
+
 deploy_clarity_settings() {
     local bin_src="$SCRIPT_DIR/apps/target/release/clarity-settings"
     local desk_src="$SCRIPT_DIR/apps/clarity-settings/io.clarity.Settings.desktop"
@@ -2212,6 +2220,7 @@ step_deploy_apps() {
 
 step_deploy_helpers() {
     deploy_desktop_helper
+    deploy_app_launch_helper
     deploy_autostart_manager
     deploy_pkg_manager
 }
