@@ -218,9 +218,8 @@ PanelWindow {
                                     sourceSize.width: 28; sourceSize.height: 28
                                     fillMode: Image.PreserveAspectFit
                                     smooth: true
-                                    visible: modelData.appIcon !== ""
-                                    source: modelData.appIcon !== ""
-                                            ? Theme.themedIcon(modelData.appIcon) : ""
+                                    visible: modelData.iconSource !== ""
+                                    source: modelData.iconSource
                                 }
 
                                 Text {

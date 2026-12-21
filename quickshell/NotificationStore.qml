@@ -198,12 +198,89 @@ Item {
         try { ntf.dismiss(); } catch (e) {}
     }
 
+    // Resolve a notification icon/image without passing missing bare theme
+    // names through Quickshell's image://icon/ provider (which renders a
+    // magenta/black checkerboard placeholder).
+    function resolveIcon(rawIcon) {
+        var raw = String(rawIcon || "").trim();
+        if (raw === "")
+            return "";
+        if (raw.indexOf("file://") === 0
+                || raw.indexOf("image://icon//") === 0
+                || (raw.indexOf("://") !== -1 && raw.indexOf("image://icon/") !== 0))
+            return raw;
+
+        var bare = raw.indexOf("image://icon/") === 0
+                 ? raw.slice("image://icon/".length) : raw;
+        var qIdx = bare.indexOf("?");
+        if (qIdx >= 0)
+            bare = bare.slice(0, qIdx);
+        bare = bare.trim();
+        if (bare === "")
+            return "";
+
+        var hit = IconFallback.resolve(bare);
+        if (hit !== "")
+            return hit;
+        if (bare.charAt(0) !== "/" && bare.indexOf("-symbolic") === -1) {
+            hit = IconFallback.resolve(bare + "-symbolic");
+            if (hit !== "")
+                return hit;
+        }
+        return "";
+    }
+
+    // Prefer appIcon; fall back to image (`notify-send -i` / D-Bus image-path
+    // or image-data). Works on raw Notification objects, toast entries, and
+    // history entries.
+    function iconFor(source) {
+        if (!source)
+            return "";
+        var ntf = source.ntf || source.live || null;
+        var cands = [];
+        if (ntf) {
+            if (ntf.appIcon) cands.push(ntf.appIcon);
+            if (ntf.image) cands.push(ntf.image);
+        }
+        if (source.appIcon) cands.push(source.appIcon);
+        if (source.image) cands.push(source.image);
+        for (var i = 0; i < cands.length; i++) {
+            var resolved = root.resolveIcon(cands[i]);
+            if (resolved !== "")
+                return resolved;
+        }
+        return "";
+    }
+
+    // Prefer appIcon; fall back to a persistable image value (skip ephemeral
+    // image://qsimage/... pixmaps and unwrap image://icon/<name>).
+    function _persistableIcon(ntf) {
+        if (!ntf)
+            return "";
+        var appIcon = String(ntf.appIcon || "").trim();
+        if (appIcon !== "")
+            return appIcon;
+        var img = String(ntf.image || "").trim();
+        if (img === "")
+            return "";
+        if (img.indexOf("image://icon/") === 0) {
+            var bare = img.slice("image://icon/".length);
+            var qIdx = bare.indexOf("?");
+            if (qIdx >= 0)
+                bare = bare.slice(0, qIdx);
+            return bare.trim();
+        }
+        if (img.indexOf("image://") === 0)
+            return "";
+        return img;
+    }
+
     function _entryFor(ntf) {
         return {
             key: "n" + ntf.id,
             id: ntf.id,
             appName: ntf.appName || "",
-            appIcon: ntf.appIcon || "",
+            appIcon: root._persistableIcon(ntf),
             summary: ntf.summary || "",
             body: ntf.body || "",
             urgency: ntf.urgency,
@@ -563,7 +640,7 @@ Item {
     }
 
     // ---- grouping (for the history panel) -----------------------------------
-    // Returns [{ appName, appIcon, items: [...] }] preserving newest-first order.
+    // Returns [{ appName, appIcon, iconSource, items: [...] }] preserving newest-first order.
     function groups() {
         var out = [];
         var index = {};
@@ -573,9 +650,14 @@ Item {
             if (!e)
                 continue;
             var name = e.appName !== "" ? e.appName : "Other";
+            var src = root.iconFor(e);
             if (index[name] === undefined) {
                 index[name] = out.length;
-                out.push({ appName: name, appIcon: e.appIcon, items: [] });
+                out.push({ appName: name, appIcon: e.appIcon, iconSource: src, items: [] });
+            } else if (out[index[name]].iconSource === "" && src !== "") {
+                out[index[name]].iconSource = src;
+                if (out[index[name]].appIcon === "" && e.appIcon !== "")
+                    out[index[name]].appIcon = e.appIcon;
             }
             out[index[name]].items.push(e);
         }

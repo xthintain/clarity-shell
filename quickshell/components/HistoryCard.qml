@@ -12,6 +12,7 @@ Rectangle {
 
     // entry from NotificationStore.history
     property var entry: null
+    readonly property string iconSource: NotificationStore.iconFor(card.entry)
     readonly property var live: entry ? entry.live : null
     readonly property bool canReply: live !== null && live.hasInlineReply
     readonly property bool critical: entry && entry.urgency === NotificationUrgency.Critical
@@ -70,8 +71,8 @@ Rectangle {
                 sourceSize.width: 36; sourceSize.height: 36
                 fillMode: Image.PreserveAspectFit
                 smooth: true
-                visible: card.entry && card.entry.appIcon !== ""
-                source: card.entry ? Theme.themedIcon(card.entry.appIcon) : ""
+                visible: card.iconSource !== ""
+                source: card.iconSource
             }
 
             Text {

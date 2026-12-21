@@ -13,6 +13,7 @@ GlassPanel {
     // { ntf, count, stamp } as produced by NotificationStore
     property var entry: null
     readonly property var ntf: entry ? entry.ntf : null
+    readonly property string iconSource: NotificationStore.iconFor(card.ntf)
     readonly property int foldCount: entry ? entry.count : 1
 
     readonly property int urgency: ntf ? ntf.urgency : NotificationUrgency.Normal
@@ -77,8 +78,8 @@ GlassPanel {
                 sourceSize.width: 44; sourceSize.height: 44
                 fillMode: Image.PreserveAspectFit
                 smooth: true
-                visible: card.ntf && card.ntf.appIcon !== ""
-                source: card.ntf ? Theme.themedIcon(card.ntf.appIcon) : ""
+                visible: card.iconSource !== ""
+                source: card.iconSource
             }
 
             ColumnLayout {

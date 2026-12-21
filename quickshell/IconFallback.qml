@@ -102,21 +102,24 @@ Item {
         }
     }
 
-    // Fast (~5ms) XDG hicolor/pixmaps/Flatpak icon scanner. Avoids walking
-    // giant system themes (e.g. Adwaita/Breeze) already indexed by Qt at boot.
+    // Fast (~6ms) XDG hicolor/pixmaps/Flatpak icon scanner with AdwaitaLegacy/
+    // Adwaita fallback for freedesktop status icons (e.g. dialog-warning) when
+    // Qt runs without a desktop platform theme plugin (theme defaults to hicolor).
     readonly property string _scanScript:
         "import json, os, re\n" +
         "home = os.path.expanduser('~')\n" +
         "roots = [\n" +
-        "    (os.path.join(home, '.local/share/icons/hicolor'), 30, True),\n" +
-        "    (os.path.join(home, '.local/share/icons'), 28, False),\n" +
-        "    (os.path.join(home, '.local/share/pixmaps'), 24, True),\n" +
-        "    (os.path.join(home, '.local/share/flatpak/exports/share/icons/hicolor'), 20, True),\n" +
-        "    ('/var/lib/flatpak/exports/share/icons/hicolor', 16, True),\n" +
-        "    ('/usr/local/share/icons/hicolor', 12, True),\n" +
-        "    ('/usr/local/share/pixmaps', 10, True),\n" +
-        "    ('/usr/share/icons/hicolor', 8, True),\n" +
-        "    ('/usr/share/pixmaps', 4, True),\n" +
+        "    (os.path.join(home, '.local/share/icons/hicolor'), 30, True, 1),\n" +
+        "    (os.path.join(home, '.local/share/icons'), 28, False, 1),\n" +
+        "    (os.path.join(home, '.local/share/pixmaps'), 24, True, 1),\n" +
+        "    (os.path.join(home, '.local/share/flatpak/exports/share/icons/hicolor'), 20, True, 1),\n" +
+        "    ('/var/lib/flatpak/exports/share/icons/hicolor', 16, True, 1),\n" +
+        "    ('/usr/local/share/icons/hicolor', 12, True, 1),\n" +
+        "    ('/usr/local/share/pixmaps', 10, True, 1),\n" +
+        "    ('/usr/share/icons/hicolor', 8, True, 1),\n" +
+        "    ('/usr/share/pixmaps', 4, True, 1),\n" +
+        "    ('/usr/share/icons/AdwaitaLegacy', 2, True, 0),\n" +
+        "    ('/usr/share/icons/Adwaita', 1, True, 0),\n" +
         "]\n" +
         "seen_bases = set(os.path.realpath(r[0]) for r in roots if os.path.isdir(r[0]))\n" +
         "for d in os.environ.get('XDG_DATA_DIRS', '').split(':'):\n" +
@@ -128,7 +131,7 @@ Item {
         "            rp = os.path.realpath(cand)\n" +
         "            if rp not in seen_bases:\n" +
         "                seen_bases.add(rp)\n" +
-        "                roots.append((cand, p, True))\n" +
+        "                roots.append((cand, p, True, 1))\n" +
         "exts = {'.svg': 40, '.png': 30, '.webp': 20, '.xpm': 10}\n" +
         "size_re = re.compile(r'^(\\d+)x\\d+(?:@(\\d+))?$')\n" +
         "best = {}\n" +
@@ -140,18 +143,18 @@ Item {
         "        if m:\n" +
         "            return int(m.group(1)) * int(m.group(2) or 1)\n" +
         "    return 64\n" +
-        "def consider(full, fn, parts, prio, is_pixmaps):\n" +
+        "def consider(full, fn, parts, prio, is_pixmaps, tier):\n" +
         "    stem, ext = os.path.splitext(fn)\n" +
         "    el = ext.lower()\n" +
         "    if el not in exts or not stem:\n" +
         "        return\n" +
         "    key = stem.lower()\n" +
         "    cat = 500 if (is_pixmaps or 'apps' in parts) else 0\n" +
-        "    score = (cat + rank_dir(parts), exts[el], prio)\n" +
+        "    score = (tier, cat + rank_dir(parts), exts[el], prio)\n" +
         "    prev = best.get(key)\n" +
         "    if prev is None or score > prev[0]:\n" +
         "        best[key] = (score, full)\n" +
-        "for base, prio, recursive in roots:\n" +
+        "for base, prio, recursive, tier in roots:\n" +
         "    if not os.path.isdir(base):\n" +
         "        continue\n" +
         "    is_pixmaps = base.endswith('pixmaps') or not recursive\n" +
@@ -160,15 +163,16 @@ Item {
         "            for fn in os.listdir(base):\n" +
         "                full = os.path.join(base, fn)\n" +
         "                if os.path.isfile(full):\n" +
-        "                    consider(full, fn, [], prio, True)\n" +
+        "                    consider(full, fn, [], prio, True, tier)\n" +
         "        except OSError:\n" +
         "            pass\n" +
         "        continue\n" +
-        "    for dirpath, _dirs, filenames in os.walk(base):\n" +
+        "    for dirpath, dirs, filenames in os.walk(base):\n" +
+        "        dirs[:] = [d for d in dirs if d != 'cursors']\n" +
         "        rel = os.path.relpath(dirpath, base)\n" +
         "        parts = [] if rel == '.' else rel.split(os.sep)\n" +
         "        for fn in filenames:\n" +
-        "            consider(os.path.join(dirpath, fn), fn, parts, prio, is_pixmaps)\n" +
+        "            consider(os.path.join(dirpath, fn), fn, parts, prio, is_pixmaps, tier)\n" +
         "print(json.dumps({k: v[1] for k, v in best.items()}, separators=(',', ':')))\n"
 
     Process {
