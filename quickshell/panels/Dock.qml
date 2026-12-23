@@ -108,7 +108,7 @@ PanelWindow {
                 active: ShellState.launcherOpen
                 iconSource: Theme.themedIcon("vicinae",
                     "/usr/share/icons/Adwaita/symbolic/actions/system-search-symbolic.svg")
-                onClicked: { dock.dismissMenus(); ShellState.toggleOnly("launcher"); }
+                onClicked: { dock.dismissMenus(); ShellState.toggleOnly("launcher", dock.screen); }
             }
 
             Rectangle { width: 1; height: 18; color: Theme.separator }
@@ -634,7 +634,7 @@ PanelWindow {
                 MouseArea {
                     anchors.fill: parent
                     cursorShape: Qt.PointingHandCursor
-                    onClicked: { dock.dismissMenus(); ShellState.toggleOnly("controlCenter"); }
+                    onClicked: { dock.dismissMenus(); ShellState.toggleOnly("controlCenter", dock.screen); }
                 }
             }
 
@@ -759,7 +759,7 @@ PanelWindow {
                 MouseArea {
                     anchors.fill: parent
                     cursorShape: Qt.PointingHandCursor
-                    onClicked: { dock.dismissMenus(); ShellState.toggleOnly("power"); }
+                    onClicked: { dock.dismissMenus(); ShellState.toggleOnly("power", dock.screen); }
                 }
             }
 
@@ -797,7 +797,7 @@ PanelWindow {
                 MouseArea {
                     anchors.fill: parent
                     cursorShape: Qt.PointingHandCursor
-                    onClicked: { dock.dismissMenus(); ShellState.toggleOnly("notifications"); }
+                    onClicked: { dock.dismissMenus(); ShellState.toggleOnly("notifications", dock.screen); }
                 }
             }
         }

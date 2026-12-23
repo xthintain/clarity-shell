@@ -11,6 +11,7 @@ import "../components"
 PanelWindow {
     id: cc
 
+    screen: ShellState.popoverScreen
     visible: ShellState.controlCenterOpen
     WlrLayershell.namespace: "clarity-control-center"
     WlrLayershell.layer: WlrLayer.Overlay

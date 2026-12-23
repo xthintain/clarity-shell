@@ -12,6 +12,7 @@ import "../components"
 PanelWindow {
     id: panel
 
+    screen: ShellState.popoverScreen
     readonly property real screenW: panel.screen ? panel.screen.width : 1920
     readonly property real screenH: panel.screen ? panel.screen.height : 1200
     readonly property int panelWidth: 460

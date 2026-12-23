@@ -2,9 +2,47 @@
 pragma Singleton
 import QtQuick
 import Quickshell
+import Quickshell.Hyprland
 
 QtObject {
     id: state
+
+    // ScreenInfo matching Hyprland's currently focused monitor (falls back to
+    // the first available screen). Popovers, OSD and toasts bind to this so
+    // they appear on whichever monitor the user is working on, and geometry
+    // math (`screen.width` / `height`) is accurate on frame 1.
+    readonly property var focusedScreen: {
+        var screens = Quickshell.screens;
+        if (!screens || screens.length === 0)
+            return null;
+        var mon = Hyprland.focusedMonitor;
+        if (mon && mon.name) {
+            for (var i = 0; i < screens.length; i++) {
+                if (screens[i] && screens[i].name === mon.name)
+                    return screens[i];
+            }
+        }
+        return screens[0];
+    }
+
+    // Optional screen override set when a Dock trigger opens a popover so
+    // dock-clicked menus appear above the clicked Dock, while hotkey/IPC
+    // opens follow `focusedScreen`. Cleared automatically when all popovers
+    // close or if the screen is unplugged.
+    property var _anchorScreen: null
+    readonly property var popoverScreen: {
+        var anchor = state._anchorScreen;
+        if (anchor) {
+            var screens = Quickshell.screens;
+            if (screens) {
+                for (var i = 0; i < screens.length; i++) {
+                    if (screens[i] === anchor)
+                        return anchor;
+                }
+            }
+        }
+        return state.focusedScreen;
+    }
 
     property bool controlCenterOpen: false
     property bool trayOpen: false
@@ -56,6 +94,11 @@ QtObject {
         || audioOpen || networkOpen || powerOpen
         || clipboardOpen || launcherOpen
 
+    onAnyPopoverOpenChanged: {
+        if (!anyPopoverOpen)
+            state._anchorScreen = null;
+    }
+
     function closeAll() {
         controlCenterOpen = false;
         trayOpen = false;
@@ -66,12 +109,20 @@ QtObject {
         clipboardOpen = false;
         launcherOpen = false;
         settingsOpen = false;
+        _anchorScreen = null;
         TrayMenuState.closeMenu();
         DockState.closeMenu();
     }
 
-    function openOnly(panelKey) {
+    function openOnly(panelKey, screenObj) {
+        var prevAnchor = state._anchorScreen;
+        var wasAny = state.anyPopoverOpen;
         closeAll();
+        if (screenObj !== undefined && screenObj !== null)
+            state._anchorScreen = screenObj;
+        else if (wasAny && prevAnchor)
+            state._anchorScreen = prevAnchor;
+
         if (panelKey === "controlCenter")      controlCenterOpen = true;
         else if (panelKey === "tray")          trayOpen = true;
         else if (panelKey === "notifications") notificationCenterOpen = true;
@@ -91,7 +142,7 @@ QtObject {
         Quickshell.execDetached(argv);
     }
 
-    function toggleOnly(panelKey) {
+    function toggleOnly(panelKey, screenObj) {
         var wasOpen = false;
         if (panelKey === "controlCenter")      wasOpen = controlCenterOpen;
         else if (panelKey === "tray")          wasOpen = trayOpen;
@@ -106,6 +157,6 @@ QtObject {
         if (wasOpen)
             closeAll();
         else
-            openOnly(panelKey);
+            openOnly(panelKey, screenObj);
     }
 }

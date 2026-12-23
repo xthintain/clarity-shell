@@ -864,10 +864,16 @@ impl SettingsWindow {
 
     fn set_monitor_scale(self: &Rc<Self>, mon: &str, scale: f64) {
         let st = self.clone();
-        let arg = format!("{mon},preferred,auto,{}", format_g(scale));
+        // `hyprctl keyword` no longer exists under the Lua config; apply via eval.
+        // Monitor names come from `hyprctl monitors -j` ([A-Za-z0-9-]); escape anyway.
+        let name = mon.replace('\\', "\\\\").replace('"', "\\\"");
+        let arg = format!(
+            "hl.monitor({{output=\"{name}\", mode=\"preferred\", position=\"auto\", scale={}}})",
+            format_g(scale)
+        );
         spawn_async(
             move || {
-                let _ = run_cmd_timeout(&["hyprctl", "keyword", "monitor", &arg], 3000, None);
+                let _ = run_cmd_timeout(&["hyprctl", "eval", &arg], 3000, None);
             },
             move |_| st.refresh_displays(),
         );

@@ -17,6 +17,7 @@ local function shell_quote(s)
 end
 
 local tpScript = (home ~= "") and (home .. "/.config/hypr/scripts/touchpad-toggle.sh") or nil
+local refreshScript = (home ~= "") and (home .. "/.config/hypr/scripts/refresh-cycle.sh") or nil
 
 -- --- Monitor ----------------------------------------------------------------
 -- Keep native 1x scaling by default: "auto" picks 1.5x fractional scaling on
@@ -51,15 +52,23 @@ hl.on("hyprland.start", function()
     end
     bg[#bg + 1] = "fcitx5 -d --replace >/dev/null 2>&1 &"
     bg[#bg + 1] = "wl-paste --type text --watch cliphist store >/dev/null 2>&1 &"
-    bg[#bg + 1] = "systemctl --user start --no-block clarity-session.target >/dev/null 2>&1 || true"
     bg[#bg + 1] = "systemctl --user start --no-block snipaste-clipboard.service >/dev/null 2>&1 || true"
+    -- Polkit authentication agent (pkexec, Flatpak system installs, NM secrets).
+    bg[#bg + 1] = "systemctl --user start --no-block hyprpolkitagent.service >/dev/null 2>&1 || true"
     if tpScript then
         bg[#bg + 1] = "sh " .. shell_quote(tpScript) .. " --apply >/dev/null 2>&1 || true"
     end
 
     local steps = {
-        "dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE HYPRLAND_INSTANCE_SIGNATURE DISPLAY INPUT_METHOD XMODIFIERS QT_IM_MODULE GTK_IM_MODULE ELECTRON_OZONE_PLATFORM_HINT PATH >/dev/null 2>&1 || true",
+        "dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE HYPRLAND_INSTANCE_SIGNATURE DISPLAY INPUT_METHOD XMODIFIERS QT_IM_MODULE QT_IM_MODULES ELECTRON_OZONE_PLATFORM_HINT PATH >/dev/null 2>&1 || true",
+        -- Drop a GTK_IM_MODULE left in the user manager by older Clarity builds.
+        "systemctl --user unset-environment GTK_IM_MODULE >/dev/null 2>&1 || true",
         "systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE HYPRLAND_INSTANCE_SIGNATURE DISPLAY PATH >/dev/null 2>&1 || true",
+        -- Bring graphical-session.target up *before* anything talks to D-Bus:
+        -- xdg-desktop-portal is Requisite=graphical-session.target, so if
+        -- Quickshell (Qt) activates the portal first, that start fails and
+        -- apps launched in the first second get no portal. Bounded wait.
+        "timeout 5 systemctl --user start clarity-session.target >/dev/null 2>&1 || true",
         "hyprpaper >/dev/null 2>&1 &",
         "(\n" .. table.concat(bg, "\n") .. "\n) >/dev/null 2>&1 &",
     }
@@ -74,13 +83,19 @@ hl.on("hyprland.start", function()
 end)
 
 -- --- Environment ------------------------------------------------------------
--- fcitx5 input method. On Wayland the compositor reads these and propagates
--- them; XMODIFIERS is what XWayland apps use to find the input method.
+-- fcitx5 input method, per the fcitx5 Wayland guide for Hyprland:
+--   * GTK_IM_MODULE is deliberately NOT set: native Wayland GTK3/GTK4 apps use
+--     text-input-v3 (setting it forces the legacy IM module, breaks candidate
+--     placement and triggers fcitx5's Wayland diagnose warning). XWayland GTK
+--     apps fall back to XIM through XMODIFIERS.
+--   * Qt >= 6.7 tries the Wayland protocol first, then the fcitx plugin;
+--     QT_IM_MODULE stays for Qt5 apps.
+--   * XMODIFIERS is what XWayland apps (WeChat, Steam...) use.
 -- NOTE: env changes only take effect on a full Hyprland restart, not reload.
-hl.env("INPUT_METHOD", "fcitx5")
-hl.env("XMODIFIERS", "@im=fcitx5")
-hl.env("QT_IM_MODULE", "fcitx5")
-hl.env("GTK_IM_MODULE", "fcitx5")
+hl.env("INPUT_METHOD", "fcitx")
+hl.env("XMODIFIERS", "@im=fcitx")
+hl.env("QT_IM_MODULE", "fcitx")
+hl.env("QT_IM_MODULES", "wayland;fcitx;ibus")
 hl.env("XCURSOR_THEME", "Adwaita")
 hl.env("XCURSOR_SIZE", "24")
 hl.env("HYPRCURSOR_SIZE", "24")
@@ -644,18 +659,12 @@ bind_entry("print_selective", "XF86SelectiveScreenshot", hl.dsp.exec_cmd("qs -c 
 
 -- Display Output & Refresh Rate (Fn+F7 / Fn+R)
 bind_entry("fn_display", "XF86Display", hl.dsp.exec_cmd("qs -c clarity-shell ipc call settings toggle"), { description = "Display / System settings" })
-bind_entry("fn_refresh", "XF86RefreshRateToggle", hl.dsp.exec_cmd(
-    "sh -c 'mon=$(hyprctl monitors -j | jq -r \"first(.[] | select(.focused == true)) | .name // empty\"); "
-    .. "[ -n \"$mon\" ] || exit 0; "
-    .. "cur_w=$(hyprctl monitors -j | jq -r --arg m \"$mon\" \".[] | select(.name==\\$m) | .width\"); "
-    .. "cur_h=$(hyprctl monitors -j | jq -r --arg m \"$mon\" \".[] | select(.name==\\$m) | .height\"); "
-    .. "cur_r=$(hyprctl monitors -j | jq -r --arg m \"$mon\" \".[] | select(.name==\\$m) | (.refreshRate | round)\"); "
-    .. "rates=$(hyprctl monitors -j | jq -r --arg m \"$mon\" --arg res \"${cur_w}x${cur_h}@\" \".[] | select(.name==\\$m) | .availableModes[] | select(startswith(\\$res)) | sub(\\\"^.*@\\\"; \\\"\\\") | sub(\\\"Hz$\\\" ; \\\"\\\")\" | sort -un); "
-    .. "cnt=$(printf \"%s\\n\" \"$rates\" | grep -c .); "
-    .. "if [ \"$cnt\" -le 1 ]; then notify-send -u low -i video-display \"Display\" \"${cur_w}x${cur_h} @ ${cur_r} Hz\"; exit 0; fi; "
-    .. "next=$(printf \"%s\\n\" \"$rates\" | awk -v c=\"$cur_r\" \"BEGIN{f=0} {if(NR==1) first=\\$1; if(f){print \\$1; exit} if(int(\\$1+0.5)==c) f=1} END{if(f) print first}\"); "
-    .. "[ -n \"$next\" ] && hyprctl keyword monitor \"${mon},${cur_w}x${cur_h}@${next},auto,1\" >/dev/null && notify-send -u low -i video-display \"Display\" \"Refresh rate: ${next} Hz\"'"
-), { locked = true, description = "Cycle monitor refresh rate" })
+-- Logic lives in scripts/refresh-cycle.sh (`hyprctl keyword` is gone under the
+-- Lua config; the script applies the mode through `hyprctl eval hl.monitor`).
+if refreshScript then
+    bind_entry("fn_refresh", "XF86RefreshRateToggle", hl.dsp.exec_cmd("sh " .. shell_quote(refreshScript)),
+        { locked = true, description = "Cycle monitor refresh rate" })
+end
 
 -- Wireless Airplane Mode & Camera Hardware Switches (kernel toggles hardware;
 -- Clarity reads the resulting state and displays OSD without double-toggling).

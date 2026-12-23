@@ -10,6 +10,7 @@ import "../components"
 PanelWindow {
     id: toastWindow
 
+    screen: ShellState.focusedScreen
     // Hidden while the history panel is open, otherwise the toast stack
     // (same top-right corner) would cover it.
     visible: NotificationStore.visibleToasts.length > 0

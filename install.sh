@@ -443,6 +443,64 @@ check_environment() {
 # ---------------------------------------------------------------------------
 # dependency installation
 # ---------------------------------------------------------------------------
+# power-profiles-daemon conflicts with tuned-ppd (Fedora Workstation 41+
+# default) and TLP. tuned-ppd serves the same PowerProfiles D-Bus API, so the
+# shell works unchanged; only install PPD when no other provider is present.
+ppd_conflict_installed() {
+    local p
+    if [[ "$FAMILY" == "fedora" ]]; then
+        for p in tuned-ppd tlp; do
+            rpm -q "$p" >/dev/null 2>&1 && { printf '%s\n' "$p"; return 0; }
+        done
+    else
+        for p in tuned-ppd tlp; do
+            pacman -Qq "$p" >/dev/null 2>&1 && { printf '%s\n' "$p"; return 0; }
+        done
+    fi
+    return 1
+}
+
+ppd_package_wanted() {
+    ! ppd_conflict_installed >/dev/null
+}
+
+# Fail before touching the system (no -Syu / dnf upgrade) when the platform
+# cannot run Clarity Shell. --skip-version-check overrides the version gates.
+preflight_platform() {
+    if [[ -e "${CLARITY_OSTREE_MARKER:-/run/ostree-booted}" ]]; then
+        die "Image-based (rpm-ostree) system detected (Silverblue/Kinoite/Bazzite...). dnf cannot modify /usr here; this installer is not supported on it."
+    fi
+    local conflict
+    if conflict="$(ppd_conflict_installed)"; then
+        log "$conflict provides power profiles; skipping power-profiles-daemon (same D-Bus API)."
+    fi
+    [[ "$SKIP_VERSION_CHECK" == "true" || "$SKIP_DEPS" == "true" ]] && return 0
+
+    if [[ "$FAMILY" == "fedora" ]]; then
+        local major="${VERSION_ID%%.*}"
+        if [[ "$major" =~ ^[0-9]+$ ]] && (( major < 44 )); then
+            die "Fedora $VERSION_ID is not supported: the pm4rcin/Hyprland COPR (Hyprland >= $HYPR_MIN, Quickshell >= $QS_MIN) targets Fedora 44/45. Upgrade Fedora first, or rerun with --skip-version-check."
+        fi
+        return 0
+    fi
+
+    # Arch family: check what the repositories offer *before* a full -Syu.
+    command -v pacman >/dev/null 2>&1 || return 0
+    local pkg min repo_ver
+    for pkg in hyprland quickshell; do
+        [[ "$pkg" == "hyprland" ]] && min="$HYPR_MIN" || min="$QS_MIN"
+        repo_ver="$(LC_ALL=C pacman -Si "$pkg" 2>/dev/null | awk -F': *' '/^Version/{print $2; exit}')"
+        repo_ver="${repo_ver#*:}"
+        repo_ver="${repo_ver%%-*}"
+        if [[ -z "$repo_ver" ]]; then
+            warn "pacman has no '$pkg' in its sync databases; it must come from another source (AUR?)."
+            continue
+        fi
+        ver_ge "$repo_ver" "$min" \
+            || die "Repository $pkg is $repo_ver but Clarity Shell needs >= $min (${PRETTY_NAME:-$DISTRO_ID} lags upstream). Nothing was changed. Rerun with --skip-version-check to force."
+    done
+}
+
 arch_packages() {
     local pkgs=(
         hyprland hyprpm hyprpaper hyprlock hyprsunset hyprland-guiutils
@@ -452,14 +510,16 @@ arch_packages() {
         jq brightnessctl playerctl curl
         pipewire pipewire-pulse wireplumber
         networkmanager wpa_supplicant bluez bluez-utils linux-firmware
-        upower power-profiles-daemon
-        fcitx5 fcitx5-configtool
+        upower
+        fcitx5 fcitx5-configtool fcitx5-chinese-addons fcitx5-gtk fcitx5-qt
+        hyprpolkitagent
         inter-font ttf-jetbrains-mono-nerd noto-fonts-cjk noto-fonts-emoji
         pam
         cmake ninja meson cpio pkgconf git gcc make rust
         pixman libdrm pango libinput systemd-libs wayland libxkbcommon
-        xdg-desktop-portal-hyprland xdg-utils
+        xdg-desktop-portal-hyprland xdg-desktop-portal-gtk xdg-utils
     )
+    ppd_package_wanted && pkgs+=(power-profiles-daemon)
     [[ "$WITH_KEYD" == "true" ]] && pkgs+=(keyd)
     printf '%s\n' "${pkgs[@]}"
 }
@@ -474,16 +534,18 @@ fedora_packages() {
         jq brightnessctl playerctl curl dbus-tools
         pipewire pipewire-pulseaudio wireplumber
         NetworkManager NetworkManager-wifi NetworkManager-ppp wpa_supplicant linux-firmware bluez
-        upower power-profiles-daemon
-        fcitx5 fcitx5-configtool
+        upower
+        fcitx5 fcitx5-configtool fcitx5-chinese-addons fcitx5-gtk3 fcitx5-gtk4 fcitx5-qt6
+        hyprpolkitagent
         rsms-inter-fonts jetbrains-mono-fonts google-noto-sans-cjk-fonts google-noto-color-emoji-fonts default-fonts-core-emoji
         pam
         cmake ninja-build meson cpio pkgconf-pkg-config git gcc-c++ make
         pixman-devel libdrm-devel pango-devel libinput-devel systemd-devel
         wayland-devel libxkbcommon-devel
-        xdg-desktop-portal-hyprland xdg-utils
+        xdg-desktop-portal-hyprland xdg-desktop-portal-gtk xdg-utils
         rpm-build alien bsdtar dpkg fakeroot ruby ruby-devel zstd
     )
+    ppd_package_wanted && pkgs+=(power-profiles-daemon)
     printf '%s\n' "${pkgs[@]}"
 }
 
@@ -1361,6 +1423,8 @@ deploy_hypr() {
     run cp -f "$SCRIPT_DIR/hypr/hyprlock.conf" "$HYPR_DIR/hyprlock.conf"
     run cp -f "$SCRIPT_DIR/hypr/scripts/touchpad-toggle.sh" "$HYPR_DIR/scripts/touchpad-toggle.sh"
     run chmod 755 "$HYPR_DIR/scripts/touchpad-toggle.sh"
+    run cp -f "$SCRIPT_DIR/hypr/scripts/refresh-cycle.sh" "$HYPR_DIR/scripts/refresh-cycle.sh"
+    run chmod 755 "$HYPR_DIR/scripts/refresh-cycle.sh"
 
     deploy_wallpaper
     configure_csd_buttons
@@ -1798,7 +1862,7 @@ deploy_udev_rule() {
 # ---------------------------------------------------------------------------
 enable_services() {
     local u
-    for u in NetworkManager bluetooth upower power-profiles-daemon; do
+    for u in NetworkManager bluetooth upower power-profiles-daemon tuned-ppd; do
         if systemctl list-unit-files "$u.service" >/dev/null 2>&1; then
             try_root systemctl enable --now "$u.service"
         fi
@@ -1818,6 +1882,9 @@ enable_services() {
             try systemctl --user enable --now "$u.service"
         fi
     done
+    if systemctl --user list-unit-files hyprpolkitagent.service >/dev/null 2>&1; then
+        try systemctl --user enable hyprpolkitagent.service
+    fi
 }
 
 retire_legacy_services() {
@@ -2790,6 +2857,7 @@ main() {
     if [[ "$SKIP_DEPS" == "true" ]]; then
         warn "Skipping package installation (--skip-deps)."
     fi
+    preflight_platform
     check_environment
 
     if [[ -n "$WALLPAPER" && ! -f "$WALLPAPER" ]]; then

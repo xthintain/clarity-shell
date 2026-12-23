@@ -260,6 +260,49 @@ else
     fail "detect_distro: Fedora"
 fi
 
+# 6a2. preflight_platform (ostree, Fedora < 44, tuned-ppd conflict)
+if (
+    # shellcheck disable=SC1091
+    source "$ROOT/install.sh"
+    touch "$UT_DIR/ostree-booted"
+    # 1. ostree rejected (subshell catches die()'s exit 1)
+    if ( CLARITY_OSTREE_MARKER="$UT_DIR/ostree-booted" FAMILY=fedora VERSION_ID=44 preflight_platform ) >/dev/null 2>&1; then
+        exit 1
+    fi
+    # 2. Fedora 43 rejected unless --skip-version-check
+    if ( CLARITY_OSTREE_MARKER="$UT_DIR/no-ostree" FAMILY=fedora VERSION_ID=43 SKIP_DEPS=false SKIP_VERSION_CHECK=false preflight_platform ) >/dev/null 2>&1; then
+        exit 1
+    fi
+    ( CLARITY_OSTREE_MARKER="$UT_DIR/no-ostree" FAMILY=fedora VERSION_ID=43 SKIP_DEPS=false SKIP_VERSION_CHECK=true preflight_platform ) >/dev/null 2>&1 || exit 1
+    # 3. tuned-ppd suppresses power-profiles-daemon in fedora_packages
+    FAMILY=fedora
+    rpm() { [[ "$1" == "-q" && "$2" == "tuned-ppd" ]]; }
+    if fedora_packages | grep -qx 'power-profiles-daemon'; then
+        exit 1
+    fi
+    # 4. without conflict, power-profiles-daemon is included
+    rpm() { return 1; }
+    fedora_packages | grep -qx 'power-profiles-daemon' || exit 1
+    # 5. fcitx5 IME, polkit agent, and gtk portal present on both distros
+    fedora_packages | grep -qx 'fcitx5-chinese-addons' || exit 1
+    fedora_packages | grep -qx 'hyprpolkitagent' || exit 1
+    fedora_packages | grep -qx 'xdg-desktop-portal-gtk' || exit 1
+    FAMILY=arch
+    pacman() { return 1; }
+    arch_packages | grep -qx 'fcitx5-chinese-addons' || exit 1
+    arch_packages | grep -qx 'hyprpolkitagent' || exit 1
+    arch_packages | grep -qx 'xdg-desktop-portal-gtk' || exit 1
+    arch_packages | grep -qx 'power-profiles-daemon' || exit 1
+    pacman() { [[ "$1" == "-Qq" && "$2" == "tuned-ppd" ]]; }
+    if arch_packages | grep -qx 'power-profiles-daemon'; then
+        exit 1
+    fi
+); then
+    pass "preflight_platform: ostree gate, Fedora < 44 gate, tuned-ppd exclusion, and IME/polkit/portal pkgs"
+else
+    fail "preflight_platform: ostree gate, Fedora < 44 gate, tuned-ppd exclusion, and IME/polkit/portal pkgs"
+fi
+
 # 6b. fedora_rewrite_repo: metalink only (inserts baseurl cleanly after [section])
 cat > "$UT_DIR/metalink-only.repo" <<'EOF'
 [fedora]

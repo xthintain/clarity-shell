@@ -9,6 +9,7 @@ import "../components"
 PanelWindow {
     id: osd
 
+    screen: ShellState.focusedScreen
     visible: OsdState.shown || panelRoot.opacity > 0.01
     WlrLayershell.namespace: "clarity-osd"
     WlrLayershell.layer: WlrLayer.Overlay

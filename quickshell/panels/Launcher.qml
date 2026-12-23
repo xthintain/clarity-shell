@@ -11,6 +11,7 @@ import "../components"
 PanelWindow {
     id: launcher
 
+    screen: ShellState.popoverScreen
     readonly property real screenW: launcher.screen ? launcher.screen.width : 1920
     readonly property real screenH: launcher.screen ? launcher.screen.height : 1200
     readonly property int panelWidth: 640

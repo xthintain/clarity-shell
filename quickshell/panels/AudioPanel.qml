@@ -10,6 +10,7 @@ import "../components"
 PanelWindow {
     id: panel
 
+    screen: ShellState.popoverScreen
     visible: ShellState.audioOpen
     WlrLayershell.namespace: "clarity-audio"
     WlrLayershell.layer: WlrLayer.Overlay

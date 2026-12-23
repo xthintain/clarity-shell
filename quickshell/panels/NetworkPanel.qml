@@ -10,6 +10,7 @@ import "../components"
 PanelWindow {
     id: panel
 
+    screen: ShellState.popoverScreen
     visible: ShellState.networkOpen
     WlrLayershell.namespace: "clarity-network"
     WlrLayershell.layer: WlrLayer.Overlay

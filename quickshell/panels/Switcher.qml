@@ -11,6 +11,7 @@ import "../components"
 PanelWindow {
     id: switcher
 
+    screen: ShellState.focusedScreen
     readonly property real screenW: switcher.screen ? switcher.screen.width : 1920
     readonly property real screenH: switcher.screen ? switcher.screen.height : 1200
     readonly property int columns: Math.min(4, Math.max(1, SwitcherState.count))
