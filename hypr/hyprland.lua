@@ -400,6 +400,15 @@ hl.layer_rule({
     ignore_alpha = 0.25,
 })
 
+-- Centred popovers (Spotlight launcher, clipboard history) must not use the
+-- global edge `slide`: it drags them ~400px down from the top screen edge.
+-- Pop in place from 92% instead, like macOS Spotlight.
+hl.layer_rule({
+    name = "clarity-centered-popin",
+    match = { namespace = "^clarity-(launcher|clipboard)$" },
+    animation = "popin 92%",
+})
+
 -- Context menus and the tray overflow popup must be there instantly: no
 -- slide-in, no resize animation. The shell maps them at their final geometry,
 -- so the compositor's layer animation is the only thing left that slides.
@@ -419,19 +428,11 @@ hl.layer_rule({
     no_anim = true,
 })
 
--- Finder and Settings are windows, not menus: they must be on screen the
--- instant the shortcut fires. Without this the compositor's layersIn slide
--- plays for ~0.4s, which reads as input lag on ⌘, / ⌘E.
-hl.layer_rule({
-    name = "clarity-settings-drag",
-    match = { namespace = "^clarity-settings-drag$" },
-    blur = false,
-    no_anim = true,
-})
-
+-- The window switcher must be on screen the instant the shortcut fires.
+-- (Finder / Settings are native xdg-toplevel apps and use window animations.)
 hl.layer_rule({
     name = "clarity-windows-no-anim",
-    match = { namespace = "^clarity-(settings|finder|switcher)$" },
+    match = { namespace = "^clarity-switcher$" },
     no_anim = true,
 })
 

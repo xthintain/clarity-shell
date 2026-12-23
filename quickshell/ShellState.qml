@@ -1,6 +1,7 @@
 // ShellState.qml — cross-panel UI state with mutual exclusion (singleton).
 pragma Singleton
 import QtQuick
+import Quickshell
 
 QtObject {
     id: state
@@ -17,16 +18,9 @@ QtObject {
     property bool launcherOpen: false
     property bool settingsOpen: false
 
-    // Settings window frame geometry, shared with SettingsDragLayer (the
-    // top-level surface that turns pointer motion into margin changes).
-    property int settingsWinX: 510
-    property int settingsWinY: 290
-    property int settingsWinW: 900
-    property int settingsWinH: 620
-    property bool settingsMaximized: false
-    property bool settingsGeometryInit: false
-    // Finder is a standalone window, not a popover: it is intentionally left
-    // out of anyPopoverOpen / closeAll so it does not vanish on outside clicks.
+    // Legacy flag kept for settings.json compatibility. Finder and Settings
+    // are native xdg-toplevel apps (clarity-files / clarity-settings) now, so
+    // they move, stack, Alt-Tab and minimise like every other window.
     property bool finderOpen: false
 
     // ---- user preferences (mirrored into PersistentProperties by shell.qml) --
@@ -86,7 +80,15 @@ QtObject {
         else if (panelKey === "power")         powerOpen = true;
         else if (panelKey === "clipboard")     clipboardOpen = true;
         else if (panelKey === "launcher")      launcherOpen = true;
-        else if (panelKey === "settings")      settingsOpen = true;
+        else if (panelKey === "settings")      launchNativeApp("clarity-settings", []);
+    }
+
+    function launchNativeApp(bin, args) {
+        var h = String(Quickshell.env("HOME") || "");
+        var argv = [h !== "" ? (h + "/.local/bin/" + bin) : bin];
+        for (var i = 0; i < (args || []).length; i++)
+            argv.push(String(args[i]));
+        Quickshell.execDetached(argv);
     }
 
     function toggleOnly(panelKey) {

@@ -593,16 +593,35 @@ PanelWindow {
             }
 
             // ---- Log Out -----------------------------------------------------
+            // Two-step: the first click arms the button for 3 s, the second
+            // click logs out. A single stray click must never end the session.
             Rectangle {
+                id: logoutBtn
+                property bool armed: false
                 Layout.fillWidth: true
                 Layout.preferredHeight: 38
                 radius: Theme.radiusCard
-                color: logoutHover.hovered ? Theme.dangerTint : Theme.cardSurface
+                color: logoutBtn.armed ? Theme.dangerTint
+                       : (logoutHover.hovered ? Theme.cardHover : Theme.cardSurface)
                 border.width: 1
-                border.color: logoutHover.hovered ? Theme.dangerBorder : Theme.border
+                border.color: logoutBtn.armed ? Theme.dangerBorder : Theme.border
                 Behavior on color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
                 Behavior on border.color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
                 HoverHandler { id: logoutHover }
+
+                Timer {
+                    id: logoutDisarm
+                    interval: 3000
+                    onTriggered: logoutBtn.armed = false
+                }
+
+                Connections {
+                    target: ShellState
+                    function onControlCenterOpenChanged() {
+                        if (!ShellState.controlCenterOpen)
+                            logoutBtn.armed = false;
+                    }
+                }
 
                 Row {
                     anchors.centerIn: parent
@@ -617,7 +636,7 @@ PanelWindow {
                     }
                     Text {
                         anchors.verticalCenter: parent.verticalCenter
-                        text: "Log Out"
+                        text: logoutBtn.armed ? "Click again to log out" : "Log Out"
                         color: Theme.textPrimary
                         font.family: Theme.fontFamily
                         font.pixelSize: Theme.fontSm
@@ -629,6 +648,13 @@ PanelWindow {
                     anchors.fill: parent
                     cursorShape: Qt.PointingHandCursor
                     onClicked: {
+                        if (!logoutBtn.armed) {
+                            logoutBtn.armed = true;
+                            logoutDisarm.restart();
+                            return;
+                        }
+                        logoutDisarm.stop();
+                        logoutBtn.armed = false;
                         ShellState.closeAll();
                         SessionState.logout();
                     }

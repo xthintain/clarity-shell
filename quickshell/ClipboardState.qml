@@ -52,6 +52,58 @@ Item {
         return "'" + String(s).replace(/'/g, "'\\''") + "'";
     }
 
+    // ---- sensitive-content heuristic ------------------------------------------
+    // Password managers that set x-kde-passwordManagerHint are already skipped
+    // by `wl-paste --watch cliphist store` (CLIPBOARD_STATE=sensitive). Anything
+    // copied from a browser or terminal still lands in history, so mask entries
+    // that look like secrets: OTP codes, API tokens and high-entropy one-word
+    // strings. Masking is display-only; copy / search still use the real text.
+    function looksSensitive(text) {
+        var s = String(text || "").trim();
+        if (s.length < 4 || s.length > 128 || /\s/.test(s))
+            return false;
+        if (/^[0-9]{4,8}$/.test(s))                                   // OTP / PIN
+            return true;
+        if (/^(ghp_|gho_|ghs_|github_pat_|glpat-|sk-|xox[abpsr]-|AKIA|AIza|eyJ)/.test(s))
+            return true;                                              // well-known token prefixes
+        if (/:\/\//.test(s) || /^(www\.|\/|~|\.\/|git@)/.test(s))     // URLs and paths
+            return false;
+        if (/^[^@\s]+@[^@\s]+\.[A-Za-z]{2,}$/.test(s))                // e-mail address
+            return false;
+        if (s.length < 8)
+            return false;
+        var lower = /[a-z]/.test(s), upper = /[A-Z]/.test(s);
+        var digit = /[0-9]/.test(s), symbol = /[^A-Za-z0-9]/.test(s);
+        var classes = (lower ? 1 : 0) + (upper ? 1 : 0) + (digit ? 1 : 0) + (symbol ? 1 : 0);
+        if (s.length <= 64 && classes >= 4)
+            return true;
+        // Long opaque tokens such as `ic_3bd4…` / `abc-12f…` (pure hex SHAs excluded).
+        if (s.length >= 24 && /^[A-Za-z0-9_-]+$/.test(s) && /[_-]/.test(s)
+                && digit && (lower || upper) && (s.match(/[0-9]/g) || []).length >= 6)
+            return true;
+        // Mixed-case alphanumerics, but not plain words or hex hashes (SHAs).
+        if (lower && upper && digit && !/^[A-Z]?[a-z]+[0-9]*$/.test(s))
+            return true;
+        return false;
+    }
+
+    function _detailFor(preview, kind, sensitive) {
+        if (kind === "image") {
+            var dim = preview.match(/([0-9]+x[0-9]+)/);
+            return "图片" + (dim ? " · " + dim[1].replace("x", "×") : "");
+        }
+        if (kind === "binary")
+            return "二进制数据";
+        if (sensitive)
+            return "已隐藏 · 可能是密码或验证码";
+        var s = String(preview || "").trim();
+        if (/^[a-z][a-z0-9+.-]*:\/\//i.test(s) || /^www\./i.test(s))
+            return "链接";
+        if (/^(\/|~\/)/.test(s))
+            return "路径";
+        return "文本 · " + (s.length >= 100 ? "100+" : s.length) + " 字";
+    }
+
     // ---- list ---------------------------------------------------------------
     Process {
         id: lister
@@ -86,7 +138,10 @@ Item {
                     else if (preview.indexOf("jpeg") !== -1) kind = "image";
                     else kind = "binary";
                 }
-                out.push({ id: id, preview: preview, binary: binary, kind: kind });
+                var sensitive = !binary && root.looksSensitive(preview);
+                out.push({ id: id, preview: preview, binary: binary, kind: kind,
+                           sensitive: sensitive,
+                           detail: root._detailFor(preview, kind, sensitive) });
             }
             root.entries = out;
             root._buffer = [];

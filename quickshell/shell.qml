@@ -596,34 +596,6 @@ ShellRoot {
         Launcher {}
     }
 
-    LazyLoader {
-        active: ShellState.settingsOpen
-        SettingsPanel {
-            Component.onCompleted: {
-                if (visible) {
-                    if (!ShellState.settingsGeometryInit) {
-                        ShellState.settingsWinW = defaultWidth;
-                        ShellState.settingsWinH = defaultHeight;
-                        ShellState.settingsWinX = Math.round(Math.max(16, (screenW - defaultWidth) / 2));
-                        ShellState.settingsWinY = Math.round(Math.max(16, (screenH - defaultHeight) / 2));
-                        ShellState.settingsGeometryInit = true;
-                    }
-                    ensurePage(current);
-                }
-            }
-        }
-    }
-
-    LazyLoader {
-        active: ShellState.settingsOpen
-        SettingsDragLayer {}
-    }
-
-    LazyLoader {
-        active: ShellState.finderOpen
-        Finder {}
-    }
-
     // Idle policy engine. IdleState is a *singleton* (pragma Singleton), so it
     // cannot be instantiated as a child object -- but QML singletons are only
     // created on first reference. Binding it to a property here forces the

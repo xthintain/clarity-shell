@@ -102,14 +102,6 @@ Item {
                 ShellState.launcherOpen = false;
                 return "closed";
             }
-            if (ShellState.settingsOpen) {
-                ShellState.settingsOpen = false;
-                return "closed";
-            }
-            if (ShellState.finderOpen) {
-                ShellState.finderOpen = false;
-                return "closed";
-            }
             return "none";
         }
 
@@ -285,23 +277,27 @@ Item {
     IpcHandler {
         target: "finder"
 
+        // Finder is the native clarity-files window (real xdg-toplevel).
         function toggle(): void {
-            ShellState.finderOpen = !ShellState.finderOpen;
+            ShellState.closeAll();
+            ShellState.launchNativeApp("clarity-files", []);
         }
 
         function open(): void {
-            ShellState.finderOpen = true;
+            ShellState.closeAll();
+            ShellState.launchNativeApp("clarity-files", []);
         }
 
         function close(): void {
-            ShellState.finderOpen = false;
+            Quickshell.execDetached(["hyprctl", "dispatch", "hl.dsp.window.close({window=\"class:^io\\\\.clarity\\\\.Files$\"})"]);
         }
 
         // qs ipc call finder cd /path/to/dir
         function cd(path: string): void {
             if (path !== "") {
                 ShellState.finderPath = path;
-                ShellState.finderOpen = true;
+                ShellState.closeAll();
+                ShellState.launchNativeApp("clarity-files", [path]);
             }
         }
     }

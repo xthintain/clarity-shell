@@ -15,7 +15,10 @@ PanelWindow {
     readonly property real screenH: launcher.screen ? launcher.screen.height : 1200
     readonly property int panelWidth: 640
     readonly property int rowHeight: 48
+    readonly property int rowSpacing: 2
+    readonly property int rowStep: rowHeight + rowSpacing
     readonly property int maxRows: 8
+    readonly property int footerHeight: 16
 
     readonly property int visibleRows: Math.max(1,
         Math.min((LauncherState.commandMode || LauncherState.evalMode) ? 1
@@ -33,7 +36,10 @@ PanelWindow {
         left: Math.max(16, Math.round((launcher.screenW - launcher.panelWidth) / 2))
     }
     implicitWidth: launcher.panelWidth
-    implicitHeight: 68 + launcher.visibleRows * launcher.rowHeight + 24
+    // margins (2 x spaceMd) + search 44 + list + footer + 2 x spaceSm gaps.
+    readonly property int listHeight: launcher.visibleRows * launcher.rowStep - launcher.rowSpacing
+    implicitHeight: Theme.spaceMd * 2 + 44 + launcher.listHeight
+                    + launcher.footerHeight + Theme.spaceSm * 2
     color: "transparent"
 
     // Outside clicks are dismissed by MenuCatcher (ShellState.anyPopoverOpen).
@@ -46,13 +52,35 @@ PanelWindow {
     }
 
     function revealSelected() {
-        var rowH = launcher.rowHeight + 2; // rowHeight + ColumnLayout spacing
-        var top = LauncherState.selectedIndex * rowH;
+        var top = LauncherState.selectedIndex * launcher.rowStep;
         var bottom = top + launcher.rowHeight;
+        var target = listFlick.contentY;
         if (top < listFlick.contentY)
-            listFlick.contentY = top;
+            target = top;
         else if (bottom > listFlick.contentY + listFlick.height)
-            listFlick.contentY = Math.max(0, bottom - listFlick.height);
+            target = Math.max(0, bottom - listFlick.height);
+        if (target === listFlick.contentY)
+            return;
+        scrollAnim.stop();
+        scrollAnim.to = target;
+        scrollAnim.start();
+    }
+
+    NumberAnimation {
+        id: scrollAnim
+        target: listFlick
+        property: "contentY"
+        duration: Motion.animFast
+        easing.type: Motion.easeType
+    }
+
+    // Keep the highlight on screen however the selection moved (keys, IPC).
+    Connections {
+        target: LauncherState
+        function onSelectedIndexChanged() {
+            if (launcher.visible && !listFlick.moving)
+                launcher.revealSelected();
+        }
     }
 
     function commitAndLaunch() {
@@ -79,6 +107,7 @@ PanelWindow {
         filterDebounce.stop();
         LauncherState.setQuery("");
         search.text = "";
+        scrollAnim.stop();
         listFlick.contentY = 0;
         launcher._focusSearch();
         Qt.callLater(launcher._focusSearch);
@@ -106,12 +135,15 @@ PanelWindow {
         onTriggered: launcher._focusSearch()
     }
 
+    // One-frame coalescing only: the app list is small, so results should
+    // track typing immediately (IME commits still arrive as a single burst).
     Timer {
         id: filterDebounce
-        interval: 60
+        interval: 16
         repeat: false
         onTriggered: {
             LauncherState.setQuery(search.text);
+            scrollAnim.stop();
             listFlick.contentY = 0;
         }
     }
@@ -178,7 +210,7 @@ PanelWindow {
                         Text {
                             anchors.verticalCenter: parent.verticalCenter
                             visible: search.text === ""
-                            text: "Spotlight Search…  (> command, = calc)"
+                            text: "Spotlight 搜索"
                             color: Theme.textMuted
                             font.family: Theme.fontFamily
                             font.pixelSize: Theme.fontXl
@@ -238,7 +270,7 @@ PanelWindow {
                     spacing: Theme.spaceSm
                     Text { text: "Run"; color: Theme.accentHi; font.family: Theme.monoFamily; font.pixelSize: Theme.fontSm; font.bold: true }
                     Text { Layout.fillWidth: true; text: LauncherState.commandText; color: Theme.textPrimary; font.family: Theme.monoFamily; font.pixelSize: Theme.fontMd; elide: Text.ElideRight }
-                    Text { text: "↵ Execute"; color: Theme.textMuted; font.pixelSize: Theme.fontXs }
+                    Text { text: "↵ 执行"; color: Theme.textMuted; font.pixelSize: Theme.fontXs }
                 }
             }
 
@@ -263,25 +295,45 @@ PanelWindow {
                         font.pixelSize: Theme.fontLg
                         font.weight: Font.DemiBold
                     }
-                    Text { text: "↵ Copy"; color: Theme.textMuted; font.pixelSize: Theme.fontXs }
+                    Text { text: "↵ 复制"; color: Theme.textMuted; font.pixelSize: Theme.fontXs }
                 }
             }
 
             // ---- Results List -----------------------------------------------
+            Item {
+                Layout.fillWidth: true
+                Layout.preferredHeight: launcher.listHeight
+                visible: !LauncherState.commandMode && !LauncherState.evalMode && LauncherState.filteredCount > 0
+
             Flickable {
                 id: listFlick
-                Layout.fillWidth: true
-                Layout.preferredHeight: launcher.visibleRows * launcher.rowHeight
-                visible: !LauncherState.commandMode && !LauncherState.evalMode && LauncherState.filteredCount > 0
+                anchors.fill: parent
                 clip: true
                 contentWidth: width
                 contentHeight: rows.implicitHeight
                 boundsBehavior: Flickable.StopAtBounds
+                onMovementStarted: scrollAnim.stop()
+
+                // Single selection highlight that glides between rows instead
+                // of each row snapping its own background on/off.
+                Rectangle {
+                    id: selHighlight
+                    visible: LauncherState.filteredCount > 0
+                    width: rows.width
+                    height: launcher.rowHeight
+                    y: Math.max(0, Math.min(LauncherState.selectedIndex, LauncherState.filteredCount - 1))
+                       * launcher.rowStep
+                    radius: Theme.radiusCard
+                    color: Theme.accentTile
+                    border.width: 1
+                    border.color: Theme.accentBorder
+                    Behavior on y { NumberAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
+                }
 
                 ColumnLayout {
                     id: rows
                     width: parent.width
-                    spacing: 2
+                    spacing: launcher.rowSpacing
 
                     Repeater {
                         model: LauncherState.filtered
@@ -292,11 +344,7 @@ PanelWindow {
                             Layout.fillWidth: true
                             Layout.preferredHeight: launcher.rowHeight
                             radius: Theme.radiusCard
-                            color: selected ? Theme.accentTile : (rowHover.hovered ? Theme.overlay12 : "transparent")
-                            border.width: selected ? 1 : 0
-                            border.color: Theme.accentBorder
-
-                            Behavior on color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
+                            color: "transparent"
 
                             HoverHandler {
                                 id: rowHover
@@ -333,6 +381,7 @@ PanelWindow {
                                         smooth: true
                                         opacity: status === Image.Ready ? 1 : 0
                                         source: LauncherState.iconFor(modelData)
+                                        Behavior on opacity { NumberAnimation { duration: Motion.animMed; easing.type: Motion.easeType } }
                                     }
                                 }
 
@@ -361,12 +410,11 @@ PanelWindow {
                                 }
 
                                 Text {
-                                    text: modelData.id || ""
+                                    visible: rowItem.selected
+                                    text: "↵"
                                     color: Theme.textMuted
-                                    font.family: Theme.monoFamily
-                                    font.pixelSize: 9
-                                    elide: Text.ElideRight
-                                    Layout.maximumWidth: 140
+                                    font.family: Theme.fontFamily
+                                    font.pixelSize: Theme.fontSm
                                 }
                             }
 
@@ -383,6 +431,19 @@ PanelWindow {
                 }
             }
 
+            // Fade the bottom edge while more results sit below the fold.
+            Rectangle {
+                anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
+                height: 24
+                opacity: listFlick.contentY + listFlick.height < listFlick.contentHeight - 1 ? 1 : 0
+                Behavior on opacity { NumberAnimation { duration: Motion.animFast } }
+                gradient: Gradient {
+                    GradientStop { position: 0.0; color: "transparent" }
+                    GradientStop { position: 1.0; color: Theme.glassRaisedBottom }
+                }
+            }
+            }
+
             // ---- Empty State (FIXED: guarded against evalMode too!) ---------
             Item {
                 Layout.fillWidth: true
@@ -391,7 +452,7 @@ PanelWindow {
 
                 Text {
                     anchors.centerIn: parent
-                    text: "No matching application"
+                    text: "没有匹配的应用"
                     color: Theme.textMuted
                     font.family: Theme.fontFamily
                     font.pixelSize: Theme.fontMd
@@ -401,22 +462,13 @@ PanelWindow {
             // ---- Footer -----------------------------------------------------
             RowLayout {
                 Layout.fillWidth: true
+                Layout.preferredHeight: launcher.footerHeight
                 spacing: Theme.spaceSm
                 Text {
-                    text: "↑↓ select  ·  ↵ launch  ·  Esc close"
+                    text: "↑↓ 选择  ·  ↵ 打开  ·  > 运行命令  ·  = 计算  ·  Esc 关闭"
                     color: Theme.textMuted
                     font.family: Theme.fontFamily
                     font.pixelSize: Theme.fontXs
-                }
-                Item { Layout.fillWidth: true }
-                Text {
-                    visible: LauncherState.lastAction !== "none"
-                    text: LauncherState.lastAction
-                    color: Theme.textMuted
-                    font.family: Theme.monoFamily
-                    font.pixelSize: Theme.fontXs
-                    elide: Text.ElideRight
-                    Layout.maximumWidth: 240
                 }
             }
         }

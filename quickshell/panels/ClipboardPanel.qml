@@ -53,11 +53,33 @@ PanelWindow {
     function revealSelected() {
         var rowH = 48;                     // 46 + 2 spacing
         var top = ClipboardState.selectedIndex * rowH;
-        var bottom = top + rowH;
+        var bottom = top + 46;
+        var target = listFlick.contentY;
         if (top < listFlick.contentY)
-            listFlick.contentY = top;
+            target = top;
         else if (bottom > listFlick.contentY + listFlick.height)
-            listFlick.contentY = bottom - listFlick.height;
+            target = bottom - listFlick.height;
+        if (target === listFlick.contentY)
+            return;
+        scrollAnim.stop();
+        scrollAnim.to = target;
+        scrollAnim.start();
+    }
+
+    NumberAnimation {
+        id: scrollAnim
+        target: listFlick
+        property: "contentY"
+        duration: Motion.animFast
+        easing.type: Motion.easeType
+    }
+
+    Connections {
+        target: ClipboardState
+        function onSelectedIndexChanged() {
+            if (panel.visible && !listFlick.moving)
+                panel.revealSelected();
+        }
     }
 
     property bool _openInitialized: false
@@ -105,10 +127,10 @@ PanelWindow {
         onTriggered: panel._focusSearch()
     }
 
-    // Debounced filter so typing does not rebuild the list on every key.
+    // One-frame coalescing so results follow typing without visible lag.
     Timer {
         id: filterDebounce
-        interval: 120
+        interval: 16
         repeat: false
         onTriggered: ClipboardState.setQuery(search.text)
     }
@@ -134,7 +156,7 @@ PanelWindow {
                 Layout.fillWidth: true
                 spacing: Theme.spaceSm
 
-                SectionHeader { section: "Clipboard" }
+                SectionHeader { section: "剪贴板" }
 
                 Text {
                     text: ClipboardState.filteredCount + (ClipboardState.query === ""
@@ -235,7 +257,7 @@ PanelWindow {
                         Text {
                             anchors.verticalCenter: parent.verticalCenter
                             visible: search.text === ""
-                            text: "Filter clipboard history…"
+                            text: "搜索剪贴板历史…"
                             color: Theme.textMuted
                             font.pixelSize: Theme.fontMd
                         }
@@ -244,6 +266,7 @@ PanelWindow {
 
                         Keys.onEscapePressed: {
                             if (search.text !== "") {
+                                filterDebounce.stop();
                                 search.text = "";
                                 ClipboardState.setQuery("");
                             } else {
@@ -289,9 +312,9 @@ PanelWindow {
 
                     Text {
                         anchors.horizontalCenter: parent.horizontalCenter
-                        text: ClipboardState.loading ? "Loading…"
-                              : (ClipboardState.count === 0 ? "Clipboard history is empty"
-                                                            : "No match")
+                        text: ClipboardState.loading ? "加载中…"
+                              : (ClipboardState.count === 0 ? "剪贴板历史为空"
+                                                            : "没有匹配项")
                         color: Theme.textMuted
                         font.pixelSize: Theme.fontMd
                     }
@@ -308,6 +331,17 @@ PanelWindow {
                 contentWidth: width
                 contentHeight: rows.implicitHeight
                 boundsBehavior: Flickable.StopAtBounds
+                onMovementStarted: scrollAnim.stop()
+
+                Rectangle {
+                    id: selHighlight
+                    width: rows.width
+                    height: 46
+                    y: Math.max(0, Math.min(ClipboardState.selectedIndex, ClipboardState.filteredCount - 1)) * 48
+                    radius: Theme.radiusButton
+                    color: Theme.accentTile
+                    Behavior on y { NumberAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
+                }
 
                 ColumnLayout {
                     id: rows
@@ -323,10 +357,9 @@ PanelWindow {
                             Layout.preferredHeight: 46
                             radius: Theme.radiusButton
                             readonly property bool selected: index === ClipboardState.selectedIndex
-                            color: selected ? Theme.accentTile
-                                            : (rowHover.hovered ? Theme.overlay16 : "transparent")
-
-                            Behavior on color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
+                            property bool revealed: false
+                            readonly property bool masked: modelData.sensitive === true && !revealed
+                            color: "transparent"
 
                             HoverHandler {
                                 id: rowHover
@@ -346,12 +379,14 @@ PanelWindow {
                                     Layout.preferredHeight: 22
                                     radius: Theme.radiusChip
                                     color: modelData.kind === "image" ? Theme.accentSoft33
-                                         : (modelData.kind === "binary" ? Theme.warnSoft : Theme.overlay18)
+                                         : (modelData.kind === "binary" ? Theme.warnSoft
+                                         : (modelData.sensitive ? Theme.warnSoft : Theme.overlay18))
 
                                     Text {
                                         anchors.centerIn: parent
                                         text: modelData.kind === "image" ? "IMG"
-                                              : (modelData.kind === "binary" ? "BIN" : "TXT")
+                                              : (modelData.kind === "binary" ? "BIN"
+                                              : (modelData.sensitive ? "***" : "TXT"))
                                         color: Theme.textSecondary
                                         font.pixelSize: 8
                                         font.bold: true
@@ -364,18 +399,56 @@ PanelWindow {
 
                                     Text {
                                         Layout.fillWidth: true
-                                        text: modelData.preview
+                                        text: rowItem.masked
+                                              ? "•".repeat(Math.min(12, Math.max(6, String(modelData.preview).length)))
+                                              : modelData.preview
                                         color: Theme.textPrimary
                                         font.pixelSize: Theme.fontMd
+                                        font.letterSpacing: rowItem.masked ? 1.5 : 0
                                         elide: Text.ElideRight
                                         maximumLineCount: 1
                                     }
 
                                     Text {
                                         Layout.fillWidth: true
-                                        text: "#" + modelData.id
+                                        text: modelData.detail || ""
                                         color: Theme.textMuted
                                         font.pixelSize: Theme.fontXs
+                                        elide: Text.ElideRight
+                                    }
+                                }
+
+                                // Reveal toggle for masked rows, only visible on hover.
+                                Rectangle {
+                                    visible: modelData.sensitive === true
+                                    Layout.preferredWidth: 22
+                                    Layout.preferredHeight: 22
+                                    radius: Theme.radiusChip
+                                    opacity: rowHover.hovered || rowItem.revealed ? 1 : 0
+                                    color: eyeHover.hovered ? Theme.overlay24 : "transparent"
+
+                                    Behavior on opacity { NumberAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
+                                    Behavior on color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
+
+                                    HoverHandler { id: eyeHover }
+
+                                    Image {
+                                        anchors.centerIn: parent
+                                        width: 12; height: 12
+                                        sourceSize.width: 24; sourceSize.height: 24
+                                        fillMode: Image.PreserveAspectFit
+                                        opacity: 0.8
+                                        source: rowItem.revealed
+                                                ? Theme.themedIcon("view-conceal-symbolic",
+                                                      "/usr/share/icons/Adwaita/symbolic/actions/view-conceal-symbolic.svg")
+                                                : Theme.themedIcon("view-reveal-symbolic",
+                                                      "/usr/share/icons/Adwaita/symbolic/actions/view-reveal-symbolic.svg")
+                                    }
+
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: rowItem.revealed = !rowItem.revealed
                                     }
                                 }
 
@@ -434,19 +507,11 @@ PanelWindow {
                 spacing: Theme.spaceSm
 
                 Text {
-                    text: "↑ ↓ to select · Enter copies the highlighted entry · Esc closes"
+                    text: "↑↓ 选择  ·  ↵ 复制  ·  Esc 关闭"
                     color: Theme.textMuted
                     font.pixelSize: Theme.fontXs
                 }
 
-                Item { Layout.fillWidth: true }
-
-                Text {
-                    visible: ClipboardState.lastAction !== "none"
-                    text: ClipboardState.lastAction
-                    color: Theme.textMuted
-                    font.pixelSize: Theme.fontXs
-                }
             }
         }
     }

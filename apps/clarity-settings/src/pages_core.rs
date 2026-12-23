@@ -486,14 +486,14 @@ impl SettingsWindow {
     // =========================================================================
     pub(crate) fn build_appearance_page(self: &Rc<Self>) -> gtk::Box {
         let box_ = gtk::Box::new(gtk::Orientation::Vertical, 12);
-        box_.append(&make_section_label("Liquid Obsidian 主题"));
+        box_.append(&make_section_label("主题"));
         let grid = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         grid.set_homogeneous(true);
         self.theme_tiles.borrow_mut().clear();
         for (key, label, desc, _bg_hex, _accent_hex) in [
-            ("dark", "深色 Dark", "暗夜黑曜石质感", "#11151e", "#5b9bf8"),
-            ("light", "浅色 Light", "清爽通透日间风格", "#f7f9fc", "#2f6feb"),
-            ("warm", "暖色 Warm", "羊皮纸护眼暖调", "#f7f0e4", "#c05621"),
+            ("dark", "深色", "深邃夜间配色", "#11151e", "#5b9bf8"),
+            ("light", "浅色", "明亮日间配色", "#f7f9fc", "#2f6feb"),
+            ("warm", "暖色", "柔和护眼暖调", "#f7f0e4", "#c05621"),
         ] {
             let btn = gtk::Button::new();
             btn.add_css_class("cs-theme-tile");
@@ -530,7 +530,7 @@ impl SettingsWindow {
         box_.append(&grid);
 
         let note = gtk::Label::new(Some(
-            "切换主题会实时同步到 Dock、通知、clarity-wm 原生标题栏与所有 Clarity 独立应用，并持久化到 settings.json。",
+            "主题会立即应用到 Dock、通知、窗口标题栏和所有 Clarity 应用。",
         ));
         note.set_xalign(0.0);
         note.set_wrap(true);
@@ -1108,7 +1108,7 @@ impl SettingsWindow {
         let act_bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         act_bar.add_css_class("cs-action-bar");
         let msg_lbl = gtk::Label::new(Some(
-            "修改后立即生效并同步到 Clarity 空闲休眠引擎（settings.json）",
+            "修改后立即生效",
         ));
         msg_lbl.set_xalign(0.0);
         msg_lbl.set_hexpand(true);
