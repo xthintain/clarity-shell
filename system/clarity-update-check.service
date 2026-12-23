@@ -1,0 +1,10 @@
+[Unit]
+Description=Clarity Shell App Update Check
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/clarity-updater check --quiet --auto-stage
+Nice=10
+IOSchedulingClass=idle

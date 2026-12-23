@@ -3,9 +3,14 @@ pragma Singleton
 import QtQuick
 import Quickshell
 import Quickshell.Hyprland
+import Quickshell.Io
 
-QtObject {
+// Root is an Item (not QtObject) so the FileView below can be a declared
+// child: only Item's `data` default property accepts child objects.
+Item {
     id: state
+    width: 0
+    height: 0
 
     // ScreenInfo matching Hyprland's currently focused monitor (falls back to
     // the first available screen). Popovers, OSD and toasts bind to this so
@@ -87,6 +92,58 @@ QtObject {
     property bool idleSuspendOnAc: false
     // JSON array of dock entries; "" = never customized (DockState defaults).
     property string pinnedDockApps: ""
+
+    // ---- app update status (watched from clarity-updater state cache) ------
+    property int pendingUpdatesCount: 0
+    property string updatesCheckedAt: ""
+    readonly property string _updatesStatusPath: {
+        var xdg = String(Quickshell.env("XDG_STATE_HOME") || "").trim().replace(/\/+$/, "");
+        if (xdg !== "")
+            return xdg + "/clarity/updates-status.json";
+        var home = String(Quickshell.env("HOME") || "").trim().replace(/\/+$/, "");
+        if (home !== "")
+            return home + "/.local/state/clarity/updates-status.json";
+        return "";
+    }
+
+    function _parseUpdatesStatus(raw) {
+        try {
+            var text = String(raw || "").trim();
+            if (text === "") {
+                state.pendingUpdatesCount = 0;
+                state.updatesCheckedAt = "";
+                return;
+            }
+            var data = JSON.parse(text);
+            if (!data || typeof data !== "object") {
+                state.pendingUpdatesCount = 0;
+                state.updatesCheckedAt = "";
+                return;
+            }
+            var count = parseInt(data.pendingCount, 10);
+            if (isNaN(count) || count < 0)
+                count = 0;
+            state.pendingUpdatesCount = count;
+            state.updatesCheckedAt = data.checkedAt ? String(data.checkedAt) : "";
+        } catch (e) {
+            state.pendingUpdatesCount = 0;
+            state.updatesCheckedAt = "";
+        }
+    }
+
+    FileView {
+        id: updatesFile
+        path: state._updatesStatusPath
+        watchChanges: true
+        printErrors: false
+        preload: true
+        onLoaded: state._parseUpdatesStatus(updatesFile.text())
+        onFileChanged: updatesFile.reload()
+        onLoadFailed: {
+            state.pendingUpdatesCount = 0;
+            state.updatesCheckedAt = "";
+        }
+    }
 
     // Emitted before an explicit shell reload so shell.qml flushes any debounced
     // settings write to disk synchronously before the QML tree tears down.

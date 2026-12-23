@@ -40,6 +40,12 @@ pub(crate) const NAV_GROUPS: &[&[(&str, &str, &str, &str)]] = &[
         ("apps", "应用快捷方式", "view-app-grid-symbolic", "#34C759"),
         ("autostart", "启动项与服务", "system-run-symbolic", "#FF9F0A"),
         (
+            "updates",
+            "软件更新",
+            "software-update-available-symbolic",
+            "#0A84FF",
+        ),
+        (
             "displays",
             "显示器",
             "preferences-desktop-display-symbolic",
@@ -727,6 +733,17 @@ pub(crate) struct SettingsWindow {
     // Language
     pub(crate) lang_lbl: OnceCell<gtk::Label>,
     pub(crate) tz_lbl: OnceCell<gtk::Label>,
+
+    // Updates
+    pub(crate) upd_summary_pill: OnceCell<gtk::Label>,
+    pub(crate) upd_checked_lbl: OnceCell<gtk::Label>,
+    pub(crate) upd_action_bar: OnceCell<gtk::Box>,
+    pub(crate) upd_status_lbl: OnceCell<gtk::Label>,
+    pub(crate) upd_list_box: OnceCell<gtk::Box>,
+    pub(crate) upd_check_btn: OnceCell<gtk::Button>,
+    pub(crate) upd_all_btn: OnceCell<gtk::Button>,
+    pub(crate) upd_busy: Cell<bool>,
+    pub(crate) upd_items: RefCell<Vec<Value>>,
 }
 
 impl SettingsWindow {
@@ -883,6 +900,15 @@ impl SettingsWindow {
             tp_sw: OnceCell::new(),
             lang_lbl: OnceCell::new(),
             tz_lbl: OnceCell::new(),
+            upd_summary_pill: OnceCell::new(),
+            upd_checked_lbl: OnceCell::new(),
+            upd_action_bar: OnceCell::new(),
+            upd_status_lbl: OnceCell::new(),
+            upd_list_box: OnceCell::new(),
+            upd_check_btn: OnceCell::new(),
+            upd_all_btn: OnceCell::new(),
+            upd_busy: Cell::new(false),
+            upd_items: RefCell::new(Vec::new()),
         });
 
         CURRENT_WINDOW.with(|slot| {
@@ -1284,6 +1310,7 @@ impl SettingsWindow {
                 "dock" => self.build_dock_page(),
                 "apps" => self.build_apps_page(),
                 "autostart" => self.build_autostart_page(),
+                "updates" => self.build_updates_page(),
                 "displays" => self.build_displays_page(),
                 "power" => self.build_power_page(),
                 "notifications" => self.build_notifications_page(),
@@ -1337,6 +1364,7 @@ impl SettingsWindow {
                 self.apps_refresh_managed();
             }
             "autostart" => self.as_refresh_all(),
+            "updates" => self.upd_refresh_status(),
             "displays" => self.refresh_displays(),
             "power" => self.refresh_power(),
             "notifications" => {}

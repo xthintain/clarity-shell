@@ -86,6 +86,12 @@ PanelWindow {
                         source: Theme.themedIcon("preferences-system-symbolic",
                                 "/usr/share/icons/Adwaita/symbolic/categories/preferences-system-symbolic.svg")
                     }
+                    Rectangle {
+                        width: 6; height: 6; radius: 3
+                        color: Theme.accent
+                        visible: ShellState.pendingUpdatesCount > 0
+                        anchors { top: parent.top; right: parent.right; margins: 3 }
+                    }
                     MouseArea {
                         anchors.fill: parent
                         cursorShape: Qt.PointingHandCursor
@@ -597,6 +603,55 @@ PanelWindow {
                             ShellState.closeAll();
                             LockState.lock();
                         }
+                    }
+                }
+            }
+
+            // ---- Pending Updates (hidden when no updates are available) -----
+            Rectangle {
+                visible: ShellState.pendingUpdatesCount > 0
+                Layout.fillWidth: true
+                Layout.preferredHeight: 34
+                radius: Theme.radiusCard
+                color: updHover.hovered ? Theme.accentSoft33 : Theme.accentTile
+                border.width: 1
+                border.color: Theme.accentBorder
+                Behavior on color { ColorAnimation { duration: Motion.animFast; easing.type: Motion.easeType } }
+                HoverHandler { id: updHover }
+
+                RowLayout {
+                    anchors { fill: parent; leftMargin: 12; rightMargin: 10 }
+                    spacing: 8
+                    TintedIcon {
+                        Layout.preferredWidth: 14; Layout.preferredHeight: 14
+                        tint: Theme.accentHi
+                        source: Theme.themedIcon("software-update-available-symbolic",
+                                "/usr/share/icons/Adwaita/symbolic/status/software-update-available-symbolic.svg")
+                    }
+                    Text {
+                        Layout.fillWidth: true
+                        text: "有 " + ShellState.pendingUpdatesCount + " 项应用更新"
+                        color: Theme.textPrimary
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fontSm
+                        font.weight: Font.Medium
+                        elide: Text.ElideRight
+                    }
+                    TintedIcon {
+                        Layout.preferredWidth: 12; Layout.preferredHeight: 12
+                        opacity: 0.75
+                        tint: Theme.textSecondary
+                        source: Theme.themedIcon("go-next-symbolic",
+                                "/usr/share/icons/Adwaita/symbolic/actions/go-next-symbolic.svg")
+                    }
+                }
+
+                MouseArea {
+                    anchors.fill: parent
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: {
+                        ShellState.closeAll();
+                        ShellState.launchNativeApp("clarity-settings", ["--page", "updates"]);
                     }
                 }
             }

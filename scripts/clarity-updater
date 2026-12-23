@@ -1,0 +1,2444 @@
+#!/usr/bin/env python3
+"""Clarity Shell Unified App Update Engine (pure Python 3 stdlib)."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import html
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+USER_AGENT = "clarity-updater/1.0"
+DEFAULT_MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024  # 512 MiB
+CHUNK_SIZE = 64 * 1024  # 64 KiB
+MAX_ASAR_HEADER_BYTES = 32 * 1024 * 1024
+MAX_ASAR_PKG_BYTES = 4 * 1024 * 1024
+
+VALID_POLICIES = ("check-only", "auto-stage", "pin")
+VALID_GROUPS = ("user-app", "rpm-app", "system", "clarity")
+PENDING_STATUSES = ("update-available", "staged")
+
+DEFAULT_ANTIGRAVITY_RELEASES_URL = (
+    "https://antigravity-hub-auto-updater-974169037036.us-central1.run.app/releases"
+)
+DEFAULT_ANTIGRAVITY_TARBALL_TEMPLATE = (
+    "https://storage.googleapis.com/antigravity-public/antigravity-hub/"
+    "{version}-{execution_id}/linux-x64/Antigravity.tar.gz"
+)
+
+# Order of precedence for highlighting notable packages in system upgrades
+HIGHLIGHT_PACKAGES = (
+    "google-chrome-stable",
+    "chromium",
+    "firefox",
+    "brave-browser",
+    "hyprland",
+    "qt6-qtbase",
+    "kernel",
+    "mesa-dri-drivers",
+    "nvidia-driver",
+)
+
+_RPM_RELEASE_RE = re.compile(r"-\d+(?:\.[a-z0-9_]+)*$", re.IGNORECASE)
+_PRE_TOKEN_RE = re.compile(r"[A-Za-z]+|\d+")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_VERSION_IN_NAME_RE = re.compile(
+    r"(?:^|[-_vV])(\d+\.\d+(?:\.\d+)*(?:[-+][0-9A-Za-z._]+)?)"
+)
+
+
+# ---------------------------------------------------------------------------
+# Path & IO Helpers
+# ---------------------------------------------------------------------------
+
+
+def _xdg_dir(env_var: str, fallback_rel: str) -> Path:
+    val = os.environ.get(env_var, "").strip()
+    if val:
+        return Path(os.path.expanduser(val))
+    return Path.home() / fallback_rel
+
+
+def get_config_path() -> Path:
+    override = os.environ.get("CLARITY_UPDATER_CONFIG", "").strip()
+    if override:
+        return Path(os.path.expanduser(override))
+    return _xdg_dir("XDG_CONFIG_HOME", ".config") / "clarity" / "updates.json"
+
+
+def get_state_dir() -> Path:
+    override = os.environ.get("CLARITY_UPDATER_STATE_DIR", "").strip()
+    if override:
+        return Path(os.path.expanduser(override))
+    return _xdg_dir("XDG_STATE_HOME", ".local/state") / "clarity"
+
+
+def get_cache_dir() -> Path:
+    override = os.environ.get("CLARITY_UPDATER_CACHE_DIR", "").strip()
+    if override:
+        return Path(os.path.expanduser(override))
+    return _xdg_dir("XDG_CACHE_HOME", ".cache") / "clarity" / "updates"
+
+
+def get_apps_dir() -> Path:
+    return _xdg_dir("XDG_DATA_HOME", ".local/share") / "applications"
+
+
+def get_status_path() -> Path:
+    return get_state_dir() / "updates-status.json"
+
+
+def get_fail_count_path() -> Path:
+    return get_state_dir() / "updater-fail-count"
+
+
+def get_notified_path() -> Path:
+    return get_state_dir() / "updater-notified.json"
+
+
+def find_desktop_helper() -> Path | None:
+    override = os.environ.get("CLARITY_DESKTOP_HELPER", "").strip()
+    if override:
+        p = Path(os.path.expanduser(override))
+        if p.is_file():
+            return p
+    sibling = Path(__file__).resolve().with_name("clarity-desktop-helper")
+    if sibling.is_file():
+        return sibling
+    local_bin = Path.home() / ".local" / "bin" / "clarity-desktop-helper"
+    if local_bin.is_file():
+        return local_bin
+    which = shutil.which("clarity-desktop-helper")
+    if which:
+        return Path(which)
+    return None
+
+
+def detect_clarity_repo(config: dict[str, Any] | None = None) -> str:
+    env_repo = os.environ.get("CLARITY_REPO", "").strip()
+    if env_repo:
+        p = Path(os.path.expanduser(env_repo))
+        if p.is_dir():
+            return str(p)
+    if config:
+        cfg_repo = str(config.get("clarity_repo") or "").strip()
+        if cfg_repo:
+            p = Path(os.path.expanduser(cfg_repo))
+            if p.is_dir():
+                return str(p)
+    home_repo = Path.home() / "gitRepo" / "clarity-shell"
+    if (home_repo / ".git").exists() and (home_repo / "install.sh").is_file():
+        return str(home_repo)
+    script_parent = Path(__file__).resolve().parent.parent
+    if (script_parent / ".git").exists() and (script_parent / "install.sh").is_file():
+        return str(script_parent)
+    return ""
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _atomic_write_text(path: Path, content: str, mode: int = 0o644) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            delete=False,
+        ) as f:
+            tmp_path = Path(f.name)
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def _atomic_write_json(path: Path, data: Any, mode: int = 0o644) -> None:
+    _atomic_write_text(
+        path,
+        json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+        mode=mode,
+    )
+
+
+def _read_json(path: Path, default: Any = None) -> Any:
+    if not path.is_file():
+        return default
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
+def _jprint(data: dict[str, Any], exit_code: int = 0) -> None:
+    sys.stdout.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    sys.stdout.flush()
+    raise SystemExit(exit_code)
+
+
+def _expand_path(raw: str) -> Path:
+    return Path(os.path.expanduser(raw))
+
+
+def _format_path_for_config(p: Path) -> str:
+    try:
+        rel = p.resolve().relative_to(Path.home().resolve())
+        return f"~/{rel}"
+    except ValueError:
+        return str(p)
+
+
+# ---------------------------------------------------------------------------
+# Version Parsing & Comparison
+# ---------------------------------------------------------------------------
+
+
+def _normalize_version_str(raw: str) -> str:
+    ver = (raw or "").strip()
+    if not ver:
+        return ""
+    if ver[0] in ("v", "V") and len(ver) > 1 and ver[1].isdigit():
+        ver = ver[1:]
+    # Strip trailing pure numeric RPM release (e.g. "2.6.0-1", "1.19.0+65-65.fc45")
+    # before dropping "+build" metadata so semantic pre-releases ("-rc1") remain intact.
+    ver = _RPM_RELEASE_RE.sub("", ver)
+    if "+" in ver:
+        ver = ver.split("+", 1)[0]
+    return ver.strip()
+
+
+def parse_version(raw: str) -> tuple[tuple[int, ...], tuple[tuple[int, Any], ...]]:
+    """Parse version string into (numeric_release_tuple, prerelease_tokens).
+
+    An empty prerelease tuple represents a final release (sorts after any prerelease).
+    """
+    norm = _normalize_version_str(raw)
+    if not norm:
+        return ((0,), ())
+
+    # Split optional pre-release at first '-' or alpha suffix after numeric core.
+    m = re.match(r"^(\d+(?:\.\d+)*)(?:[-_.]?([A-Za-z][A-Za-z0-9._-]*))?$", norm)
+    if m:
+        core_str = m.group(1)
+        pre_str = m.group(2) or ""
+    else:
+        # Generic fallback: extract leading dotted digits and treat remainder as prerelease.
+        m2 = re.match(r"^(\d+(?:\.\d+)*)(.*)$", norm)
+        if m2:
+            core_str = m2.group(1)
+            pre_str = m2.group(2).lstrip("-_. ")
+        else:
+            nums = re.findall(r"\d+", norm)
+            if nums:
+                return (tuple(int(n) for n in nums), ())
+            return ((0,), ((1, norm.lower()),))
+
+    core = tuple(int(p) for p in core_str.split(".") if p.isdigit()) or (0,)
+    pre_tokens: list[tuple[int, Any]] = []
+    if pre_str:
+        for tok in _PRE_TOKEN_RE.findall(pre_str):
+            if tok.isdigit():
+                pre_tokens.append((0, int(tok)))
+            else:
+                pre_tokens.append((1, tok.lower()))
+    return (core, tuple(pre_tokens))
+
+
+def compare_versions(a: str, b: str) -> int:
+    """Return -1 if a < b, 0 if a == b, +1 if a > b."""
+    core_a, pre_a = parse_version(a)
+    core_b, pre_b = parse_version(b)
+
+    max_len = max(len(core_a), len(core_b))
+    pad_a = core_a + (0,) * (max_len - len(core_a))
+    pad_b = core_b + (0,) * (max_len - len(core_b))
+    if pad_a != pad_b:
+        return -1 if pad_a < pad_b else 1
+
+    # No prerelease > any prerelease
+    if not pre_a and not pre_b:
+        return 0
+    if not pre_a:
+        return 1
+    if not pre_b:
+        return -1
+
+    for ta, tb in zip(pre_a, pre_b):
+        if ta == tb:
+            continue
+        if ta[0] == tb[0]:
+            return -1 if ta[1] < tb[1] else 1
+        # Numeric identifiers sort before non-numeric identifiers per SemVer.
+        return -1 if ta[0] < tb[0] else 1
+
+    if len(pre_a) == len(pre_b):
+        return 0
+    return -1 if len(pre_a) < len(pre_b) else 1
+
+
+# ---------------------------------------------------------------------------
+# Strict HTTPS HTTP Client & Verified Download
+# ---------------------------------------------------------------------------
+
+
+def _ensure_https_url(url: str) -> str:
+    cleaned = (url or "").strip()
+    parsed = urllib.parse.urlparse(cleaned)
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        raise ValueError(f"Rejected non-HTTPS URL: {cleaned!r}")
+    return cleaned
+
+
+class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        _ensure_https_url(resolved)
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
+def _open_https(
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    timeout: float = 30.0,
+) -> Any:
+    _ensure_https_url(url)
+    req_headers = {"User-Agent": USER_AGENT}
+    if headers:
+        req_headers.update(headers)
+    opener = urllib.request.build_opener(_HttpsOnlyRedirectHandler())
+    req = urllib.request.Request(url, headers=req_headers)
+    resp = opener.open(req, timeout=timeout)
+    final_url = resp.geturl()
+    try:
+        _ensure_https_url(final_url)
+    except ValueError:
+        resp.close()
+        raise
+    return resp
+
+
+def _fetch_https_bytes(
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    timeout: float = 30.0,
+    max_bytes: int = 8 * 1024 * 1024,
+) -> bytes:
+    with _open_https(url, headers=headers, timeout=timeout) as resp:
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            buf = resp.read(CHUNK_SIZE)
+            if not buf:
+                break
+            total += len(buf)
+            if total > max_bytes:
+                raise ValueError(f"Response exceeded {max_bytes} bytes")
+            chunks.append(buf)
+        return b"".join(chunks)
+
+
+def _fetch_https_json(
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    timeout: float = 30.0,
+) -> Any:
+    raw = _fetch_https_bytes(url, headers=headers, timeout=timeout)
+    return json.loads(raw.decode("utf-8"))
+
+
+def download_verified(
+    url: str,
+    *,
+    expected_sha256: str = "",
+    max_bytes: int = DEFAULT_MAX_DOWNLOAD_BYTES,
+    cache_dir: Path | None = None,
+    suffix: str = "",
+    timeout: float = 120.0,
+) -> tuple[Path, str]:
+    """Download an HTTPS resource into cache_dir while enforcing size & SHA256."""
+    _ensure_https_url(url)
+    if expected_sha256:
+        exp = expected_sha256.strip().lower()
+        if exp.startswith("sha256:"):
+            exp = exp[len("sha256:") :]
+        if not _SHA256_HEX_RE.match(exp):
+            raise ValueError(f"Invalid expected SHA256 digest: {expected_sha256!r}")
+    else:
+        exp = ""
+
+    target_dir = cache_dir if cache_dir is not None else get_cache_dir()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    if not suffix:
+        path_part = urllib.parse.urlparse(url).path
+        for known in (".tar.gz", ".tar.xz", ".tar.zst", ".tgz", ".rpm"):
+            if path_part.lower().endswith(known):
+                suffix = known
+                break
+
+    tmp_path: Path | None = None
+    digest = hashlib.sha256()
+    total = 0
+    try:
+        with _open_https(url, timeout=timeout) as resp:
+            cl_raw = resp.headers.get("Content-Length")
+            if cl_raw:
+                try:
+                    cl_val = int(cl_raw)
+                except ValueError:
+                    cl_val = 0
+                if cl_val > max_bytes:
+                    raise ValueError(
+                        f"Download Content-Length {cl_val} exceeds limit {max_bytes}"
+                    )
+
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=str(target_dir),
+                prefix="clarity-dl-",
+                suffix=suffix,
+                delete=False,
+            ) as f:
+                tmp_path = Path(f.name)
+                while True:
+                    chunk = resp.read(CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise ValueError(
+                            f"Download exceeded max_download_bytes ({max_bytes})"
+                        )
+                    digest.update(chunk)
+                    f.write(chunk)
+                f.flush()
+                os.fsync(f.fileno())
+
+        actual = digest.hexdigest()
+        if exp and actual.lower() != exp:
+            raise ValueError(
+                f"SHA256 mismatch: expected {exp}, got {actual}"
+            )
+        assert tmp_path is not None
+        return tmp_path, actual
+    except Exception:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
+
+
+# ---------------------------------------------------------------------------
+# Desktop Entries & Local Version / Staging Inspection
+# ---------------------------------------------------------------------------
+
+
+def parse_desktop_file(path: Path) -> dict[str, str]:
+    result: dict[str, str] = {}
+    if not path.is_file():
+        return result
+    in_entry = False
+    try:
+        for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            if s.startswith("[") and s.endswith("]"):
+                in_entry = s == "[Desktop Entry]"
+                continue
+            if not in_entry or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            result[k.strip()] = v.strip()
+    except OSError:
+        return {}
+    return result
+
+
+def list_managed_desktop_entries() -> list[dict[str, str]]:
+    apps_dir = get_apps_dir()
+    if not apps_dir.is_dir():
+        return []
+    entries: list[dict[str, str]] = []
+    for p in sorted(apps_dir.glob("*.desktop")):
+        meta = parse_desktop_file(p)
+        if meta.get("X-Clarity-Managed", "").lower() == "true":
+            meta["_desktop_path"] = str(p)
+            entries.append(meta)
+    return entries
+
+
+def read_asar_version(install_root: Path) -> str:
+    """Read package.json version from <install_root>/resources/app.asar.
+
+    Never reads <install_root>/version (which contains the Electron runtime version).
+    """
+    asar_path = install_root / "resources" / "app.asar"
+    if not asar_path.is_file():
+        return ""
+    try:
+        with asar_path.open("rb") as f:
+            hdr = f.read(16)
+            if len(hdr) < 16:
+                return ""
+            p0, header_pickle_size, _p2, json_len = struct.unpack("<IIII", hdr)
+            if (
+                p0 != 4
+                or json_len <= 0
+                or json_len > MAX_ASAR_HEADER_BYTES
+                or header_pickle_size < json_len
+            ):
+                return ""
+            header_raw = f.read(json_len)
+            if len(header_raw) < json_len:
+                return ""
+            header_json = json.loads(header_raw.decode("utf-8", errors="ignore"))
+            root_files = (
+                header_json.get("files") if isinstance(header_json, dict) else None
+            )
+            if not isinstance(root_files, dict):
+                return ""
+            pkg_info = root_files.get("package.json")
+            if not isinstance(pkg_info, dict) or "files" in pkg_info:
+                return ""
+            size = int(pkg_info.get("size") or 0)
+            if size <= 0 or size > MAX_ASAR_PKG_BYTES:
+                return ""
+            if pkg_info.get("unpacked"):
+                unpacked = (
+                    asar_path.parent / (asar_path.name + ".unpacked") / "package.json"
+                )
+                if not unpacked.is_file():
+                    return ""
+                pkg_bytes = unpacked.read_bytes()
+            else:
+                if "offset" not in pkg_info:
+                    return ""
+                data_base = 8 + header_pickle_size
+                f.seek(data_base + int(pkg_info["offset"]))
+                pkg_bytes = f.read(size)
+            if not pkg_bytes:
+                return ""
+            pkg = json.loads(pkg_bytes.decode("utf-8", errors="ignore"))
+            return str(pkg.get("version") or "").strip()
+    except (OSError, ValueError, struct.error, TypeError):
+        return ""
+
+
+def _find_desktop_meta_for_app(app: dict[str, Any]) -> dict[str, str]:
+    slug = str(app.get("slug") or app.get("id") or "").strip()
+    if not slug:
+        return {}
+    direct = get_apps_dir() / f"clarity-app-{slug}.desktop"
+    if direct.is_file():
+        return parse_desktop_file(direct)
+    for meta in list_managed_desktop_entries():
+        if meta.get("X-Clarity-Slug") == slug:
+            return meta
+    return {}
+
+
+def _resolve_install_root(app: dict[str, Any]) -> Path | None:
+    raw = str(app.get("install_root") or "").strip()
+    if raw:
+        return _expand_path(raw)
+    meta = _find_desktop_meta_for_app(app)
+    root_raw = meta.get("X-Clarity-Installed-Root", "").strip()
+    if root_raw:
+        return _expand_path(root_raw)
+    return None
+
+
+def query_rpm_version(rpm_name: str) -> str:
+    if not rpm_name or not shutil.which("rpm"):
+        return ""
+    try:
+        proc = subprocess.run(
+            ["rpm", "-q", "--qf", "%{VERSION}-%{RELEASE}\n", rpm_name],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if proc.returncode == 0:
+            lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+            if lines:
+                return lines[0]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return ""
+
+
+def detect_installed_version(app: dict[str, Any]) -> str:
+    adapter = str(app.get("adapter") or "")
+    rpm_name = str(app.get("rpm_name") or "").strip()
+    if rpm_name:
+        return query_rpm_version(rpm_name)
+
+    install_root = _resolve_install_root(app)
+    if adapter == "antigravity-hub" or (
+        install_root is not None and (install_root / "resources" / "app.asar").is_file()
+    ):
+        if install_root is not None:
+            asar_ver = read_asar_version(install_root)
+            if asar_ver:
+                return asar_ver
+        meta = _find_desktop_meta_for_app(app)
+        return meta.get("X-Clarity-Version", "").strip()
+
+    meta = _find_desktop_meta_for_app(app)
+    if meta.get("X-Clarity-Version"):
+        return meta["X-Clarity-Version"].strip()
+
+    if install_root is not None and install_root.exists():
+        helper = find_desktop_helper()
+        if helper is not None:
+            rc, out, _ = _run_desktop_helper(["list"], timeout=15.0)
+            if rc == 0:
+                try:
+                    data = json.loads(out)
+                    slug = str(app.get("slug") or app.get("id") or "")
+                    for entry in data.get("entries", []):
+                        if entry.get("slug") == slug and entry.get("version"):
+                            return str(entry["version"]).strip()
+                except ValueError:
+                    pass
+    return ""
+
+
+def inspect_local_staging(app: dict[str, Any]) -> dict[str, Any]:
+    install_root = _resolve_install_root(app)
+    if install_root is None:
+        return {"stagedVersion": "", "backups": [], "hasStaged": False}
+    staged_dir = Path(f"{install_root}.staged")
+    staged_meta_path = Path(f"{install_root}.staged.meta.json")
+    has_staged = staged_dir.exists()
+    staged_ver = ""
+    if has_staged:
+        meta = _read_json(staged_meta_path, default={})
+        if isinstance(meta, dict):
+            staged_ver = str(
+                meta.get("newVersion")
+                or meta.get("stagedVersion")
+                or meta.get("version")
+                or ""
+            ).strip()
+        if not staged_ver:
+            staged_ver = read_asar_version(staged_dir) or "pending"
+
+    backups: list[str] = []
+    parent = install_root.parent
+    prefix = f"{install_root.name}.bak-"
+    if parent.is_dir():
+        cands = [p for p in parent.iterdir() if p.name.startswith(prefix) and p.exists()]
+        try:
+            cands.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        except OSError:
+            pass
+        backups = [str(p) for p in cands]
+
+    return {
+        "stagedVersion": staged_ver,
+        "backups": backups,
+        "hasStaged": has_staged,
+    }
+
+
+def _run_desktop_helper(args: list[str], timeout: float = 120.0) -> tuple[int, str, str]:
+    helper = find_desktop_helper()
+    if helper is None:
+        return 127, "", "clarity-desktop-helper not found"
+    if os.access(helper, os.X_OK):
+        cmd = [str(helper), *args]
+    else:
+        cmd = [sys.executable, str(helper), *args]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return proc.returncode, proc.stdout, proc.stderr
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 1, "", str(exc)
+
+
+# ---------------------------------------------------------------------------
+# Configuration Load / Default Auto-Detection / Save
+# ---------------------------------------------------------------------------
+
+
+def build_default_config(existing: dict[str, Any] | None = None) -> dict[str, Any]:
+    repo = detect_clarity_repo(existing)
+    downloads_dir = (
+        str(existing.get("downloads_dir"))
+        if existing and existing.get("downloads_dir")
+        else "~/Downloads"
+    )
+    max_dl = (
+        int(existing["max_download_bytes"])
+        if existing and existing.get("max_download_bytes")
+        else DEFAULT_MAX_DOWNLOAD_BYTES
+    )
+
+    apps: list[dict[str, Any]] = []
+
+    # 1. Antigravity user-app (if installed or managed desktop entry exists)
+    ag_root = Path.home() / "Applications" / "antigravity"
+    ag_desktop = get_apps_dir() / "clarity-app-antigravity.desktop"
+    if ag_root.exists() or ag_desktop.is_file():
+        apps.append(
+            {
+                "id": "antigravity",
+                "name": "Antigravity",
+                "group": "user-app",
+                "adapter": "antigravity-hub",
+                "policy": "auto-stage",
+                "slug": "antigravity",
+                "install_root": "~/Applications/antigravity",
+                "releases_url": DEFAULT_ANTIGRAVITY_RELEASES_URL,
+                "tarball_template": DEFAULT_ANTIGRAVITY_TARBALL_TEMPLATE,
+            }
+        )
+
+    # 2. Other managed .desktop entries advertising X-Clarity-Update-Kind
+    known_ids = {a["id"] for a in apps}
+    for meta in list_managed_desktop_entries():
+        upd_kind = meta.get("X-Clarity-Update-Kind", "").strip()
+        slug = meta.get("X-Clarity-Slug", "").strip()
+        if not upd_kind or not slug or slug in known_ids:
+            continue
+        entry: dict[str, Any] = {
+            "id": slug,
+            "name": meta.get("Name", slug),
+            "group": "user-app",
+            "adapter": upd_kind,
+            "policy": "check-only",
+            "slug": slug,
+        }
+        if meta.get("X-Clarity-Installed-Root"):
+            entry["install_root"] = _format_path_for_config(
+                Path(meta["X-Clarity-Installed-Root"])
+            )
+        src = meta.get("X-Clarity-Update-Source", "").strip()
+        if upd_kind == "github-release" and src:
+            entry["repo"] = src
+        elif upd_kind == "http-manifest" and src:
+            entry["manifest_url"] = src
+        elif upd_kind == "antigravity-hub" and src:
+            entry["releases_url"] = src
+            entry["tarball_template"] = DEFAULT_ANTIGRAVITY_TARBALL_TEMPLATE
+        apps.append(entry)
+        known_ids.add(slug)
+
+    # 3. Well-known RPM desktop apps
+    rpm_candidates = (
+        {
+            "id": "flclash",
+            "name": "FlClash",
+            "group": "rpm-app",
+            "adapter": "github-release",
+            "policy": "check-only",
+            "repo": "concord-net/FlClash",
+            "asset_regex": r"^FlClash-.*-linux-amd64\.rpm$",
+            "rpm_name": "FlClash",
+        },
+        {
+            "id": "localsend",
+            "name": "LocalSend",
+            "group": "rpm-app",
+            "adapter": "github-release",
+            "policy": "check-only",
+            "repo": "localsend/localsend",
+            "asset_regex": r"^LocalSend-.*-linux-x86-64\.rpm$",
+            "rpm_name": "localsend_app",
+        },
+        {
+            "id": "clash-verge",
+            "name": "Clash Verge",
+            "group": "rpm-app",
+            "adapter": "github-release",
+            "policy": "check-only",
+            "repo": "clash-verge-rev/clash-verge-rev",
+            "asset_regex": r"^Clash\.Verge-.*-1\.x86_64\.rpm$",
+            "rpm_name": "clash-verge",
+        },
+    )
+    for cand in rpm_candidates:
+        if query_rpm_version(cand["rpm_name"]):
+            apps.append(dict(cand))
+
+    # 4. System package manager
+    if any(shutil.which(cmd) for cmd in ("dnf5", "dnf", "checkupdates", "pacman")):
+        apps.append(
+            {
+                "id": "system",
+                "name": "系统软件包",
+                "group": "system",
+                "adapter": "system-pkg",
+                "policy": "check-only",
+            }
+        )
+
+    # 5. Flatpak (only if binary exists)
+    if shutil.which("flatpak"):
+        apps.append(
+            {
+                "id": "flatpak",
+                "name": "Flatpak 应用",
+                "group": "system",
+                "adapter": "flatpak",
+                "policy": "check-only",
+            }
+        )
+
+    # 6. Clarity Shell git repo (if detected)
+    if repo:
+        apps.append(
+            {
+                "id": "clarity-shell",
+                "name": "Clarity Shell",
+                "group": "clarity",
+                "adapter": "clarity-git",
+                "policy": "check-only",
+            }
+        )
+
+    return {
+        "version": 1,
+        "clarity_repo": repo,
+        "downloads_dir": downloads_dir,
+        "max_download_bytes": max_dl,
+        "apps": apps,
+    }
+
+
+def merge_configs(existing: dict[str, Any], detected: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(existing)
+    merged.setdefault("version", 1)
+    if not merged.get("clarity_repo") and detected.get("clarity_repo"):
+        merged["clarity_repo"] = detected["clarity_repo"]
+    merged.setdefault("downloads_dir", detected.get("downloads_dir", "~/Downloads"))
+    merged.setdefault(
+        "max_download_bytes",
+        detected.get("max_download_bytes", DEFAULT_MAX_DOWNLOAD_BYTES),
+    )
+
+    existing_apps = list(merged.get("apps") or [])
+    existing_ids = {str(a.get("id")) for a in existing_apps if isinstance(a, dict)}
+    for d_app in detected.get("apps") or []:
+        if d_app.get("id") not in existing_ids:
+            existing_apps.append(d_app)
+            existing_ids.add(str(d_app.get("id")))
+    merged["apps"] = existing_apps
+    return merged
+
+
+def load_config() -> dict[str, Any]:
+    cfg_path = get_config_path()
+    data = _read_json(cfg_path, default=None)
+    if isinstance(data, dict) and isinstance(data.get("apps"), list):
+        return data
+    return build_default_config()
+
+
+def save_config(cfg: dict[str, Any]) -> Path:
+    cfg_path = get_config_path()
+    _atomic_write_json(cfg_path, cfg)
+    return cfg_path
+
+
+# ---------------------------------------------------------------------------
+# Upstream Check Adapters
+# ---------------------------------------------------------------------------
+
+
+def _base_item(app: dict[str, Any]) -> dict[str, Any]:
+    staging = inspect_local_staging(app)
+    current = detect_installed_version(app)
+    return {
+        "id": str(app.get("id") or ""),
+        "name": str(app.get("name") or app.get("id") or ""),
+        "group": str(app.get("group") or "user-app"),
+        "adapter": str(app.get("adapter") or ""),
+        "policy": str(app.get("policy") or "check-only"),
+        "status": "up-to-date",
+        "currentVersion": current,
+        "latestVersion": "",
+        "stagedVersion": staging["stagedVersion"],
+        "backups": staging["backups"],
+        "canUpgrade": False,
+        "canApplyStaged": staging["hasStaged"],
+        "canRollback": bool(staging["backups"]),
+        "detail": "",
+        "downloadUrl": "",
+        "sha256": "",
+        "error": "",
+    }
+
+
+def _check_antigravity_hub(app: dict[str, Any], item: dict[str, Any]) -> dict[str, Any]:
+    releases_url = str(app.get("releases_url") or DEFAULT_ANTIGRAVITY_RELEASES_URL)
+    template = str(app.get("tarball_template") or DEFAULT_ANTIGRAVITY_TARBALL_TEMPLATE)
+    install_root = _resolve_install_root(app)
+    if install_root is None or not install_root.exists():
+        item["status"] = "not-installed"
+        item["detail"] = "未安装"
+        return item
+
+    data = _fetch_https_json(releases_url, timeout=30.0)
+    entries: list[dict[str, Any]] = []
+    if isinstance(data, list):
+        entries = [e for e in data if isinstance(e, dict)]
+    elif isinstance(data, dict):
+        if isinstance(data.get("releases"), list):
+            entries = [e for e in data["releases"] if isinstance(e, dict)]
+        elif "version" in data:
+            entries = [data]
+
+    valid = [
+        e
+        for e in entries
+        if str(e.get("version") or "").strip() and str(e.get("execution_id") or "").strip()
+    ]
+    if not valid:
+        raise ValueError("No valid release entries returned from releases_url")
+
+    valid.sort(key=lambda e: parse_version(str(e["version"])), reverse=True)
+    newest = valid[0]
+    latest_ver = str(newest["version"]).strip()
+    exec_id = str(newest["execution_id"]).strip()
+    dl_url = template.format(version=latest_ver, execution_id=exec_id)
+    _ensure_https_url(dl_url)
+
+    item["latestVersion"] = latest_ver
+    item["downloadUrl"] = dl_url
+    sha = str(newest.get("sha256") or "").strip()
+    if sha.startswith("sha256:"):
+        sha = sha[len("sha256:") :]
+    if sha and _SHA256_HEX_RE.match(sha):
+        item["sha256"] = sha.lower()
+
+    return _finalize_version_status(item)
+
+
+def _extract_github_sha256(
+    matched_asset: dict[str, Any], assets: list[dict[str, Any]]
+) -> str:
+    digest = str(matched_asset.get("digest") or "").strip()
+    if digest.lower().startswith("sha256:"):
+        candidate = digest[len("sha256:") :].strip()
+        if _SHA256_HEX_RE.match(candidate):
+            return candidate.lower()
+
+    asset_name = str(matched_asset.get("name") or "")
+    if not asset_name:
+        return ""
+
+    # Look for companion <asset>.sha256 or sha256sums.txt
+    companion: dict[str, Any] | None = None
+    for a in assets:
+        if not isinstance(a, dict):
+            continue
+        aname = str(a.get("name") or "")
+        if aname == f"{asset_name}.sha256" or aname.lower() in (
+            "sha256sums.txt",
+            "sha256sums",
+            "checksums.txt",
+        ):
+            companion = a
+            break
+    if companion is None:
+        return ""
+    comp_url = str(companion.get("browser_download_url") or "").strip()
+    if not comp_url:
+        return ""
+    try:
+        raw = _fetch_https_bytes(comp_url, timeout=15.0, max_bytes=256 * 1024).decode(
+            "utf-8", errors="ignore"
+        )
+    except Exception:
+        return ""
+    for line in raw.splitlines():
+        parts = line.strip().split()
+        if not parts:
+            continue
+        if len(parts) == 1 and _SHA256_HEX_RE.match(parts[0]):
+            if str(companion.get("name") or "") == f"{asset_name}.sha256":
+                return parts[0].lower()
+        if len(parts) >= 2 and _SHA256_HEX_RE.match(parts[0]):
+            fname = parts[-1].lstrip("*")
+            if fname == asset_name or fname.endswith(f"/{asset_name}"):
+                return parts[0].lower()
+    return ""
+
+
+def _fetch_github_release_web(repo: str) -> dict[str, Any]:
+    """Fallback to public github.com HTML release pages when API is rate-limited."""
+    latest_url = f"https://github.com/{repo}/releases/latest"
+    with _open_https(latest_url, headers={"Accept": "text/html"}, timeout=30.0) as resp:
+        final_url = resp.geturl()
+    m = re.match(
+        r"^https://github\.com/([^/]+/[^/]+)/releases/tag/([^/?#]+)$",
+        final_url,
+    )
+    if not m:
+        raise ValueError(f"Unexpected GitHub release redirect URL: {final_url!r}")
+    canon_repo = m.group(1)
+    tag = urllib.parse.unquote(m.group(2)).strip()
+    if not tag:
+        raise ValueError("GitHub web release redirect missing tag")
+
+    quoted_tag = urllib.parse.quote(tag, safe="")
+    expanded_url = f"https://github.com/{canon_repo}/releases/expanded_assets/{quoted_tag}"
+    page_bytes = _fetch_https_bytes(
+        expanded_url,
+        headers={"Accept": "text/html"},
+        timeout=30.0,
+        max_bytes=4 * 1024 * 1024,
+    )
+    page_html = page_bytes.decode("utf-8", errors="ignore")
+
+    expected_prefix = f"/{canon_repo.lower()}/releases/download/"
+    assets: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+    for match in re.finditer(r"""href=["'](/[^"'#]+/releases/download/[^"'#]+)["']""", page_html):
+        href = html.unescape(match.group(1))
+        if not href.lower().startswith(expected_prefix):
+            continue
+        dl_url = _ensure_https_url(f"https://github.com{href}")
+        if dl_url in seen_urls:
+            continue
+        seen_urls.add(dl_url)
+        fname = urllib.parse.unquote(urllib.parse.urlparse(dl_url).path.rsplit("/", 1)[-1])
+        if fname:
+            assets.append({"name": fname, "browser_download_url": dl_url})
+
+    return {"tag_name": tag, "assets": assets}
+
+
+def _check_github_release(app: dict[str, Any], item: dict[str, Any]) -> dict[str, Any]:
+    repo = str(app.get("repo") or "").strip()
+    if not repo or "/" not in repo:
+        raise ValueError("Missing or invalid GitHub 'repo' (expected owner/name)")
+
+    rpm_name = str(app.get("rpm_name") or "").strip()
+    if rpm_name and not item["currentVersion"]:
+        item["status"] = "not-installed"
+        item["detail"] = f"未安装 RPM: {rpm_name}"
+        return item
+
+    url = f"https://api.github.com/repos/{repo}/releases/latest"
+    api_headers = {"Accept": "application/vnd.github+json"}
+    token = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()
+    if token:
+        api_headers["Authorization"] = f"Bearer {token}"
+
+    try:
+        data = _fetch_https_json(
+            url,
+            headers=api_headers,
+            timeout=30.0,
+        )
+    except urllib.error.HTTPError as exc:
+        code = exc.code
+        try:
+            exc.close()
+        except Exception:
+            pass
+        if code in (403, 429):
+            data = _fetch_github_release_web(repo)
+        else:
+            raise
+    if not isinstance(data, dict):
+        raise ValueError("Unexpected GitHub release JSON")
+
+    latest_ver = str(data.get("tag_name") or data.get("name") or "").strip()
+    if not latest_ver:
+        raise ValueError("GitHub release missing tag_name")
+
+    item["latestVersion"] = latest_ver
+    asset_regex = str(app.get("asset_regex") or "").strip()
+    assets = [a for a in (data.get("assets") or []) if isinstance(a, dict)]
+    matched: dict[str, Any] | None = None
+    if asset_regex:
+        pat = re.compile(asset_regex)
+        for a in assets:
+            if pat.search(str(a.get("name") or "")):
+                matched = a
+                break
+    elif assets:
+        matched = assets[0]
+
+    if matched is not None:
+        dl_url = str(matched.get("browser_download_url") or "").strip()
+        if dl_url:
+            _ensure_https_url(dl_url)
+            item["downloadUrl"] = dl_url
+        sha = _extract_github_sha256(matched, assets)
+        if sha:
+            item["sha256"] = sha
+
+    item = _finalize_version_status(item)
+    if asset_regex and matched is None and item["status"] == "update-available":
+        item["detail"] = f"发现新版本 {latest_ver}（未匹配到对应安装包资源）"
+        item["canUpgrade"] = False
+    return item
+
+
+def _check_http_manifest(app: dict[str, Any], item: dict[str, Any]) -> dict[str, Any]:
+    manifest_url = str(app.get("manifest_url") or app.get("url") or "").strip()
+    if not manifest_url:
+        raise ValueError("Missing manifest_url")
+    data = _fetch_https_json(manifest_url, timeout=30.0)
+    if not isinstance(data, dict):
+        raise ValueError("Manifest JSON must be an object")
+    latest_ver = str(data.get("version") or "").strip()
+    dl_url = str(data.get("url") or "").strip()
+    if not latest_ver:
+        raise ValueError("Manifest missing 'version'")
+    if dl_url:
+        _ensure_https_url(dl_url)
+        item["downloadUrl"] = dl_url
+    sha = str(data.get("sha256") or "").strip()
+    if sha.lower().startswith("sha256:"):
+        sha = sha[len("sha256:") :]
+    if sha and _SHA256_HEX_RE.match(sha):
+        item["sha256"] = sha.lower()
+    item["latestVersion"] = latest_ver
+    return _finalize_version_status(item)
+
+
+def _detect_system_pkg_manager() -> str:
+    for cmd in ("dnf5", "dnf", "checkupdates", "pacman"):
+        if shutil.which(cmd):
+            return cmd
+    return ""
+
+
+def _parse_dnf_upgrades(output: str) -> list[tuple[str, str]]:
+    pkgs: list[tuple[str, str]] = []
+    for raw in output.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        low = line.lower()
+        if low.startswith(("last metadata", "obsoleting", "security:", "upgrading", "updating")):
+            continue
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        name_arch, new_ver = parts[0], parts[1]
+        if "." not in name_arch and not re.search(r"\d", new_ver):
+            continue
+        pkg_name = name_arch.rsplit(".", 1)[0] if "." in name_arch else name_arch
+        pkgs.append((pkg_name, new_ver))
+    return pkgs
+
+
+def _parse_pacman_upgrades(output: str) -> list[tuple[str, str]]:
+    # Format: pkg oldver -> newver
+    pkgs: list[tuple[str, str]] = []
+    for raw in output.splitlines():
+        parts = raw.strip().split()
+        if len(parts) >= 4 and parts[2] == "->":
+            pkgs.append((parts[0], parts[3]))
+    return pkgs
+
+
+def _check_system_pkg(_app: dict[str, Any], item: dict[str, Any]) -> dict[str, Any]:
+    mgr = _detect_system_pkg_manager()
+    if not mgr:
+        item["status"] = "not-installed"
+        item["detail"] = "未检测到支持的包管理器"
+        return item
+
+    if mgr in ("dnf5", "dnf"):
+        proc = subprocess.run(
+            [mgr, "check-upgrade", "--quiet"],
+            capture_output=True,
+            text=True,
+            timeout=90,
+            check=False,
+        )
+        if proc.returncode == 0:
+            pkgs: list[tuple[str, str]] = []
+        elif proc.returncode == 100:
+            pkgs = _parse_dnf_upgrades(proc.stdout)
+        else:
+            err = (proc.stderr or proc.stdout or f"{mgr} exited {proc.returncode}").strip()
+            raise RuntimeError(err.splitlines()[-1][:240])
+    elif mgr == "checkupdates":
+        proc = subprocess.run(
+            ["checkupdates"],
+            capture_output=True,
+            text=True,
+            timeout=90,
+            check=False,
+        )
+        if proc.returncode == 2:
+            pkgs = []
+        elif proc.returncode == 0:
+            pkgs = _parse_pacman_upgrades(proc.stdout)
+        else:
+            raise RuntimeError((proc.stderr or f"checkupdates exited {proc.returncode}").strip()[:240])
+    else:  # pacman -Qu
+        proc = subprocess.run(
+            ["pacman", "-Qu"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        if proc.returncode == 1 and not proc.stdout.strip():
+            pkgs = []
+        elif proc.returncode == 0:
+            pkgs = _parse_pacman_upgrades(proc.stdout)
+        else:
+            raise RuntimeError((proc.stderr or f"pacman -Qu exited {proc.returncode}").strip()[:240])
+
+    count = len(pkgs)
+    if count == 0:
+        item["status"] = "up-to-date"
+        item["currentVersion"] = "0"
+        item["latestVersion"] = ""
+        item["canUpgrade"] = False
+        item["detail"] = "系统软件包已是最新"
+        return item
+
+    pkg_map = {n: v for n, v in pkgs}
+    highlights: list[str] = []
+    for key in HIGHLIGHT_PACKAGES:
+        if key in pkg_map:
+            new_v = _normalize_version_str(pkg_map[key])
+            cur_v = _normalize_version_str(query_rpm_version(key))
+            if cur_v:
+                highlights.append(f"{key} {cur_v} → {new_v}")
+            else:
+                highlights.append(f"{key} {new_v}")
+            if len(highlights) >= 2:
+                break
+
+    item["status"] = "update-available"
+    item["currentVersion"] = f"{count} 个待更新"
+    item["latestVersion"] = ""
+    item["canUpgrade"] = True
+    if highlights:
+        item["detail"] = f"{count} 个软件包可更新（含 {'、'.join(highlights)}）"
+    else:
+        sample = "、".join(n for n, _ in pkgs[:3])
+        item["detail"] = f"{count} 个软件包可更新（{sample}）"
+    return item
+
+
+def _check_flatpak(_app: dict[str, Any], item: dict[str, Any]) -> dict[str, Any]:
+    if not shutil.which("flatpak"):
+        item["status"] = "not-installed"
+        item["detail"] = "未安装 Flatpak"
+        return item
+    proc = subprocess.run(
+        ["flatpak", "remote-ls", "--updates", "--columns=application,version"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or f"flatpak exited {proc.returncode}").strip()
+        raise RuntimeError(err.splitlines()[-1][:240])
+    lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    count = len(lines)
+    if count == 0:
+        item["status"] = "up-to-date"
+        item["currentVersion"] = "0"
+        item["latestVersion"] = ""
+        item["canUpgrade"] = False
+        item["detail"] = "Flatpak 应用已是最新"
+    else:
+        apps = [ln.split("\t", 1)[0].split()[0] for ln in lines[:3]]
+        item["status"] = "update-available"
+        item["currentVersion"] = f"{count} 个待更新"
+        item["latestVersion"] = ""
+        item["canUpgrade"] = True
+        item["detail"] = f"{count} 个 Flatpak 应用可更新（{'、'.join(apps)}）"
+    return item
+
+
+def _check_local_downloads(
+    app: dict[str, Any], item: dict[str, Any], config: dict[str, Any]
+) -> dict[str, Any]:
+    dl_dir_raw = str(app.get("downloads_dir") or config.get("downloads_dir") or "~/Downloads")
+    dl_dir = _expand_path(dl_dir_raw)
+    if not dl_dir.is_dir():
+        item["detail"] = f"下载目录不存在：{dl_dir}"
+        return item
+
+    slug = str(app.get("slug") or app.get("id") or "").lower()
+    if not slug:
+        return item
+    valid_exts = (".tar.gz", ".tar.xz", ".tar.zst", ".tgz", ".rpm")
+    best_ver = ""
+    best_path: Path | None = None
+    dl_root = dl_dir.resolve()
+    for p in dl_dir.iterdir():
+        try:
+            if p.is_symlink() or not p.is_file():
+                continue
+            p.resolve().relative_to(dl_root)
+        except (OSError, ValueError):
+            continue
+        low = p.name.lower()
+        if not low.endswith(valid_exts):
+            continue
+        if slug not in low:
+            continue
+        m = _VERSION_IN_NAME_RE.search(p.name)
+        if not m:
+            continue
+        ver = m.group(1)
+        if not best_ver or compare_versions(ver, best_ver) > 0:
+            best_ver = ver
+            best_path = p
+
+    if best_path is None:
+        item["status"] = "up-to-date"
+        item["detail"] = "未在下载目录发现新版本"
+        return item
+
+    item["latestVersion"] = best_ver
+    item["downloadUrl"] = str(best_path)
+    return _finalize_version_status(item)
+
+
+def _check_clarity_git(
+    _app: dict[str, Any], item: dict[str, Any], config: dict[str, Any]
+) -> dict[str, Any]:
+    repo_str = detect_clarity_repo(config)
+    if not repo_str or not (Path(repo_str) / ".git").exists():
+        item["status"] = "not-installed"
+        item["detail"] = "未检测到 Clarity Shell Git 仓库"
+        return item
+
+    head_proc = subprocess.run(
+        ["git", "-C", repo_str, "rev-parse", "--short", "HEAD"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    cur_rev = head_proc.stdout.strip() if head_proc.returncode == 0 else ""
+    item["currentVersion"] = cur_rev or "unknown"
+
+    up_proc = subprocess.run(
+        ["git", "-C", repo_str, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    if up_proc.returncode != 0:
+        item["status"] = "up-to-date"
+        item["latestVersion"] = item["currentVersion"]
+        item["canUpgrade"] = False
+        item["detail"] = "当前分支未跟踪上游仓库"
+        return item
+
+    fetch_proc = subprocess.run(
+        ["git", "-C", repo_str, "fetch", "--quiet"],
+        capture_output=True,
+        text=True,
+        timeout=45,
+        check=False,
+    )
+    if fetch_proc.returncode != 0:
+        err = (fetch_proc.stderr or fetch_proc.stdout or "git fetch failed").strip()
+        raise RuntimeError(err.splitlines()[-1][:240])
+
+    cnt_proc = subprocess.run(
+        ["git", "-C", repo_str, "rev-list", "--count", "HEAD..@{u}"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    if cnt_proc.returncode != 0:
+        raise RuntimeError((cnt_proc.stderr or "git rev-list failed").strip()[:240])
+    behind = int(cnt_proc.stdout.strip() or "0")
+    if behind > 0:
+        up_head = subprocess.run(
+            ["git", "-C", repo_str, "rev-parse", "--short", "@{u}"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        item["latestVersion"] = up_head.stdout.strip() if up_head.returncode == 0 else f"+{behind}"
+        item["status"] = "update-available"
+        item["canUpgrade"] = True
+        item["detail"] = f"上游有 {behind} 个新提交可更新"
+    else:
+        item["latestVersion"] = item["currentVersion"]
+        item["status"] = "up-to-date"
+        item["canUpgrade"] = False
+        item["detail"] = "已是最新"
+    return item
+
+
+def _finalize_version_status(item: dict[str, Any]) -> dict[str, Any]:
+    cur = item["currentVersion"]
+    lat = item["latestVersion"]
+    staged = item["stagedVersion"]
+
+    if staged and lat and staged != "pending" and compare_versions(staged, lat) >= 0:
+        item["status"] = "staged"
+        item["canUpgrade"] = True
+        item["canApplyStaged"] = True
+        item["detail"] = f"已暂存 {staged}，下次启动生效"
+        return item
+
+    if staged and not cur:
+        item["status"] = "staged"
+        item["canApplyStaged"] = True
+        item["canUpgrade"] = True
+        item["detail"] = f"已暂存 {staged}，下次启动生效"
+        return item
+
+    if cur and lat and compare_versions(lat, cur) > 0:
+        item["status"] = "update-available"
+        item["canUpgrade"] = bool(item.get("downloadUrl"))
+        item["detail"] = f"发现新版本 {lat}"
+        if item["canApplyStaged"] and staged:
+            item["status"] = "staged"
+            item["detail"] = f"已暂存 {staged}，下次启动生效"
+    else:
+        if item["canApplyStaged"] and staged:
+            item["status"] = "staged"
+            item["canUpgrade"] = True
+            item["detail"] = f"已暂存 {staged}，下次启动生效"
+        else:
+            item["status"] = "up-to-date"
+            item["canUpgrade"] = False
+            item["detail"] = "已是最新"
+    return item
+
+
+def check_one_app(app: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
+    item = _base_item(app)
+    if item["policy"] == "pin":
+        item["status"] = "pinned"
+        item["canUpgrade"] = False
+        item["detail"] = "已固定，跳过检查"
+        return item
+
+    adapter = item["adapter"]
+    try:
+        if adapter == "antigravity-hub":
+            return _check_antigravity_hub(app, item)
+        if adapter == "github-release":
+            return _check_github_release(app, item)
+        if adapter == "http-manifest":
+            return _check_http_manifest(app, item)
+        if adapter == "system-pkg":
+            return _check_system_pkg(app, item)
+        if adapter == "flatpak":
+            return _check_flatpak(app, item)
+        if adapter == "local-downloads":
+            return _check_local_downloads(app, item, config)
+        if adapter == "clarity-git":
+            return _check_clarity_git(app, item, config)
+        raise ValueError(f"Unknown adapter: {adapter!r}")
+    except Exception as exc:
+        item["status"] = "error"
+        item["error"] = str(exc)
+        item["detail"] = f"检查失败：{exc}"
+        # Still allow applying already-staged version or rolling back
+        if item["canApplyStaged"] and item["stagedVersion"]:
+            item["detail"] = f"检查失败（已有暂存 {item['stagedVersion']}）"
+        return item
+
+
+def _recompute_counts(items: list[dict[str, Any]]) -> tuple[int, int, int]:
+    pending = sum(1 for i in items if i.get("status") in PENDING_STATUSES)
+    staged = sum(1 for i in items if i.get("status") == "staged")
+    failed = sum(1 for i in items if i.get("status") == "error")
+    return pending, staged, failed
+
+
+def _build_status_payload(
+    items: list[dict[str, Any]], checked_at: str | None = None
+) -> dict[str, Any]:
+    pending, staged, failed = _recompute_counts(items)
+    return {
+        "ok": True,
+        "checkedAt": checked_at if checked_at is not None else _utc_now_iso(),
+        "pendingCount": pending,
+        "stagedCount": staged,
+        "failedCount": failed,
+        "items": items,
+    }
+
+
+def _refresh_items_from_disk(
+    items: list[dict[str, Any]], config: dict[str, Any]
+) -> list[dict[str, Any]]:
+    app_map = {str(a.get("id")): a for a in (config.get("apps") or []) if isinstance(a, dict)}
+    refreshed: list[dict[str, Any]] = []
+    for old in items:
+        if not isinstance(old, dict):
+            continue
+        item = dict(old)
+        app = app_map.get(str(item.get("id") or ""))
+        if app is not None:
+            item["policy"] = str(app.get("policy") or item.get("policy") or "check-only")
+            staging = inspect_local_staging(app)
+            item["stagedVersion"] = staging["stagedVersion"]
+            item["backups"] = staging["backups"]
+            item["canApplyStaged"] = staging["hasStaged"]
+            item["canRollback"] = bool(staging["backups"])
+            if item.get("group") in ("user-app", "rpm-app"):
+                cur = detect_installed_version(app)
+                if cur:
+                    item["currentVersion"] = cur
+            if item["policy"] == "pin":
+                item["status"] = "pinned"
+                item["canUpgrade"] = False
+                item["detail"] = "已固定，跳过检查"
+            elif item["canApplyStaged"] and item["stagedVersion"]:
+                item["status"] = "staged"
+                item["detail"] = f"已暂存 {item['stagedVersion']}，下次启动生效"
+            elif item.get("status") == "staged" and not item["canApplyStaged"]:
+                # Staged update was just applied or removed; re-evaluate version status
+                lat = str(item.get("latestVersion") or "")
+                cur = str(item.get("currentVersion") or "")
+                if cur and lat and compare_versions(lat, cur) > 0:
+                    item["status"] = "update-available"
+                    item["canUpgrade"] = bool(item.get("downloadUrl"))
+                    item["detail"] = f"发现新版本 {lat}"
+                else:
+                    item["status"] = "up-to-date"
+                    item["canUpgrade"] = False
+                    item["detail"] = "已是最新"
+        refreshed.append(item)
+    return refreshed
+
+
+def _refresh_cached_status(config: dict[str, Any]) -> None:
+    status_path = get_status_path()
+    cached = _read_json(status_path, default=None)
+    if not isinstance(cached, dict) or not isinstance(cached.get("items"), list):
+        return
+    refreshed = _refresh_items_from_disk(cached["items"], config)
+    payload = _build_status_payload(
+        refreshed, checked_at=str(cached.get("checkedAt") or "")
+    )
+    _atomic_write_json(status_path, payload)
+
+
+# ---------------------------------------------------------------------------
+# Notifications & Failure Counter
+# ---------------------------------------------------------------------------
+
+
+def _send_notification(summary: str, body: str) -> None:
+    if not shutil.which("notify-send"):
+        return
+    try:
+        subprocess.run(
+            ["notify-send", "--urgency=normal", "--app-name=Clarity Shell", summary, body],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def _update_fail_counter(failed_count: int) -> int:
+    path = get_fail_count_path()
+    if failed_count <= 0:
+        _atomic_write_text(path, "0\n")
+        return 0
+    prev = 0
+    if path.is_file():
+        try:
+            prev = int(path.read_text(encoding="utf-8").strip() or "0")
+        except (OSError, ValueError):
+            prev = 0
+    cur = prev + 1
+    _atomic_write_text(path, f"{cur}\n")
+    return cur
+
+
+def _handle_notifications(items: list[dict[str, Any]], failed_count: int) -> None:
+    # 1. Failure notification throttle: 3, 10, 17, ...
+    fail_count = _update_fail_counter(failed_count)
+    if fail_count == 3 or (fail_count > 3 and (fail_count - 3) % 7 == 0):
+        _send_notification(
+            "应用更新检查连续失败",
+            f"已连续 {fail_count} 次检查失败（本次 {failed_count} 项异常），请打开设置 → 软件更新查看。",
+        )
+
+    # 2. Update discovery notification dedupe
+    fp = sorted(
+        [str(i.get("id") or ""), str(i.get("latestVersion") or i.get("currentVersion") or "")]
+        for i in items
+        if i.get("status") in PENDING_STATUSES
+    )
+    notified_path = get_notified_path()
+    prev_data = _read_json(notified_path, default={})
+    prev_fp = prev_data.get("fingerprint", []) if isinstance(prev_data, dict) else []
+    prev_set = {tuple(x) for x in prev_fp if isinstance(x, list) and len(x) == 2}
+    cur_set = {tuple(x) for x in fp}
+    new_updates = cur_set - prev_set
+    if new_updates:
+        names = [
+            str(i.get("name") or i.get("id"))
+            for i in items
+            if (
+                str(i.get("id") or ""),
+                str(i.get("latestVersion") or i.get("currentVersion") or ""),
+            )
+            in new_updates
+        ]
+        summary = f"发现 {len(new_updates)} 项新更新"
+        body = "、".join(names[:4])
+        if len(names) > 4:
+            body += f" 等 {len(names)} 项"
+        _send_notification(summary, body)
+
+    _atomic_write_json(
+        notified_path,
+        {"updatedAt": _utc_now_iso(), "fingerprint": fp},
+    )
+
+
+# ---------------------------------------------------------------------------
+# Staging / Upgrade / Apply / Rollback Actions
+# ---------------------------------------------------------------------------
+
+
+def _stage_user_app_from_archive(
+    app: dict[str, Any], archive_path: Path, new_version: str
+) -> dict[str, Any]:
+    slug = str(app.get("slug") or app.get("id") or "").strip()
+    if not slug:
+        return {"ok": False, "error": "Missing slug for user-app"}
+    cmd = [
+        "stage-archive",
+        "--slug",
+        slug,
+        "--archive",
+        str(archive_path),
+    ]
+    if new_version:
+        cmd.extend(["--new-version", new_version])
+    rc, out, err = _run_desktop_helper(cmd, timeout=300.0)
+    try:
+        data = json.loads(out) if out.strip() else {}
+    except ValueError:
+        data = {}
+    if rc == 0 and data.get("ok"):
+        return data
+    return {
+        "ok": False,
+        "error": str(data.get("error") or err.strip() or f"stage-archive failed (exit {rc})"),
+    }
+
+
+def _auto_stage_item(
+    app: dict[str, Any], item: dict[str, Any], config: dict[str, Any]
+) -> dict[str, Any]:
+    """Download & stage ONLY user-app entries with policy == 'auto-stage'."""
+    if app.get("group") != "user-app" or app.get("policy") != "auto-stage":
+        return item
+    if item.get("status") != "update-available":
+        return item
+    dl_url = str(item.get("downloadUrl") or "").strip()
+    if not dl_url:
+        return item
+
+    max_bytes = int(config.get("max_download_bytes") or DEFAULT_MAX_DOWNLOAD_BYTES)
+    tmp_archive: Path | None = None
+    try:
+        if item.get("adapter") == "local-downloads":
+            archive_path = Path(dl_url)
+            if not archive_path.is_file():
+                raise FileNotFoundError(f"Archive not found: {archive_path}")
+        else:
+            tmp_archive, _ = download_verified(
+                dl_url,
+                expected_sha256=str(item.get("sha256") or ""),
+                max_bytes=max_bytes,
+            )
+            archive_path = tmp_archive
+        res = _stage_user_app_from_archive(
+            app, archive_path, str(item.get("latestVersion") or "")
+        )
+        if res.get("ok"):
+            staging = inspect_local_staging(app)
+            item["status"] = "staged"
+            item["stagedVersion"] = staging["stagedVersion"] or item["latestVersion"]
+            item["canApplyStaged"] = True
+            item["detail"] = f"已暂存 {item['stagedVersion']}，下次启动生效"
+        else:
+            item["error"] = str(res.get("error") or "staging failed")
+            item["detail"] = f"暂存失败：{item['error']}"
+    except Exception as exc:
+        item["error"] = str(exc)
+        item["detail"] = f"自动暂存失败：{exc}"
+    finally:
+        if tmp_archive is not None and tmp_archive.exists():
+            try:
+                tmp_archive.unlink()
+            except OSError:
+                pass
+    return item
+
+
+def _call_apply_staged(slug: str) -> tuple[int, dict[str, Any]]:
+    rc, out, err = _run_desktop_helper(["apply-staged", "--slug", slug], timeout=60.0)
+    try:
+        data = json.loads(out) if out.strip() else {}
+    except ValueError:
+        data = {}
+    if not data:
+        data = {
+            "ok": rc == 0,
+            "slug": slug,
+            "error": err.strip() or f"apply-staged exited {rc}",
+        }
+        if rc == 2:
+            data["busy"] = True
+    return rc, data
+
+
+def _upgrade_one_app(
+    app: dict[str, Any],
+    config: dict[str, Any],
+    cached_item: dict[str, Any] | None,
+    assume_yes: bool,
+) -> dict[str, Any]:
+    app_id = str(app.get("id") or "")
+    group = str(app.get("group") or "")
+    adapter = str(app.get("adapter") or "")
+    old_ver = detect_installed_version(app)
+    max_bytes = int(config.get("max_download_bytes") or DEFAULT_MAX_DOWNLOAD_BYTES)
+
+    # User-app tarball upgrade (stage + apply or remain staged if running)
+    if group == "user-app":
+        slug = str(app.get("slug") or app_id)
+        item = cached_item if cached_item else check_one_app(app, config)
+        staging = inspect_local_staging(app)
+        lat_ver = str(item.get("latestVersion") or "")
+        if staging["hasStaged"] and (
+            not lat_ver
+            or staging["stagedVersion"] == "pending"
+            or compare_versions(staging["stagedVersion"], lat_ver) >= 0
+        ):
+            rc, apply_res = _call_apply_staged(slug)
+            if rc == 0 and apply_res.get("ok"):
+                return {
+                    "id": app_id,
+                    "action": "upgraded",
+                    "oldVersion": str(apply_res.get("oldVersion") or old_ver),
+                    "newVersion": str(apply_res.get("newVersion") or staging["stagedVersion"]),
+                    "ok": True,
+                    "detail": f"已应用暂存更新 {staging['stagedVersion']}",
+                }
+            if rc == 2 or apply_res.get("busy"):
+                return {
+                    "id": app_id,
+                    "action": "staged",
+                    "oldVersion": old_ver,
+                    "newVersion": staging["stagedVersion"],
+                    "ok": True,
+                    "detail": f"已暂存 {staging['stagedVersion']}（应用正在运行）",
+                }
+            return {
+                "id": app_id,
+                "action": "error",
+                "oldVersion": old_ver,
+                "newVersion": staging["stagedVersion"],
+                "ok": False,
+                "detail": str(apply_res.get("error") or "应用暂存更新失败"),
+            }
+
+        # Re-check if cached item has no downloadUrl or is stale
+        if not item.get("downloadUrl"):
+            item = check_one_app(app, config)
+        if item.get("status") == "error":
+            return {
+                "id": app_id,
+                "action": "error",
+                "oldVersion": old_ver,
+                "newVersion": "",
+                "ok": False,
+                "detail": str(item.get("error") or "检查更新失败"),
+            }
+        if item.get("status") == "up-to-date":
+            return {
+                "id": app_id,
+                "action": "up-to-date",
+                "oldVersion": old_ver,
+                "newVersion": str(item.get("latestVersion") or old_ver),
+                "ok": True,
+                "detail": "已是最新",
+            }
+        dl_url = str(item.get("downloadUrl") or "").strip()
+        if not dl_url:
+            return {
+                "id": app_id,
+                "action": "error",
+                "oldVersion": old_ver,
+                "newVersion": str(item.get("latestVersion") or ""),
+                "ok": False,
+                "detail": "缺少下载地址",
+            }
+        tmp_archive: Path | None = None
+        try:
+            if adapter == "local-downloads":
+                archive_path = Path(dl_url)
+            else:
+                tmp_archive, _ = download_verified(
+                    dl_url,
+                    expected_sha256=str(item.get("sha256") or ""),
+                    max_bytes=max_bytes,
+                )
+                archive_path = tmp_archive
+            new_ver = str(item.get("latestVersion") or "")
+            stage_res = _stage_user_app_from_archive(app, archive_path, new_ver)
+            if not stage_res.get("ok"):
+                return {
+                    "id": app_id,
+                    "action": "error",
+                    "oldVersion": old_ver,
+                    "newVersion": new_ver,
+                    "ok": False,
+                    "detail": str(stage_res.get("error") or "暂存失败"),
+                }
+        except Exception as exc:
+            return {
+                "id": app_id,
+                "action": "error",
+                "oldVersion": old_ver,
+                "newVersion": str(item.get("latestVersion") or ""),
+                "ok": False,
+                "detail": f"下载或校验失败：{exc}",
+            }
+        finally:
+            if tmp_archive is not None and tmp_archive.exists():
+                try:
+                    tmp_archive.unlink()
+                except OSError:
+                    pass
+
+        rc, apply_res = _call_apply_staged(slug)
+        if rc == 0 and apply_res.get("ok"):
+            return {
+                "id": app_id,
+                "action": "upgraded",
+                "oldVersion": str(apply_res.get("oldVersion") or old_ver),
+                "newVersion": str(apply_res.get("newVersion") or new_ver),
+                "ok": True,
+                "detail": f"已更新至 {new_ver}",
+            }
+        if rc == 2 or apply_res.get("busy"):
+            return {
+                "id": app_id,
+                "action": "staged",
+                "oldVersion": old_ver,
+                "newVersion": new_ver,
+                "ok": True,
+                "detail": f"已暂存 {new_ver}（应用正在运行）",
+            }
+        return {
+            "id": app_id,
+            "action": "staged",
+            "oldVersion": old_ver,
+            "newVersion": new_ver,
+            "ok": True,
+            "detail": f"已暂存 {new_ver}（未能立即应用：{apply_res.get('error', '')}）",
+        }
+
+    # RPM app upgrade via pkexec
+    if group == "rpm-app":
+        item = cached_item if (cached_item and cached_item.get("downloadUrl")) else check_one_app(app, config)
+        if item.get("status") == "up-to-date":
+            return {
+                "id": app_id,
+                "action": "up-to-date",
+                "oldVersion": old_ver,
+                "newVersion": str(item.get("latestVersion") or old_ver),
+                "ok": True,
+                "detail": "已是最新",
+            }
+        dl_url = str(item.get("downloadUrl") or "").strip()
+        if not dl_url:
+            return {
+                "id": app_id,
+                "action": "error",
+                "oldVersion": old_ver,
+                "newVersion": str(item.get("latestVersion") or ""),
+                "ok": False,
+                "detail": str(item.get("error") or "未找到匹配的 RPM 下载地址"),
+            }
+        tmp_rpm: Path | None = None
+        try:
+            tmp_rpm, _ = download_verified(
+                dl_url,
+                expected_sha256=str(item.get("sha256") or ""),
+                max_bytes=max_bytes,
+                suffix=".rpm",
+            )
+            mgr = _detect_system_pkg_manager()
+            if mgr in ("dnf5", "dnf"):
+                cmd = ["pkexec", mgr, "upgrade", "-y", str(tmp_rpm)]
+            elif mgr == "pacman":
+                cmd = ["pkexec", "pacman", "-U", "--noconfirm", str(tmp_rpm)]
+            else:
+                raise RuntimeError("未检测到支持的系统包管理器")
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600, check=False)
+            new_ver = detect_installed_version(app) or str(item.get("latestVersion") or "")
+            if proc.returncode == 0:
+                return {
+                    "id": app_id,
+                    "action": "upgraded",
+                    "oldVersion": old_ver,
+                    "newVersion": new_ver,
+                    "ok": True,
+                    "detail": f"已更新至 {new_ver}",
+                }
+            err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+            return {
+                "id": app_id,
+                "action": "error",
+                "oldVersion": old_ver,
+                "newVersion": str(item.get("latestVersion") or ""),
+                "ok": False,
+                "detail": err.splitlines()[-1][:240],
+            }
+        except Exception as exc:
+            return {
+                "id": app_id,
+                "action": "error",
+                "oldVersion": old_ver,
+                "newVersion": str(item.get("latestVersion") or ""),
+                "ok": False,
+                "detail": str(exc),
+            }
+        finally:
+            if tmp_rpm is not None and tmp_rpm.exists():
+                try:
+                    tmp_rpm.unlink()
+                except OSError:
+                    pass
+
+    # System package upgrade
+    if adapter == "system-pkg":
+        mgr = _detect_system_pkg_manager()
+        if mgr in ("dnf5", "dnf"):
+            cmd = ["pkexec", mgr, "upgrade", "-y"]
+        elif mgr in ("checkupdates", "pacman"):
+            cmd = ["pkexec", "pacman", "-Syu", "--noconfirm"]
+        else:
+            return {
+                "id": app_id,
+                "action": "error",
+                "oldVersion": "",
+                "newVersion": "",
+                "ok": False,
+                "detail": "未检测到支持的系统包管理器",
+            }
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1200, check=False)
+        if proc.returncode == 0:
+            return {
+                "id": app_id,
+                "action": "upgraded",
+                "oldVersion": "",
+                "newVersion": "",
+                "ok": True,
+                "detail": "系统软件包已完成更新",
+            }
+        err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+        return {
+            "id": app_id,
+            "action": "error",
+            "oldVersion": "",
+            "newVersion": "",
+            "ok": False,
+            "detail": err.splitlines()[-1][:240],
+        }
+
+    # Flatpak upgrade
+    if adapter == "flatpak":
+        if not shutil.which("flatpak"):
+            return {
+                "id": app_id,
+                "action": "error",
+                "oldVersion": "",
+                "newVersion": "",
+                "ok": False,
+                "detail": "未安装 Flatpak",
+            }
+        proc = subprocess.run(
+            ["flatpak", "update", "-y"],
+            capture_output=True,
+            text=True,
+            timeout=900,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return {
+                "id": app_id,
+                "action": "upgraded",
+                "oldVersion": "",
+                "newVersion": "",
+                "ok": True,
+                "detail": "Flatpak 应用已完成更新",
+            }
+        err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+        return {
+            "id": app_id,
+            "action": "error",
+            "oldVersion": "",
+            "newVersion": "",
+            "ok": False,
+            "detail": err.splitlines()[-1][:240],
+        }
+
+    # Clarity Shell git update
+    if adapter == "clarity-git":
+        repo_str = detect_clarity_repo(config)
+        installer = Path(repo_str) / "install.sh" if repo_str else None
+        if not installer or not installer.is_file():
+            return {
+                "id": app_id,
+                "action": "error",
+                "oldVersion": "",
+                "newVersion": "",
+                "ok": False,
+                "detail": "未找到 Clarity Shell install.sh",
+            }
+        if not assume_yes:
+            if not sys.stdin.isatty():
+                return {
+                    "id": app_id,
+                    "action": "error",
+                    "oldVersion": "",
+                    "newVersion": "",
+                    "ok": False,
+                    "detail": "需要 --yes 参数确认执行 Clarity Shell 更新",
+                }
+            sys.stdout.write("确认运行 install.sh --update 更新 Clarity Shell？[y/N] ")
+            sys.stdout.flush()
+            ans = sys.stdin.readline().strip().lower()
+            if ans not in ("y", "yes"):
+                return {
+                    "id": app_id,
+                    "action": "cancelled",
+                    "oldVersion": "",
+                    "newVersion": "",
+                    "ok": True,
+                    "detail": "用户取消更新",
+                }
+        proc = subprocess.run(
+            [str(installer), "--update"],
+            capture_output=True,
+            text=True,
+            timeout=900,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return {
+                "id": app_id,
+                "action": "upgraded",
+                "oldVersion": "",
+                "newVersion": "",
+                "ok": True,
+                "detail": "Clarity Shell 已更新",
+            }
+        err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+        return {
+            "id": app_id,
+            "action": "error",
+            "oldVersion": "",
+            "newVersion": "",
+            "ok": False,
+            "detail": err.splitlines()[-1][:240],
+        }
+
+    return {
+        "id": app_id,
+        "action": "error",
+        "oldVersion": old_ver,
+        "newVersion": "",
+        "ok": False,
+        "detail": f"不支持的更新类型：{adapter}",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Subcommand Handlers
+# ---------------------------------------------------------------------------
+
+
+def cmd_init_config(args: argparse.Namespace) -> None:
+    cfg_path = get_config_path()
+    existing = _read_json(cfg_path, default=None)
+    detected = build_default_config(existing if isinstance(existing, dict) else None)
+    if isinstance(existing, dict) and isinstance(existing.get("apps"), list):
+        # Always preserve user policies/entries when file already exists or --merge is passed
+        cfg = merge_configs(existing, detected) if (args.merge or cfg_path.is_file()) else detected
+    else:
+        cfg = detected
+    save_config(cfg)
+    _jprint({"ok": True, "path": str(cfg_path), "config": cfg})
+
+
+def cmd_config(_args: argparse.Namespace) -> None:
+    cfg_path = get_config_path()
+    cfg = load_config()
+    _jprint({"ok": True, "path": str(cfg_path), "config": cfg})
+
+
+def cmd_set_policy(args: argparse.Namespace) -> None:
+    policy = args.policy.strip()
+    if policy not in VALID_POLICIES:
+        _jprint(
+            {
+                "ok": False,
+                "error": f"Invalid policy {policy!r}; expected one of {VALID_POLICIES}",
+            },
+            2,
+        )
+    cfg = load_config()
+    found = False
+    for app in cfg.get("apps") or []:
+        if isinstance(app, dict) and str(app.get("id")) == args.id:
+            app["policy"] = policy
+            found = True
+            break
+    if not found:
+        _jprint({"ok": False, "error": f"Unknown app id: {args.id}"}, 1)
+    save_config(cfg)
+    _refresh_cached_status(cfg)
+    _jprint({"ok": True, "id": args.id, "policy": policy})
+
+
+def cmd_status(_args: argparse.Namespace) -> None:
+    cfg = load_config()
+    cached = _read_json(get_status_path(), default=None)
+    if isinstance(cached, dict) and isinstance(cached.get("items"), list):
+        items = _refresh_items_from_disk(cached["items"], cfg)
+        checked_at = str(cached.get("checkedAt") or "")
+    else:
+        items = []
+        for app in cfg.get("apps") or []:
+            if not isinstance(app, dict):
+                continue
+            item = _base_item(app)
+            if item["policy"] == "pin":
+                item["status"] = "pinned"
+                item["detail"] = "已固定，跳过检查"
+            elif item["canApplyStaged"] and item["stagedVersion"]:
+                item["status"] = "staged"
+                item["detail"] = f"已暂存 {item['stagedVersion']}，下次启动生效"
+            else:
+                item["status"] = "up-to-date"
+                item["detail"] = "尚未检查更新"
+            items.append(item)
+        checked_at = ""
+    payload = _build_status_payload(items, checked_at=checked_at)
+    _jprint(payload)
+
+
+def cmd_check(args: argparse.Namespace) -> None:
+    cfg = load_config()
+    apps = [a for a in (cfg.get("apps") or []) if isinstance(a, dict)]
+    only_id = (args.only or "").strip()
+
+    if only_id:
+        targets = [a for a in apps if str(a.get("id")) == only_id]
+        if not targets:
+            _jprint({"ok": False, "error": f"Unknown app id: {only_id}"}, 1)
+    else:
+        targets = apps
+
+    new_results: dict[str, dict[str, Any]] = {}
+    for app in targets:
+        item = check_one_app(app, cfg)
+        if args.auto_stage:
+            item = _auto_stage_item(app, item, cfg)
+        new_results[str(app.get("id"))] = item
+
+    if only_id:
+        cached = _read_json(get_status_path(), default=None)
+        merged_items: list[dict[str, Any]] = []
+        existing_map: dict[str, dict[str, Any]] = {}
+        if isinstance(cached, dict) and isinstance(cached.get("items"), list):
+            for it in cached["items"]:
+                if isinstance(it, dict) and it.get("id"):
+                    existing_map[str(it["id"])] = it
+        for app in apps:
+            aid = str(app.get("id"))
+            if aid in new_results:
+                merged_items.append(new_results[aid])
+            elif aid in existing_map:
+                merged_items.append(existing_map[aid])
+            else:
+                merged_items.append(_base_item(app))
+        items = _refresh_items_from_disk(merged_items, cfg)
+    else:
+        items = [new_results[str(a.get("id"))] for a in apps if str(a.get("id")) in new_results]
+
+    payload = _build_status_payload(items)
+    _atomic_write_json(get_status_path(), payload)
+
+    if not only_id:
+        _handle_notifications(items, payload["failedCount"])
+
+    exit_code = 0 if (args.quiet or True) else 0
+    _jprint(payload, exit_code)
+
+
+def cmd_upgrade(args: argparse.Namespace) -> None:
+    cfg = load_config()
+    apps = [a for a in (cfg.get("apps") or []) if isinstance(a, dict)]
+    cached = _read_json(get_status_path(), default={})
+    cached_map = {
+        str(it.get("id")): it
+        for it in (cached.get("items") or [])
+        if isinstance(it, dict)
+    }
+
+    if args.all:
+        targets = [
+            a
+            for a in apps
+            if str(a.get("policy") or "check-only") != "pin"
+            and cached_map.get(str(a.get("id")), {}).get("status")
+            in ("update-available", "staged", None)
+        ]
+        if not cached_map:
+            targets = [a for a in apps if str(a.get("policy") or "check-only") != "pin"]
+    else:
+        if not args.target:
+            _jprint({"ok": False, "error": "Specify an app id or --all"}, 2)
+        targets = [a for a in apps if str(a.get("id")) == args.target]
+        if not targets:
+            _jprint({"ok": False, "error": f"Unknown app id: {args.target}"}, 1)
+
+    results: list[dict[str, Any]] = []
+    all_ok = True
+    for app in targets:
+        aid = str(app.get("id"))
+        if str(app.get("policy") or "check-only") == "pin" and not args.all:
+            results.append(
+                {
+                    "id": aid,
+                    "action": "pinned",
+                    "oldVersion": detect_installed_version(app),
+                    "newVersion": "",
+                    "ok": False,
+                    "detail": "应用已固定（pin），请先调整更新策略",
+                }
+            )
+            all_ok = False
+            continue
+        res = _upgrade_one_app(app, cfg, cached_map.get(aid), bool(args.yes))
+        results.append(res)
+        if not res.get("ok"):
+            all_ok = False
+
+    _refresh_cached_status(cfg)
+    _jprint({"ok": all_ok, "results": results}, 0 if all_ok else 1)
+
+
+def cmd_apply_staged(args: argparse.Namespace) -> None:
+    cfg = load_config()
+    apps = [a for a in (cfg.get("apps") or []) if isinstance(a, dict)]
+    if args.all:
+        results: list[dict[str, Any]] = []
+        any_error = False
+        for app in apps:
+            if app.get("group") != "user-app":
+                continue
+            staging = inspect_local_staging(app)
+            if not staging["hasStaged"]:
+                continue
+            slug = str(app.get("slug") or app.get("id") or "")
+            rc, res = _call_apply_staged(slug)
+            if rc not in (0, 2):
+                any_error = True
+            results.append(res)
+        _refresh_cached_status(cfg)
+        _jprint({"ok": not any_error, "results": results}, 0)
+
+    slug = (args.target or "").strip()
+    if not slug:
+        _jprint({"ok": False, "error": "Specify a slug or --all"}, 2)
+    # Map id -> slug if user passed config id
+    for app in apps:
+        if str(app.get("id")) == slug and app.get("slug"):
+            slug = str(app["slug"])
+            break
+    rc, res = _call_apply_staged(slug)
+    if rc == 0 and res.get("ok"):
+        _refresh_cached_status(cfg)
+        _jprint(res, 0)
+    if rc == 2 or res.get("busy"):
+        res.setdefault("ok", False)
+        res.setdefault("busy", True)
+        _jprint(res, 2)
+    res.setdefault("ok", False)
+    _jprint(res, 1)
+
+
+def cmd_rollback(args: argparse.Namespace) -> None:
+    cfg = load_config()
+    app_id = args.id.strip()
+    slug = app_id
+    for app in cfg.get("apps") or []:
+        if isinstance(app, dict) and str(app.get("id")) == app_id and app.get("slug"):
+            slug = str(app["slug"])
+            break
+
+    rc, out, err = _run_desktop_helper(["rollback", "--slug", slug], timeout=60.0)
+    try:
+        data = json.loads(out) if out.strip() else {}
+    except ValueError:
+        data = {}
+
+    if rc == 0 and data.get("ok"):
+        _refresh_cached_status(cfg)
+        payload = {
+            "ok": True,
+            "id": app_id,
+            "restoredFrom": str(data.get("restoredFrom") or ""),
+            "version": str(data.get("version") or ""),
+        }
+        _jprint(payload, 0)
+    if rc == 2 or data.get("busy"):
+        _jprint(
+            {
+                "ok": False,
+                "busy": True,
+                "id": app_id,
+                "error": str(data.get("error") or err.strip() or "Application is currently running"),
+            },
+            2,
+        )
+    _jprint(
+        {
+            "ok": False,
+            "id": app_id,
+            "error": str(data.get("error") or err.strip() or f"rollback failed (exit {rc})"),
+        },
+        1,
+    )
+
+
+# ---------------------------------------------------------------------------
+# CLI Entry Point
+# ---------------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="clarity-updater",
+        description="Clarity Shell unified app update engine",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_check = sub.add_parser("check", help="Check configured sources for updates")
+    p_check.add_argument("--json", action="store_true", help="Emit JSON (always enabled)")
+    p_check.add_argument("--quiet", action="store_true", help="Exit 0 even on transient upstream errors")
+    p_check.add_argument("--auto-stage", action="store_true", help="Auto-stage user-app entries with policy=auto-stage")
+    p_check.add_argument("--only", default="", help="Check only the given app id")
+    p_check.set_defaults(func=cmd_check)
+
+    p_status = sub.add_parser("status", help="Read cached status refreshed with live disk state")
+    p_status.set_defaults(func=cmd_status)
+
+    p_upgrade = sub.add_parser("upgrade", help="Download/stage/apply updates")
+    p_upgrade.add_argument("target", nargs="?", default="", help="App id to upgrade")
+    p_upgrade.add_argument("--all", action="store_true", help="Upgrade all pending non-pinned apps")
+    p_upgrade.add_argument("--yes", action="store_true", help="Assume yes for prompts")
+    p_upgrade.set_defaults(func=cmd_upgrade)
+
+    p_apply = sub.add_parser("apply-staged", help="Apply staged user-app update(s)")
+    p_apply.add_argument("target", nargs="?", default="", help="App slug or id")
+    p_apply.add_argument("--all", action="store_true", help="Apply all staged updates")
+    p_apply.set_defaults(func=cmd_apply_staged)
+
+    p_rollback = sub.add_parser("rollback", help="Roll back a managed user-app to its newest backup")
+    p_rollback.add_argument("id", help="App id or slug")
+    p_rollback.set_defaults(func=cmd_rollback)
+
+    p_policy = sub.add_parser("set-policy", help="Set update policy for an app")
+    p_policy.add_argument("id", help="App id")
+    p_policy.add_argument("policy", choices=VALID_POLICIES, help="New policy")
+    p_policy.set_defaults(func=cmd_set_policy)
+
+    p_init = sub.add_parser("init-config", help="Generate or merge default updates.json")
+    p_init.add_argument("--merge", action="store_true", help="Preserve existing entries and merge newly detected ones")
+    p_init.set_defaults(func=cmd_init_config)
+
+    p_cfg = sub.add_parser("config", help="Print resolved updates.json configuration")
+    p_cfg.set_defaults(func=cmd_config)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        args.func(args)
+    except SystemExit:
+        raise
+    except Exception as exc:
+        _jprint({"ok": False, "error": str(exc)}, 1)
+
+
+if __name__ == "__main__":
+    main()

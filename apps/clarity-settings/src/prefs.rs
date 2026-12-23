@@ -45,6 +45,10 @@ pub fn network_app_path() -> PathBuf {
     local_bin("clarity-network")
 }
 
+pub fn clarity_updater_path() -> PathBuf {
+    local_bin("clarity-updater")
+}
+
 fn read_settings_result_at(path: &Path) -> Result<Value, String> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
@@ -249,6 +253,16 @@ pub fn run_keybinds_json(args: &[String], timeout_ms: u64) -> Value {
         &keybinds_helper_path(),
         "clarity-keybinds-helper",
         "未找到 clarity-keybinds-helper（请重新运行 install.sh）",
+        args,
+        timeout_ms,
+    )
+}
+
+pub fn run_updater_json(args: &[String], timeout_ms: u64) -> Value {
+    invoke_helper(
+        &clarity_updater_path(),
+        "clarity-updater",
+        "未找到 clarity-updater（请重新运行 install.sh）",
         args,
         timeout_ms,
     )

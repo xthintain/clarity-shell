@@ -26,6 +26,7 @@ import sys
 import tarfile
 import tempfile
 import zlib
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -1758,7 +1759,263 @@ def find_conflicts(
     return conflicts
 
 
+def _has_ctrl_chars(value: str) -> bool:
+    return any(c in value for c in ("\r", "\n", "\0"))
+
+
+def _is_valid_slug(slug: str) -> bool:
+    return bool(slug) and slug not in (".", "..") and bool(re.fullmatch(r"[A-Za-z0-9._-]+", slug))
+
+
+def _is_managed_root_safe(root_p: Path) -> bool:
+    """Verify root_p resolves strictly inside $HOME with at least 2 relative parts."""
+    try:
+        home = Path.home().resolve()
+        resolved = root_p.resolve()
+        rel = resolved.relative_to(home)
+        return len(rel.parts) >= 2
+    except (ValueError, OSError):
+        return False
+
+
+def _is_app_running(installed_root: Path, installed_binary: Path | None) -> bool:
+    """Check /proc/*/exe to see if any live process runs from installed_root or installed_binary."""
+    try:
+        root_res = installed_root.resolve()
+    except OSError:
+        return False
+    bin_res: Path | None = None
+    if installed_binary is not None:
+        try:
+            bin_res = installed_binary.resolve()
+        except OSError:
+            bin_res = None
+
+    proc_dir = Path("/proc")
+    if not proc_dir.is_dir():
+        return False
+    try:
+        entries = list(os.scandir(proc_dir))
+    except OSError:
+        return False
+
+    for de in entries:
+        if not de.name.isdigit():
+            continue
+        exe_link = f"/proc/{de.name}/exe"
+        try:
+            raw_target = os.readlink(exe_link)
+        except OSError:
+            continue
+        if raw_target.endswith(" (deleted)"):
+            raw_target = raw_target[:-10]
+        try:
+            exe_path = Path(os.path.realpath(raw_target))
+        except OSError:
+            continue
+        if bin_res is not None and exe_path == bin_res:
+            return True
+        if exe_path == root_res or root_res in exe_path.parents:
+            return True
+    return False
+
+
+def _update_desktop_keys(desktop_path: Path, updates: dict[str, str]) -> None:
+    """Atomically update or insert keys strictly inside the [Desktop Entry] section."""
+    for k, v in updates.items():
+        if not k or _has_ctrl_chars(k) or "=" in k or "[" in k or "]" in k:
+            raise ValueError(f"非法的 .desktop 键名：{k!r}")
+        if _has_ctrl_chars(v):
+            raise ValueError(f"非法的 .desktop 键值（包含控制字符）：{k}")
+
+    raw_text = desktop_path.read_text(encoding="utf-8", errors="replace")
+    orig_lines = raw_text.splitlines()
+    out_lines: list[str] = []
+
+    in_entry = False
+    saw_entry = False
+    entry_end_idx: int | None = None
+    seen_keys: set[str] = set()
+
+    for line in orig_lines:
+        s = line.strip()
+        if s.startswith("[") and s.endswith("]"):
+            if in_entry:
+                entry_end_idx = len(out_lines)
+            in_entry = (s == "[Desktop Entry]")
+            if in_entry:
+                saw_entry = True
+            out_lines.append(line)
+            continue
+
+        if in_entry and s and not s.startswith("#") and "=" in s:
+            key = s.split("=", 1)[0].strip()
+            if key in updates:
+                if key in seen_keys:
+                    continue
+                out_lines.append(f"{key}={updates[key]}")
+                seen_keys.add(key)
+                continue
+
+        out_lines.append(line)
+
+    if not saw_entry:
+        raise ValueError("缺少 [Desktop Entry] 节")
+
+    missing = [(k, v) for k, v in updates.items() if k not in seen_keys]
+    if missing:
+        insert_block = [f"{k}={v}" for k, v in missing]
+        if entry_end_idx is not None:
+            pos = entry_end_idx
+            while pos > 0 and out_lines[pos - 1].strip() == "":
+                pos -= 1
+            out_lines[pos:pos] = insert_block
+        else:
+            out_lines.extend(insert_block)
+
+    content = "\n".join(out_lines) + "\n"
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{desktop_path.name}.",
+        dir=str(desktop_path.parent),
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, desktop_path)
+    except Exception:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    content = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.",
+        dir=str(path.parent),
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _list_backups(root_p: Path) -> list[Path]:
+    parent = root_p.parent
+    if not parent.is_dir():
+        return []
+    prefix = f"{root_p.name}.bak-"
+    items: list[tuple[int, str, Path]] = []
+    try:
+        for child in parent.iterdir():
+            if not child.name.startswith(prefix) or child.is_symlink():
+                continue
+            try:
+                st = child.lstat()
+            except OSError:
+                continue
+            if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
+                continue
+            items.append((st.st_mtime_ns, child.name, child))
+    except OSError:
+        return []
+    items.sort(key=lambda t: (t[0], t[1]), reverse=True)
+    return [t[2] for t in items]
+
+
+def _inspect_staging_state(installed_root: str) -> tuple[bool, str, list[str]]:
+    if not installed_root:
+        return (False, "", [])
+    try:
+        root_p = Path(installed_root)
+        staged_p = Path(f"{installed_root}.staged")
+        meta_p = Path(f"{installed_root}.staged.meta.json")
+        has_staged = staged_p.exists()
+        staged_version = ""
+        if has_staged and meta_p.is_file():
+            try:
+                meta = json.loads(meta_p.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(meta, dict):
+                    staged_version = str(meta.get("newVersion") or "").strip()
+            except (OSError, json.JSONDecodeError):
+                pass
+        backups = [str(p) for p in _list_backups(root_p)]
+        return (has_staged, staged_version, backups)
+    except OSError:
+        return (False, "", [])
+
+
+def _read_managed_desktop(slug: str) -> tuple[Path, dict[str, str], Path, Path | None]:
+    if not _is_valid_slug(slug):
+        jprint({"ok": False, "error": f"非法的 slug：{slug!r}"}, 1)
+    apps_resolved = APPS_DIR.resolve()
+    desktop_path = (APPS_DIR / f"clarity-app-{slug}.desktop").resolve()
+    try:
+        desktop_path.relative_to(apps_resolved)
+    except ValueError:
+        jprint({"ok": False, "error": "拒绝访问应用目录以外的 .desktop 文件"}, 1)
+    if not desktop_path.is_file():
+        jprint({"ok": False, "error": f"找不到受管应用：{slug}"}, 1)
+    meta = parse_desktop_file(desktop_path)
+    if meta.get("X-Clarity-Managed", "").lower() != "true":
+        jprint({"ok": False, "error": f"该应用不是由 Clarity 托管的：{slug}"}, 1)
+    root_str = meta.get("X-Clarity-Installed-Root", "").strip()
+    if not root_str:
+        jprint({"ok": False, "error": f"应用缺少 X-Clarity-Installed-Root：{slug}"}, 1)
+    root_p = Path(os.path.expanduser(root_str))
+    if not _is_managed_root_safe(root_p):
+        jprint({"ok": False, "error": f"安装目录超出安全范围（必须在 $HOME 下至少两级）：{root_str}"}, 1)
+    root_p = root_p.resolve()
+    bin_str = meta.get("X-Clarity-Installed-Binary", meta.get("TryExec", "")).strip()
+    installed_bin = Path(os.path.expanduser(bin_str)) if bin_str else None
+    return (desktop_path, meta, root_p, installed_bin)
+
+
+def _sanitize_backup_tag(version: str) -> str:
+    clean = re.sub(r"[^A-Za-z0-9._-]+", "_", version.strip()).strip("._-")
+    return clean
+
+
+def _version_from_backup_name(root_name: str, backup_name: str) -> str:
+    prefix = f"{root_name}.bak-"
+    if not backup_name.startswith(prefix):
+        return ""
+    tag = backup_name[len(prefix) :]
+    if re.fullmatch(r"\d{14}(?:-\d+)?", tag):
+        return ""
+    tag = re.sub(r"-\d{14}(?:-\d+)?$", "", tag)
+    return tag
+
+
 def cmd_install(args: argparse.Namespace) -> None:
+    raw_app_version = args.app_version or ""
+    raw_update_kind = args.update_kind or ""
+    raw_update_source = args.update_source or ""
+    for flag_name, raw_val in (
+        ("--app-version", raw_app_version),
+        ("--update-kind", raw_update_kind),
+        ("--update-source", raw_update_source),
+    ):
+        if _has_ctrl_chars(raw_val):
+            jprint({"ok": False, "error": f"{flag_name} 包含非法控制字符"}, 1)
+    app_version = raw_app_version.strip()
+    update_kind = raw_update_kind.strip()
+    update_source = raw_update_source.strip()
+
     src = Path(os.path.expanduser(args.source)).resolve()
     if not src.is_file():
         jprint({"ok": False, "error": f"源文件不存在：{args.source}"}, 1)
@@ -1941,6 +2198,12 @@ def cmd_install(args: argparse.Namespace) -> None:
         f"X-Clarity-Installed-Icon={icon_dst_str}",
         f"X-Clarity-Source-Binary={src}",
     ])
+    if app_version:
+        lines.append(f"X-Clarity-Version={app_version}")
+    if update_kind:
+        lines.append(f"X-Clarity-Update-Kind={update_kind}")
+    if update_source:
+        lines.append(f"X-Clarity-Update-Source={update_source}")
 
     try:
         desktop_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -1966,6 +2229,9 @@ def cmd_install(args: argparse.Namespace) -> None:
             "wmClass": wm_class,
             "category": category,
             "terminal": bool(args.terminal),
+            "version": app_version,
+            "updateKind": update_kind,
+            "updateSource": update_source,
         },
     })
 
@@ -1977,6 +2243,8 @@ def cmd_list() -> None:
             meta = parse_desktop_file(p)
             if meta.get("X-Clarity-Managed", "").lower() != "true":
                 continue
+            installed_root = meta.get("X-Clarity-Installed-Root", "")
+            has_staged, staged_version, backups = _inspect_staging_state(installed_root)
             entries.append({
                 "desktopId": p.stem,
                 "desktopPath": str(p),
@@ -1985,13 +2253,341 @@ def cmd_list() -> None:
                 "comment": meta.get("Comment", ""),
                 "exec": meta.get("Exec", ""),
                 "binaryPath": meta.get("X-Clarity-Installed-Binary", meta.get("TryExec", "")),
-                "installedRoot": meta.get("X-Clarity-Installed-Root", ""),
+                "installedRoot": installed_root,
                 "iconPath": meta.get("X-Clarity-Installed-Icon", meta.get("Icon", "")),
                 "wmClass": meta.get("StartupWMClass", ""),
                 "category": meta.get("Categories", "Utility;").split(";")[0] or "Utility",
                 "terminal": meta.get("Terminal", "").lower() == "true",
+                "version": meta.get("X-Clarity-Version", ""),
+                "updateKind": meta.get("X-Clarity-Update-Kind", ""),
+                "updateSource": meta.get("X-Clarity-Update-Source", ""),
+                "hasStaged": has_staged,
+                "stagedVersion": staged_version,
+                "backups": backups,
             })
     jprint({"ok": True, "entries": entries})
+
+
+def cmd_stage_archive(args: argparse.Namespace) -> None:
+    raw_new_version = args.new_version or ""
+    if _has_ctrl_chars(raw_new_version):
+        jprint({"ok": False, "error": "--new-version 包含非法控制字符"}, 1)
+    new_version = raw_new_version.strip()
+
+    slug = (args.slug or "").strip()
+    _desktop_path, meta, installed_root, installed_bin = _read_managed_desktop(slug)
+
+    archive_path = Path(os.path.expanduser(args.archive)).resolve()
+    if not is_tar_archive(archive_path):
+        jprint({"ok": False, "error": f"不是有效的 tar 压缩包：{args.archive}"}, 1)
+
+    members = list_tar_members(archive_path)
+    if not members:
+        jprint({"ok": False, "error": f"无法读取压缩包内容：{archive_path.name}"}, 1)
+
+    parent = installed_root.parent
+    try:
+        parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        jprint({"ok": False, "error": f"无法创建父目录 {parent}：{exc}"}, 1)
+
+    staged_path = Path(f"{installed_root}.staged")
+    meta_path = Path(f"{installed_root}.staged.meta.json")
+    staging_dir = Path(tempfile.mkdtemp(prefix=f".clarity-stage-{slug}-", dir=str(parent)))
+    old_staged_trash: Path | None = None
+    try:
+        ok_ext, err_ext = extract_archive_full(archive_path, members, staging_dir)
+        if not ok_ext:
+            jprint({"ok": False, "error": err_ext}, 1)
+
+        strip_prefix = detect_tar_strip_prefix(members)
+        extract_root = (
+            (staging_dir / strip_prefix)
+            if (strip_prefix and (staging_dir / strip_prefix).is_dir())
+            else staging_dir
+        )
+        extract_root_res = extract_root.resolve()
+        staging_dir_res = staging_dir.resolve()
+        if extract_root_res != staging_dir_res:
+            try:
+                extract_root_res.relative_to(staging_dir_res)
+            except ValueError:
+                jprint({"ok": False, "error": "解压根目录越界"}, 1)
+
+        raw_rel_exec = args.archive_exec or ""
+        if _has_ctrl_chars(raw_rel_exec):
+            jprint({"ok": False, "error": "--archive-exec 包含非法控制字符"}, 1)
+        rel_exec = raw_rel_exec.strip().lstrip("/")
+
+        if not rel_exec and installed_bin is not None:
+            try:
+                cand_rel = installed_bin.resolve().relative_to(installed_root)
+                cand_rel_str = cand_rel.as_posix()
+                if (
+                    cand_rel_str not in ("", ".")
+                    and _is_safe_tar_path(cand_rel_str)
+                    and (extract_root_res / cand_rel_str).is_file()
+                ):
+                    rel_exec = cand_rel_str
+            except (ValueError, OSError):
+                pass
+
+        if not rel_exec:
+            hint_slugs = [slug, sanitize_slug(archive_path.name)]
+            if strip_prefix:
+                hint_slugs.append(sanitize_slug(strip_prefix))
+            exes = select_archive_executables(members, strip_prefix, hint_slugs)
+            if not exes:
+                jprint({"ok": False, "error": "压缩包中未检测到可执行入口程序"}, 1)
+            rel_exec = exes[0]["relPath"]
+
+        if not _is_safe_tar_path(rel_exec):
+            jprint({"ok": False, "error": f"非法的压缩包入口路径：{rel_exec}"}, 1)
+
+        cand_bin = (extract_root_res / rel_exec).resolve()
+        try:
+            cand_bin.relative_to(extract_root_res)
+        except ValueError:
+            jprint({"ok": False, "error": f"压缩包入口程序路径越界：{rel_exec}"}, 1)
+        if not cand_bin.is_file():
+            jprint({"ok": False, "error": f"解压后未找到指定入口程序：{rel_exec}"}, 1)
+
+        cur_mode = cand_bin.stat().st_mode
+        cand_bin.chmod(cur_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+        if staged_path.exists() or staged_path.is_symlink():
+            trash_dir = Path(tempfile.mkdtemp(prefix=f".clarity-old-staged-{slug}-", dir=str(parent)))
+            old_staged_trash = trash_dir
+            os.rename(staged_path, trash_dir / "old")
+
+        try:
+            shutil.move(str(extract_root_res), str(staged_path))
+        except OSError:
+            if old_staged_trash is not None and (old_staged_trash / "old").exists():
+                try:
+                    os.rename(old_staged_trash / "old", staged_path)
+                except OSError:
+                    pass
+            raise
+
+        meta_obj = {
+            "slug": slug,
+            "newVersion": new_version,
+            "oldVersion": meta.get("X-Clarity-Version", ""),
+            "relExec": rel_exec,
+            "archivePath": str(archive_path),
+            "stagedAt": datetime.now(timezone.utc).isoformat(),
+        }
+        _atomic_write_json(meta_path, meta_obj)
+    except OSError as exc:
+        jprint({"ok": False, "error": f"暂存更新失败：{exc}"}, 1)
+    finally:
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
+        if old_staged_trash is not None and old_staged_trash.exists():
+            shutil.rmtree(old_staged_trash, ignore_errors=True)
+
+    jprint({
+        "ok": True,
+        "slug": slug,
+        "stagedPath": str(staged_path),
+        "metaPath": str(meta_path),
+        "newVersion": new_version,
+        "relExec": rel_exec,
+    })
+
+
+def cmd_apply_staged(args: argparse.Namespace) -> None:
+    slug = (args.slug or "").strip()
+    desktop_path, meta, installed_root, installed_bin = _read_managed_desktop(slug)
+    staged_path = Path(f"{installed_root}.staged")
+    meta_path = Path(f"{installed_root}.staged.meta.json")
+
+    if not staged_path.exists():
+        jprint({"ok": False, "slug": slug, "error": "没有待应用的暂存更新"}, 1)
+
+    if _is_app_running(installed_root, installed_bin):
+        jprint({
+            "ok": False,
+            "busy": True,
+            "slug": slug,
+            "error": "应用正在运行，已保留暂存更新待重启后生效",
+        }, 2)
+
+    staged_meta: dict[str, Any] = {}
+    if meta_path.is_file():
+        try:
+            loaded = json.loads(meta_path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(loaded, dict):
+                staged_meta = loaded
+        except (OSError, json.JSONDecodeError):
+            staged_meta = {}
+
+    old_version = meta.get("X-Clarity-Version", "") or str(staged_meta.get("oldVersion") or "").strip()
+    new_version = str(staged_meta.get("newVersion") or "").strip()
+    rel_exec = str(staged_meta.get("relExec") or "").strip().lstrip("/")
+    if _has_ctrl_chars(new_version) or _has_ctrl_chars(rel_exec):
+        jprint({"ok": False, "slug": slug, "error": "暂存元数据包含非法控制字符"}, 1)
+
+    if rel_exec:
+        if not _is_safe_tar_path(rel_exec):
+            jprint({"ok": False, "slug": slug, "error": f"非法的暂存入口路径：{rel_exec}"}, 1)
+        staged_res = staged_path.resolve()
+        staged_bin = (staged_res / rel_exec).resolve()
+        try:
+            staged_bin.relative_to(staged_res)
+        except ValueError:
+            jprint({"ok": False, "slug": slug, "error": f"暂存入口路径越界：{rel_exec}"}, 1)
+        if not staged_bin.is_file():
+            jprint({"ok": False, "slug": slug, "error": f"暂存目录中未找到入口程序：{rel_exec}"}, 1)
+
+    backup_path: Path | None = None
+    try:
+        if installed_root.exists() or installed_root.is_symlink():
+            ts = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+            ver_tag = _sanitize_backup_tag(old_version) or ts
+            backup_path = installed_root.parent / f"{installed_root.name}.bak-{ver_tag}"
+            if backup_path.exists():
+                backup_path = installed_root.parent / f"{installed_root.name}.bak-{ver_tag}-{ts}"
+            idx = 1
+            while backup_path.exists():
+                backup_path = installed_root.parent / f"{installed_root.name}.bak-{ver_tag}-{ts}-{idx}"
+                idx += 1
+            os.rename(installed_root, backup_path)
+            try:
+                os.utime(backup_path, None)
+            except OSError:
+                pass
+
+        try:
+            os.rename(staged_path, installed_root)
+        except OSError:
+            if backup_path is not None and backup_path.exists() and not installed_root.exists():
+                try:
+                    os.rename(backup_path, installed_root)
+                except OSError:
+                    pass
+            raise
+
+        # Prune older backups, keeping at most 2 newest.
+        for old_bak in _list_backups(installed_root)[2:]:
+            try:
+                if _is_managed_root_safe(old_bak):
+                    if old_bak.is_dir():
+                        shutil.rmtree(old_bak)
+                    else:
+                        old_bak.unlink()
+            except OSError:
+                pass
+
+        if meta_path.exists():
+            try:
+                meta_path.unlink()
+            except OSError:
+                pass
+    except OSError as exc:
+        jprint({"ok": False, "slug": slug, "error": f"应用暂存更新失败：{exc}"}, 1)
+
+    updates: dict[str, str] = {}
+    if new_version:
+        updates["X-Clarity-Version"] = new_version
+    if rel_exec:
+        new_bin = (installed_root / rel_exec).resolve()
+        old_bin_res: Path | None = None
+        if installed_bin is not None:
+            try:
+                old_bin_res = installed_bin.resolve()
+            except OSError:
+                old_bin_res = None
+        if old_bin_res is None or new_bin != old_bin_res:
+            updates["X-Clarity-Installed-Binary"] = str(new_bin)
+            updates["TryExec"] = str(new_bin)
+            old_exec = meta.get("Exec", "").strip()
+            new_exec = desktop_exec_quote(str(new_bin))
+            if installed_bin is not None and old_exec:
+                old_quoted = desktop_exec_quote(str(installed_bin))
+                if old_exec.startswith(old_quoted + " "):
+                    new_exec = f"{new_exec}{old_exec[len(old_quoted):]}"
+                elif old_exec.startswith(str(installed_bin) + " "):
+                    new_exec = f"{new_exec}{old_exec[len(str(installed_bin)):]}"
+            updates["Exec"] = new_exec
+
+    if updates:
+        try:
+            _update_desktop_keys(desktop_path, updates)
+        except (OSError, ValueError) as exc:
+            jprint({"ok": False, "slug": slug, "error": f"更新 .desktop 失败：{exc}"}, 1)
+
+    refresh_desktop_caches()
+    jprint({
+        "ok": True,
+        "slug": slug,
+        "applied": True,
+        "oldVersion": old_version,
+        "newVersion": new_version,
+        "installedRoot": str(installed_root),
+        "backupPath": str(backup_path) if backup_path is not None else "",
+    })
+
+
+def cmd_rollback(args: argparse.Namespace) -> None:
+    slug = (args.slug or "").strip()
+    desktop_path, _meta, installed_root, installed_bin = _read_managed_desktop(slug)
+
+    if _is_app_running(installed_root, installed_bin):
+        jprint({
+            "ok": False,
+            "busy": True,
+            "slug": slug,
+            "error": "应用正在运行，无法回滚，请先退出应用",
+        }, 2)
+
+    backups = _list_backups(installed_root)
+    if not backups:
+        jprint({"ok": False, "slug": slug, "error": "未找到可回滚的备份"}, 1)
+
+    backup_path = backups[0]
+    if not _is_managed_root_safe(backup_path):
+        jprint({"ok": False, "slug": slug, "error": f"备份目录超出安全范围：{backup_path}"}, 1)
+
+    restored_version = _version_from_backup_name(installed_root.name, backup_path.name)
+    if _has_ctrl_chars(restored_version):
+        restored_version = ""
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix=f".clarity-rollback-{slug}-", dir=str(installed_root.parent)))
+    prev_slot = tmp_dir / "prev"
+    try:
+        moved_current = False
+        if installed_root.exists() or installed_root.is_symlink():
+            os.rename(installed_root, prev_slot)
+            moved_current = True
+        try:
+            os.rename(backup_path, installed_root)
+        except OSError:
+            if moved_current and prev_slot.exists() and not installed_root.exists():
+                try:
+                    os.rename(prev_slot, installed_root)
+                except OSError:
+                    pass
+            raise
+    except OSError as exc:
+        jprint({"ok": False, "slug": slug, "error": f"回滚失败：{exc}"}, 1)
+    finally:
+        if tmp_dir.exists():
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    try:
+        _update_desktop_keys(desktop_path, {"X-Clarity-Version": restored_version})
+    except (OSError, ValueError) as exc:
+        jprint({"ok": False, "slug": slug, "error": f"更新 .desktop 版本信息失败：{exc}"}, 1)
+
+    refresh_desktop_caches()
+    jprint({
+        "ok": True,
+        "slug": slug,
+        "restoredFrom": str(backup_path),
+        "version": restored_version,
+    })
 
 
 def cmd_remove(desktop_path_str: str, delete_binary: bool) -> None:
@@ -2074,12 +2670,27 @@ def main() -> None:
     p_inst.add_argument("--terminal", action="store_true")
     p_inst.add_argument("--icon-path", default="")
     p_inst.add_argument("--overwrite", action="store_true")
+    p_inst.add_argument("--app-version", default="")
+    p_inst.add_argument("--update-kind", default="")
+    p_inst.add_argument("--update-source", default="")
 
     sub.add_parser("list")
 
     p_rm = sub.add_parser("remove")
     p_rm.add_argument("--desktop-path", required=True)
     p_rm.add_argument("--delete-binary", action="store_true")
+
+    p_stage = sub.add_parser("stage-archive")
+    p_stage.add_argument("--slug", required=True)
+    p_stage.add_argument("--archive", required=True)
+    p_stage.add_argument("--new-version", default="")
+    p_stage.add_argument("--archive-exec", default="")
+
+    p_apply = sub.add_parser("apply-staged")
+    p_apply.add_argument("--slug", required=True)
+
+    p_rb = sub.add_parser("rollback")
+    p_rb.add_argument("--slug", required=True)
 
     args = parser.parse_args()
     if args.cmd == "scan-downloads":
@@ -2097,6 +2708,12 @@ def main() -> None:
         cmd_list()
     elif args.cmd == "remove":
         cmd_remove(args.desktop_path, args.delete_binary)
+    elif args.cmd == "stage-archive":
+        cmd_stage_archive(args)
+    elif args.cmd == "apply-staged":
+        cmd_apply_staged(args)
+    elif args.cmd == "rollback":
+        cmd_rollback(args)
 
 
 if __name__ == "__main__":

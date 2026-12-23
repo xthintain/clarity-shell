@@ -146,7 +146,34 @@ if python3 -m py_compile "$ROOT/scripts/clarity-app-launch" 2>/dev/null; then pa
 if python3 -m py_compile "$ROOT/scripts/clarity-autostart-helper" 2>/dev/null; then pass "clarity-autostart-helper (python3 py_compile)"; else fail "clarity-autostart-helper syntax"; fi
 if python3 -m py_compile "$ROOT/scripts/clarity-keybinds-helper" 2>/dev/null; then pass "clarity-keybinds-helper (python3 py_compile)"; else fail "clarity-keybinds-helper syntax"; fi
 if python3 -m py_compile "$ROOT/scripts/pkg" 2>/dev/null; then pass "pkg (python3 py_compile)"; else fail "pkg syntax"; fi
+if PYTHONPYCACHEPREFIX="$UT_DIR/pycache" python3 -m py_compile "$ROOT/scripts/clarity-updater" 2>/dev/null; then pass "clarity-updater (python3 py_compile)"; else fail "clarity-updater syntax"; fi
 if [[ -f "$ROOT/system/clarity-session.target" ]]; then pass "clarity-session.target present"; else fail "missing system/clarity-session.target"; fi
+if [[ -f "$ROOT/system/clarity-update-check.service" && -f "$ROOT/system/clarity-update-check.timer" ]]; then
+    if python3 - "$ROOT/system/clarity-update-check.service" "$ROOT/system/clarity-update-check.timer" <<'PYEOF'
+import configparser, sys
+from pathlib import Path
+
+svc_p, tmr_p = Path(sys.argv[1]), Path(sys.argv[2])
+svc = configparser.ConfigParser(interpolation=None)
+svc.read(svc_p, encoding="utf-8")
+assert svc.has_section("Unit") and svc.has_section("Service"), "service missing [Unit]/[Service]"
+assert svc.get("Service", "Type") == "oneshot", svc.get("Service", "Type", fallback="")
+assert "clarity-updater" in svc.get("Service", "ExecStart", fallback=""), "service ExecStart missing clarity-updater"
+
+tmr = configparser.ConfigParser(interpolation=None)
+tmr.read(tmr_p, encoding="utf-8")
+assert tmr.has_section("Unit") and tmr.has_section("Timer") and tmr.has_section("Install"), "timer missing sections"
+assert tmr.has_option("Timer", "OnCalendar"), "timer missing OnCalendar"
+assert tmr.get("Install", "WantedBy", fallback="") == "timers.target", "timer WantedBy != timers.target"
+PYEOF
+    then
+        pass "clarity-update-check.{service,timer} present and valid INI"
+    else
+        fail "clarity-update-check.{service,timer} invalid structure"
+    fi
+else
+    fail "missing system/clarity-update-check.service or .timer"
+fi
 if [[ -f "$ROOT/hyprpm.toml" && -f "$ROOT/plugins/clarity-wm/Makefile" ]]; then
     pass "clarity-wm hyprpm manifest & plugin Makefile present"
 else
@@ -1584,6 +1611,582 @@ JSEOF
     fi
 else
     skip "ClipboardState.looksSensitive test (node not installed)"
+fi
+
+# 6x. clarity-updater: version comparison, adapter parsing, security guards, policies, and init-config --merge
+if PYTHONDONTWRITEBYTECODE=1 python3 - "$ROOT/scripts/clarity-updater" "$UT_DIR/updater-ut" <<'PYEOF'
+import hashlib, importlib.machinery, importlib.util, io, json, os, shutil, struct, subprocess, sys, urllib.request
+from pathlib import Path
+from unittest import mock
+
+sys.dont_write_bytecode = True
+updater_path, base = Path(sys.argv[1]), Path(sys.argv[2])
+base.mkdir(parents=True, exist_ok=True)
+
+loader = importlib.machinery.SourceFileLoader("clarity_updater_ut", str(updater_path))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+mod = importlib.util.module_from_spec(spec)
+sys.modules[loader.name] = mod
+loader.exec_module(mod)
+
+# 1. Version comparison
+assert mod.compare_versions("1.19.0+65", "1.19.1") == -1
+assert mod.compare_versions("2.41.1", "2.43.0") == -1
+assert mod.compare_versions("0.9.6+2026121510", "0.9.7") == -1
+assert mod.compare_versions("2.6.0-1", "2.6.0") == 0
+assert mod.compare_versions("v0.9.7", "0.9.7") == 0
+assert mod.compare_versions("1.0.0-rc1", "1.0.0") == -1
+assert mod.compare_versions("2.43.0", "2.41.1") == 1
+
+# Isolate XDG & updater paths inside UT_DIR
+fake_home = base / "home"
+cfg_path = base / "config" / "updates.json"
+state_dir = base / "state"
+cache_dir = base / "cache"
+fake_home.mkdir(parents=True, exist_ok=True)
+cfg_path.parent.mkdir(parents=True, exist_ok=True)
+state_dir.mkdir(parents=True, exist_ok=True)
+cache_dir.mkdir(parents=True, exist_ok=True)
+
+iso_env = {
+    "HOME": str(fake_home),
+    "XDG_CONFIG_HOME": str(base / "xdg-cfg"),
+    "XDG_DATA_HOME": str(base / "xdg-data"),
+    "XDG_STATE_HOME": str(base / "xdg-state"),
+    "XDG_CACHE_HOME": str(base / "xdg-cache"),
+    "CLARITY_UPDATER_CONFIG": str(cfg_path),
+    "CLARITY_UPDATER_STATE_DIR": str(state_dir),
+    "CLARITY_UPDATER_CACHE_DIR": str(cache_dir),
+    "PYTHONDONTWRITEBYTECODE": "1",
+}
+
+def make_asar(asar_path: Path, pkg_json: dict) -> None:
+    payload = json.dumps(pkg_json).encode("utf-8")
+    header = {"files": {"package.json": {"size": len(payload), "offset": "0"}}}
+    hdr_bytes = json.dumps(header).encode("utf-8")
+    pad = (4 - (len(hdr_bytes) % 4)) % 4
+    hdr_padded = hdr_bytes + b"\x00" * pad
+    # ASAR pickle header: p0=4, header_pickle_size, p2=4+len(hdr_padded), json_len
+    header_pickle_size = 8 + len(hdr_padded)
+    prefix = struct.pack("<IIII", 4, header_pickle_size, 4 + len(hdr_padded), len(hdr_bytes))
+    asar_path.parent.mkdir(parents=True, exist_ok=True)
+    asar_path.write_bytes(prefix + hdr_padded + payload)
+
+with mock.patch.dict(os.environ, iso_env, clear=False):
+    # 2a. antigravity-hub adapter + synthetic app.asar (ignores decoy Electron `version` file)
+    ag_root = fake_home / "Applications" / "antigravity"
+    make_asar(ag_root / "resources" / "app.asar", {"name": "antigravity", "version": "2.41.1"})
+    (ag_root / "version").write_text("44.9.1\n", encoding="utf-8")
+    assert mod.read_asar_version(ag_root) == "2.41.1"
+    ag_app = {
+        "id": "antigravity",
+        "name": "Antigravity",
+        "group": "user-app",
+        "adapter": "antigravity-hub",
+        "policy": "auto-stage",
+        "slug": "antigravity",
+        "install_root": str(ag_root),
+    }
+    assert mod.detect_installed_version(ag_app) == "2.41.1"
+    ag_item = mod._base_item(ag_app)
+    ag_releases = [
+        {"version": "2.41.1", "execution_id": "111111"},
+        {"version": "2.43.0", "execution_id": "999888"},
+        {"version": "2.42.0", "execution_id": "555444"},
+    ]
+    with mock.patch.object(mod, "_fetch_https_json", return_value=ag_releases):
+        res_ag = mod._check_antigravity_hub(ag_app, ag_item)
+    assert res_ag["status"] == "update-available", res_ag
+    assert res_ag["currentVersion"] == "2.41.1", res_ag
+    assert res_ag["latestVersion"] == "2.43.0", res_ag
+    assert res_ag["downloadUrl"] == (
+        "https://storage.googleapis.com/antigravity-public/antigravity-hub/"
+        "2.43.0-999888/linux-x64/Antigravity.tar.gz"
+    ), res_ag
+
+    # 2b. github-release adapter: asset_regex matching + sha256: digest extraction
+    good_sha = "a" * 64
+    gh_fixture = {
+        "tag_name": "v0.9.7",
+        "assets": [
+            {
+                "name": "FlClash-0.9.7-macos-arm64.dmg",
+                "browser_download_url": "https://github.com/concord-net/FlClash/releases/download/v0.9.7/FlClash-0.9.7-macos-arm64.dmg",
+                "digest": "sha256:" + ("b" * 64),
+            },
+            {
+                "name": "FlClash-0.9.7-linux-amd64.rpm",
+                "browser_download_url": "https://github.com/concord-net/FlClash/releases/download/v0.9.7/FlClash-0.9.7-linux-amd64.rpm",
+                "digest": "sha256:" + good_sha.upper(),
+            },
+        ],
+    }
+    gh_app = {
+        "id": "flclash",
+        "name": "FlClash",
+        "group": "rpm-app",
+        "adapter": "github-release",
+        "policy": "check-only",
+        "repo": "concord-net/FlClash",
+        "asset_regex": r"^FlClash-.*-linux-amd64\.rpm$",
+        "rpm_name": "FlClash",
+    }
+    with mock.patch.object(mod, "query_rpm_version", return_value="0.9.6+2026121510-1.fc45"):
+        gh_item = mod._base_item(gh_app)
+    with mock.patch.object(mod, "_fetch_https_json", return_value=gh_fixture):
+        res_gh = mod._check_github_release(gh_app, gh_item)
+    assert res_gh["status"] == "update-available", res_gh
+    assert res_gh["latestVersion"] == "v0.9.7", res_gh
+    assert res_gh["downloadUrl"].endswith("FlClash-0.9.7-linux-amd64.rpm"), res_gh
+    assert res_gh["sha256"] == good_sha, res_gh
+
+    # 2c. http-manifest adapter
+    hm_sha = "c" * 64
+    hm_app = {
+        "id": "demo-http",
+        "name": "Demo HTTP",
+        "group": "user-app",
+        "adapter": "http-manifest",
+        "policy": "check-only",
+        "manifest_url": "https://example.invalid/manifest.json",
+    }
+    hm_item = mod._base_item(hm_app)
+    hm_item["currentVersion"] = "1.0.0"
+    with mock.patch.object(
+        mod,
+        "_fetch_https_json",
+        return_value={
+            "version": "1.2.0",
+            "url": "https://example.invalid/demo-1.2.0.tar.gz",
+            "sha256": f"sha256:{hm_sha}",
+        },
+    ):
+        res_hm = mod._check_http_manifest(hm_app, hm_item)
+    assert res_hm["status"] == "update-available", res_hm
+    assert res_hm["latestVersion"] == "1.2.0", res_hm
+    assert res_hm["downloadUrl"] == "https://example.invalid/demo-1.2.0.tar.gz", res_hm
+    assert res_hm["sha256"] == hm_sha, res_hm
+
+    # 2d. dnf5 check-upgrade parser + _check_system_pkg
+    dnf_sample = """
+Last metadata expiration check: 0:12:34 ago.
+Obsoleting Packages
+google-chrome-stable.x86_64   159.0.1-1       google-chrome
+mesa-dri-drivers.x86_64       26.0.1-2.fc45   updates
+some-lib.noarch               1.2.3-4.fc45    updates
+Security: kernel-core-6.18.1
+"""
+    parsed_dnf = mod._parse_dnf_upgrades(dnf_sample)
+    assert parsed_dnf == [
+        ("google-chrome-stable", "159.0.1-1"),
+        ("mesa-dri-drivers", "26.0.1-2.fc45"),
+        ("some-lib", "1.2.3-4.fc45"),
+    ], parsed_dnf
+
+    sys_app = {"id": "system", "name": "系统软件包", "group": "system", "adapter": "system-pkg", "policy": "check-only"}
+    sys_item = mod._base_item(sys_app)
+    fake_proc = subprocess.CompletedProcess(["dnf5", "check-upgrade", "--quiet"], 100, stdout=dnf_sample, stderr="")
+    with (
+        mock.patch.object(mod, "_detect_system_pkg_manager", return_value="dnf5"),
+        mock.patch.object(subprocess, "run", return_value=fake_proc),
+        mock.patch.object(mod, "query_rpm_version", side_effect=lambda name: "158.0.0-1" if name == "google-chrome-stable" else ""),
+    ):
+        res_sys = mod._check_system_pkg(sys_app, sys_item)
+    assert res_sys["status"] == "update-available" and res_sys["canUpgrade"] is True, res_sys
+    assert res_sys["currentVersion"] == "3 个待更新", res_sys
+    assert "google-chrome-stable 158.0.0 → 159.0.1" in res_sys["detail"], res_sys
+
+    # 2e. local-downloads adapter
+    dl_dir = base / "downloads"
+    dl_dir.mkdir(parents=True, exist_ok=True)
+    (dl_dir / "mytool-1.0.0.tar.gz").write_bytes(b"old")
+    newest_dl = dl_dir / "mytool-2.1.0.tar.gz"
+    newest_dl.write_bytes(b"new")
+    (dl_dir / "other-9.9.9.tar.gz").write_bytes(b"unrelated")
+    ld_app = {
+        "id": "mytool",
+        "name": "MyTool",
+        "group": "user-app",
+        "adapter": "local-downloads",
+        "policy": "check-only",
+        "slug": "mytool",
+        "downloads_dir": str(dl_dir),
+    }
+    ld_item = mod._base_item(ld_app)
+    ld_item["currentVersion"] = "1.5.0"
+    res_ld = mod._check_local_downloads(ld_app, ld_item, {"downloads_dir": str(dl_dir)})
+    assert res_ld["status"] == "update-available", res_ld
+    assert res_ld["latestVersion"] == "2.1.0", res_ld
+    assert res_ld["downloadUrl"] == str(newest_dl), res_ld
+
+    # 3. Download integrity guards
+    for bad_url in ("http://example.invalid/app.tar.gz", "file:///etc/passwd", "ftp://example.invalid/app.tar.gz"):
+        try:
+            mod.download_verified(bad_url, cache_dir=cache_dir)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"download_verified should reject {bad_url}")
+
+    # Redirect downgrade to http:// must also be rejected
+    redir_handler = mod._HttpsOnlyRedirectHandler()
+    req_https = urllib.request.Request("https://example.invalid/start")
+    try:
+        redir_handler.redirect_request(req_https, None, 302, "Found", {}, "http://evil.invalid/payload")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("_HttpsOnlyRedirectHandler must reject http:// redirect")
+
+    class _FakeResp:
+        def __init__(self, data: bytes, url: str = "https://example.invalid/pkg.tar.gz"):
+            self._buf = io.BytesIO(data)
+            self._url = url
+            self.headers = {"Content-Length": str(len(data))}
+        def read(self, n: int = -1) -> bytes:
+            return self._buf.read(n)
+        def geturl(self) -> str:
+            return self._url
+        def close(self) -> None:
+            pass
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+
+    payload_bytes = b"verified-clarity-archive-content"
+    payload_sha = hashlib.sha256(payload_bytes).hexdigest()
+    wrong_sha = "0" * 64
+
+    with mock.patch.object(mod, "_open_https", return_value=_FakeResp(payload_bytes)):
+        ok_path, ok_sha = mod.download_verified(
+            "https://example.invalid/pkg.tar.gz",
+            expected_sha256=payload_sha,
+            cache_dir=cache_dir,
+        )
+    assert ok_path.is_file() and ok_path.read_bytes() == payload_bytes and ok_sha == payload_sha
+    ok_path.unlink()
+
+    with mock.patch.object(mod, "_open_https", return_value=_FakeResp(payload_bytes)):
+        try:
+            mod.download_verified(
+                "https://example.invalid/pkg.tar.gz",
+                expected_sha256=wrong_sha,
+                cache_dir=cache_dir,
+            )
+        except ValueError as exc:
+            assert "SHA256 mismatch" in str(exc), exc
+        else:
+            raise AssertionError("download_verified should reject SHA256 mismatch")
+    assert not list(cache_dir.glob("clarity-dl-*")), "temp file must be deleted on SHA256 mismatch"
+
+    # 4. Policy enforcement: pin, check-only, auto-stage
+    pinned_app = {
+        "id": "pinned-app",
+        "name": "Pinned App",
+        "group": "user-app",
+        "adapter": "http-manifest",
+        "policy": "pin",
+        "manifest_url": "https://example.invalid/pinned.json",
+    }
+    with mock.patch.object(mod, "_fetch_https_json", side_effect=AssertionError("pin must skip network")):
+        pin_res = mod.check_one_app(pinned_app, {})
+    assert pin_res["status"] == "pinned" and pin_res["canUpgrade"] is False, pin_res
+
+    def run_cmd_check_json(apps: list[dict], *, auto_stage: bool):
+        mod.save_config({"version": 1, "downloads_dir": str(dl_dir), "apps": apps})
+        buf = io.StringIO()
+        args = mod.build_parser().parse_args(["check", "--quiet", *(["--auto-stage"] if auto_stage else [])])
+        orig_stdout = sys.stdout
+        try:
+            sys.stdout = buf
+            try:
+                mod.cmd_check(args)
+            except SystemExit as se:
+                assert se.code == 0, se.code
+        finally:
+            sys.stdout = orig_stdout
+        return json.loads(buf.getvalue())
+
+    co_app = {
+        "id": "co-app",
+        "name": "Check Only App",
+        "group": "user-app",
+        "adapter": "local-downloads",
+        "policy": "check-only",
+        "slug": "mytool",
+        "downloads_dir": str(dl_dir),
+    }
+    as_app = {
+        "id": "as-app",
+        "name": "Auto Stage App",
+        "group": "user-app",
+        "adapter": "local-downloads",
+        "policy": "auto-stage",
+        "slug": "mytool",
+        "downloads_dir": str(dl_dir),
+    }
+    sys_as_app = {
+        "id": "system",
+        "name": "System",
+        "group": "system",
+        "adapter": "system-pkg",
+        "policy": "auto-stage",
+    }
+    rpm_as_app = {
+        "id": "flclash",
+        "name": "FlClash",
+        "group": "rpm-app",
+        "adapter": "github-release",
+        "policy": "auto-stage",
+        "repo": "concord-net/FlClash",
+        "rpm_name": "FlClash",
+    }
+
+    stage_calls: list[str] = []
+    def fake_stage(app, archive_path, new_ver):
+        stage_calls.append(f"{app['id']}:{new_ver}")
+        return {"ok": True, "newVersion": new_ver}
+
+    with (
+        mock.patch.object(mod, "detect_installed_version", return_value="1.0.0"),
+        mock.patch.object(mod, "_stage_user_app_from_archive", side_effect=fake_stage),
+        mock.patch.object(mod, "_send_notification"),
+    ):
+        chk_co = run_cmd_check_json([co_app], auto_stage=True)
+        co_item = chk_co["items"][0]
+        assert co_item["status"] == "update-available", co_item
+        assert stage_calls == [], f"check-only must never stage: {stage_calls}"
+
+        chk_as = run_cmd_check_json([as_app, sys_as_app, rpm_as_app], auto_stage=True)
+        by_id = {it["id"]: it for it in chk_as["items"]}
+        assert by_id["as-app"]["status"] == "staged", by_id["as-app"]
+        assert stage_calls == ["as-app:2.1.0"], f"only user-app auto-stage may stage: {stage_calls}"
+
+    # 5. init-config --merge preserves existing pin policy and existing entries
+    merge_cfg_path = base / "merge" / "updates.json"
+    merge_cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    merge_cfg_path.write_text(
+        json.dumps({
+            "version": 1,
+            "apps": [
+                {
+                    "id": "antigravity",
+                    "name": "Antigravity",
+                    "group": "user-app",
+                    "adapter": "antigravity-hub",
+                    "policy": "pin",
+                    "slug": "antigravity",
+                    "install_root": str(ag_root),
+                }
+            ],
+        }),
+        encoding="utf-8",
+    )
+    cli_env = {**os.environ, **iso_env, "CLARITY_UPDATER_CONFIG": str(merge_cfg_path)}
+    init_proc = subprocess.run(
+        [sys.executable, str(updater_path), "init-config", "--merge"],
+        env=cli_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    init_res = json.loads(init_proc.stdout)
+    assert init_res["ok"] is True, init_res
+    merged_apps = {a["id"]: a for a in init_res["config"]["apps"]}
+    assert merged_apps["antigravity"]["policy"] == "pin", merged_apps["antigravity"]
+    # Also test via module without overwriting pin even when file exists
+    loaded_merged = json.loads(merge_cfg_path.read_text(encoding="utf-8"))
+    assert next(a for a in loaded_merged["apps"] if a["id"] == "antigravity")["policy"] == "pin"
+PYEOF
+then
+    pass "clarity-updater: version compare, adapters, HTTPS/SHA256 guards, policies, and init-config --merge"
+else
+    fail "clarity-updater: version compare, adapters, HTTPS/SHA256 guards, policies, and init-config --merge"
+fi
+
+# 6y. clarity-desktop-helper stage-archive -> clarity-app-launch auto-apply -> rollback lifecycle
+if PYTHONDONTWRITEBYTECODE=1 python3 - "$ROOT/scripts/clarity-desktop-helper" "$ROOT/scripts/clarity-app-launch" "$UT_DIR/updater-lifecycle-ut" <<'PYEOF'
+import io, json, os, subprocess, sys, tarfile
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+helper, launcher, base = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
+fake_home = base / "home"
+apps_dir = fake_home / "Applications"
+dl_dir = fake_home / "Downloads"
+dl_dir.mkdir(parents=True, exist_ok=True)
+marker_file = fake_home / "launched-version.txt"
+
+env = {
+    **os.environ,
+    "HOME": str(fake_home),
+    "XDG_DATA_HOME": str(fake_home / ".local" / "share"),
+    "XDG_DATA_DIRS": str(fake_home / ".local" / "share"),
+    "XDG_CACHE_HOME": str(fake_home / ".cache"),
+    "XDG_CONFIG_HOME": str(fake_home / ".config"),
+    "CLARITY_DESKTOP_HELPER": str(helper),
+    "PYTHONDONTWRITEBYTECODE": "1",
+}
+
+def make_app_tar(tar_path: Path, ver: str) -> None:
+    script = f"#!/bin/sh\nprintf '%s\\n' '{ver}' > '{marker_file}'\nexit 0\n".encode("utf-8")
+    ver_bytes = f"{ver}\n".encode("utf-8")
+    with tarfile.open(tar_path, "w:gz") as tf:
+        d = tarfile.TarInfo("demo-pkg")
+        d.type = tarfile.DIRTYPE
+        d.mode = 0o755
+        tf.addfile(d)
+
+        ti_bin = tarfile.TarInfo("demo-pkg/demo-upd")
+        ti_bin.size = len(script)
+        ti_bin.mode = 0o755
+        tf.addfile(ti_bin, io.BytesIO(script))
+
+        ti_ver = tarfile.TarInfo("demo-pkg/app-ver.txt")
+        ti_ver.size = len(ver_bytes)
+        ti_ver.mode = 0o644
+        tf.addfile(ti_ver, io.BytesIO(ver_bytes))
+
+def make_evil_tar(tar_path: Path) -> None:
+    data = b"pwned"
+    with tarfile.open(tar_path, "w:gz") as tf:
+        ti = tarfile.TarInfo("../escape.txt")
+        ti.size = len(data)
+        ti.mode = 0o644
+        tf.addfile(ti, io.BytesIO(data))
+
+def desktop_entry_section(path: Path) -> dict[str, str]:
+    out = {}
+    in_entry = False
+    for line in path.read_text(encoding="utf-8").splitlines():
+        s = line.strip()
+        if s.startswith("[") and s.endswith("]"):
+            in_entry = (s == "[Desktop Entry]")
+            continue
+        if in_entry and "=" in line and not s.startswith("#"):
+            k, v = line.split("=", 1)
+            out[k.strip()] = v.strip()
+    return out
+
+def run_helper(*args: str, check: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run([sys.executable, str(helper), *args], env=env, capture_output=True, text=True, check=check)
+
+v1_tar = dl_dir / "demo-upd-1.0.0.tar.gz"
+v2_tar = dl_dir / "demo-upd-2.0.0.tar.gz"
+evil_tar = dl_dir / "demo-upd-evil.tar.gz"
+make_app_tar(v1_tar, "1.0.0")
+make_app_tar(v2_tar, "2.0.0")
+make_evil_tar(evil_tar)
+
+# 1. Install v1.0.0 with updater metadata flags
+inst = json.loads(run_helper(
+    "install",
+    "--source", str(v1_tar),
+    "--target-dir", str(apps_dir),
+    "--name", "Demo Updater App",
+    "--slug", "demo-upd",
+    "--app-version", "1.0.0",
+    "--update-kind", "http-manifest",
+    "--update-source", "https://example.invalid/manifest.json",
+).stdout)
+assert inst["ok"] is True, inst
+installed_root = Path(inst["entry"]["installedRoot"])
+desktop_path = Path(inst["entry"]["desktopPath"])
+assert (installed_root / "app-ver.txt").read_text("utf-8").strip() == "1.0.0"
+de1 = desktop_entry_section(desktop_path)
+assert de1.get("X-Clarity-Version") == "1.0.0", de1
+assert de1.get("X-Clarity-Update-Kind") == "http-manifest", de1
+assert de1.get("X-Clarity-Update-Source") == "https://example.invalid/manifest.json", de1
+
+# 2. Malicious escaping tar rejected; live app and parent untouched
+evil_proc = run_helper("stage-archive", "--slug", "demo-upd", "--archive", str(evil_tar), "--new-version", "9.9.9", check=False)
+assert evil_proc.returncode != 0, evil_proc.stdout
+evil_res = json.loads(evil_proc.stdout)
+assert evil_res.get("ok") is False, evil_res
+assert not Path(f"{installed_root}.staged").exists()
+assert not (apps_dir / "escape.txt").exists()
+assert not (fake_home / "escape.txt").exists()
+assert (installed_root / "app-ver.txt").read_text("utf-8").strip() == "1.0.0"
+
+# 3. Valid v2.0.0 tar stages cleanly
+stage_res = json.loads(run_helper(
+    "stage-archive", "--slug", "demo-upd", "--archive", str(v2_tar), "--new-version", "2.0.0"
+).stdout)
+assert stage_res["ok"] is True and stage_res["newVersion"] == "2.0.0", stage_res
+assert Path(f"{installed_root}.staged").is_dir()
+assert Path(f"{installed_root}.staged.meta.json").is_file()
+lst = json.loads(run_helper("list").stdout)
+entry_lst = next(e for e in lst["entries"] if e["slug"] == "demo-upd")
+assert entry_lst["hasStaged"] is True and entry_lst["stagedVersion"] == "2.0.0", entry_lst
+
+# 4. clarity-app-launch auto-applies .staged before launching
+launch_proc = subprocess.run(
+    [sys.executable, str(launcher), "launch", "--desktop-id", "clarity-app-demo-upd", "--wait-ms", "2000"],
+    env=env,
+    capture_output=True,
+    text=True,
+    check=True,
+)
+launch_res = json.loads(launch_proc.stdout)
+assert launch_res["ok"] is True, launch_res
+assert marker_file.read_text("utf-8").strip() == "2.0.0", "launch must execute auto-applied v2.0.0"
+assert not Path(f"{installed_root}.staged").exists()
+assert not Path(f"{installed_root}.staged.meta.json").exists()
+assert (installed_root / "app-ver.txt").read_text("utf-8").strip() == "2.0.0"
+bak_path = Path(f"{installed_root}.bak-1.0.0")
+assert bak_path.is_dir() and (bak_path / "app-ver.txt").read_text("utf-8").strip() == "1.0.0"
+de2 = desktop_entry_section(desktop_path)
+assert de2.get("X-Clarity-Version") == "2.0.0", de2
+
+# 5. Rollback restores v1.0.0 and updates X-Clarity-Version inside [Desktop Entry]
+rb_res = json.loads(run_helper("rollback", "--slug", "demo-upd").stdout)
+assert rb_res["ok"] is True and rb_res["version"] == "1.0.0", rb_res
+assert (installed_root / "app-ver.txt").read_text("utf-8").strip() == "1.0.0"
+de3 = desktop_entry_section(desktop_path)
+assert de3.get("X-Clarity-Version") == "1.0.0", de3
+PYEOF
+then
+    pass "clarity-desktop-helper + clarity-app-launch: stage-archive, traversal guard, auto-apply on launch, and rollback"
+else
+    fail "clarity-desktop-helper + clarity-app-launch: stage-archive, traversal guard, auto-apply on launch, and rollback"
+fi
+
+# 6z. install.sh deploy_updater respects DRY_RUN=true and installs cleanly in tempdir
+if (
+    # shellcheck disable=SC1091
+    source "$ROOT/install.sh"
+    export PYTHONDONTWRITEBYTECODE=1
+    # 1. DRY_RUN=true writes nothing
+    HOME="$UT_DIR/upd-dry-home"
+    XDG_CONFIG_HOME="$HOME/.config"
+    XDG_DATA_HOME="$HOME/.local/share"
+    XDG_STATE_HOME="$HOME/.local/state"
+    XDG_CACHE_HOME="$HOME/.cache"
+    export HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME
+    DRY_RUN=true
+    deploy_updater >/dev/null 2>&1
+    [[ ! -e "$HOME/.local/bin/clarity-updater" ]] || exit 1
+    [[ ! -e "$XDG_CONFIG_HOME/systemd/user/clarity-update-check.service" ]] || exit 1
+    [[ ! -e "$XDG_CONFIG_HOME/systemd/user/clarity-update-check.timer" ]] || exit 1
+    # 2. DRY_RUN=false installs updater binary (+x) and systemd units cleanly in tempdir
+    HOME="$UT_DIR/upd-real-home"
+    XDG_CONFIG_HOME="$HOME/.config"
+    XDG_DATA_HOME="$HOME/.local/share"
+    XDG_STATE_HOME="$HOME/.local/state"
+    XDG_CACHE_HOME="$HOME/.cache"
+    CLARITY_UPDATER_CONFIG="$XDG_CONFIG_HOME/clarity/updates.json"
+    export HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME CLARITY_UPDATER_CONFIG
+    DRY_RUN=false
+    deploy_updater >/dev/null 2>&1
+    [[ -x "$HOME/.local/bin/clarity-updater" ]] || exit 1
+    [[ -f "$XDG_CONFIG_HOME/systemd/user/clarity-update-check.service" ]] || exit 1
+    [[ -f "$XDG_CONFIG_HOME/systemd/user/clarity-update-check.timer" ]] || exit 1
+    [[ -f "$CLARITY_UPDATER_CONFIG" ]] || exit 1
+); then
+    pass "install.sh deploy_updater: installs updater + systemd units cleanly and respects DRY_RUN=true"
+else
+    fail "install.sh deploy_updater: installs updater + systemd units cleanly and respects DRY_RUN=true"
 fi
 
 echo

@@ -1364,6 +1364,32 @@ deploy_autostart_manager() {
     fi
 }
 
+deploy_updater() {
+    local updater_src="$SCRIPT_DIR/scripts/clarity-updater"
+    local service_src="$SCRIPT_DIR/system/clarity-update-check.service"
+    local timer_src="$SCRIPT_DIR/system/clarity-update-check.timer"
+    local cfg_home="${XDG_CONFIG_HOME:-$HOME/.config}"
+    local unit_dir="$cfg_home/systemd/user"
+    if [[ -f "$updater_src" ]]; then
+        log "Installing Clarity Updater to $HOME/.local/bin/clarity-updater"
+        run mkdir -p "$HOME/.local/bin"
+        run install -Dm755 "$updater_src" "$HOME/.local/bin/clarity-updater"
+    fi
+    if [[ -f "$service_src" ]]; then
+        log "Installing clarity-update-check.service to $unit_dir/clarity-update-check.service"
+        run mkdir -p "$unit_dir"
+        run install -Dm644 "$service_src" "$unit_dir/clarity-update-check.service"
+    fi
+    if [[ -f "$timer_src" ]]; then
+        log "Installing clarity-update-check.timer to $unit_dir/clarity-update-check.timer"
+        run mkdir -p "$unit_dir"
+        run install -Dm644 "$timer_src" "$unit_dir/clarity-update-check.timer"
+    fi
+    if [[ "$DRY_RUN" != "true" && -x "$HOME/.local/bin/clarity-updater" ]] && command -v python3 >/dev/null 2>&1; then
+        "$HOME/.local/bin/clarity-updater" init-config --merge >/dev/null 2>&1 || true
+    fi
+}
+
 deploy_pkg_manager() {
     local pkg_src="$SCRIPT_DIR/scripts/pkg"
     [[ -f "$pkg_src" ]] || return
@@ -1384,6 +1410,11 @@ activate_autostart_session() {
         return 0
     fi
     try systemctl --user daemon-reload
+    local unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+    if [[ -f "$unit_dir/clarity-update-check.timer" ]]; then
+        log "Enabling clarity-update-check.timer (daily background update check)"
+        try systemctl --user enable --now clarity-update-check.timer
+    fi
     if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" && -n "${WAYLAND_DISPLAY:-}" ]]; then
         export XDG_CURRENT_DESKTOP="Hyprland"
         export XDG_SESSION_TYPE="wayland"
@@ -2405,6 +2436,7 @@ step_deploy_helpers() {
     deploy_desktop_helper
     deploy_app_launch_helper
     deploy_autostart_manager
+    deploy_updater
     deploy_pkg_manager
 }
 

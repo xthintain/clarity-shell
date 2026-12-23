@@ -3,6 +3,7 @@
 mod async_util;
 mod pages_core;
 mod pages_managers;
+mod pages_updates;
 mod prefs;
 mod shortcuts;
 mod sound;
