@@ -362,11 +362,24 @@ impl Inner {
         let target = sel[0].clone();
         let initial_name = target.name.clone();
         self.prompt_text_dialog("重命名", &initial_name, "确定", move |inner, new_name| {
-            if new_name == target.name || new_name.contains('/') {
+            if new_name == target.name {
+                return;
+            }
+            if new_name.is_empty()
+                || new_name == "."
+                || new_name == ".."
+                || new_name.contains('/')
+                || new_name.contains('\0')
+            {
+                inner.flash_status(&format!("重命名失败: 无效名称 \"{new_name}\""));
                 return;
             }
             let parent = python_parent(&target.path);
             let dst = parent.join(new_name);
+            if fs::symlink_metadata(&dst).is_ok() {
+                inner.flash_status(&format!("重命名失败: 目标 \"{new_name}\" 已存在"));
+                return;
+            }
             match fs::rename(&target.path, &dst) {
                 Ok(()) => {
                     inner.load_directory_async();

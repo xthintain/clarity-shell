@@ -17,6 +17,7 @@ Item {
     // Absolute screen-space origin of the layer surface this icon lives in.
     // mapToItem() only yields surface-local coordinates; without the origin the
     // menu would be placed against (0,0) of the screen.
+    property var hostScreen: null
     property real hostX: 0
     property real hostY: 0
 
@@ -39,6 +40,7 @@ Item {
     // is rendered by panels/TrayMenuPopup.qml from the same DBusMenu tree.
     // All we have to do here is hand over the item plus a screen position.
     function openMenu() {
+        DockState.clearPreview();
         if (!root.hasMenu) {
             TrayMenuState.record(root.item, "fallback");
             root.activated();          // no menu -> behave like a left click
@@ -49,6 +51,8 @@ Item {
         // vanish under the user (the context menu is anchored above it).
         if (!root.compact)
             ShellState.closeAll();
+        if (root.hostScreen)
+            TrayState.popupScreen = root.hostScreen;
         var p = root.mapToItem(null, root.width / 2, root.height / 2);
         // Inside the overflow popup the menu is anchored to the popup's top
         // edge, not the icon centre: the popup stays mapped and a menu growing
@@ -113,6 +117,7 @@ Item {
                     root.openMenu();
                 } else if (mouse.button === Qt.MiddleButton) {
                     TrayMenuState.closeMenu();
+                    DockState.clearPreview();
                     ShellState.closeAll();
                     root.secondaryActivated();
                 } else if (root.hasMenu && root.onlyMenu) {
@@ -120,6 +125,7 @@ Item {
                     root.openMenu();
                 } else {
                     TrayMenuState.closeMenu();
+                    DockState.clearPreview();
                     ShellState.closeAll();
                     root.activated();
                 }

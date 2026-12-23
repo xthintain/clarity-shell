@@ -5,6 +5,7 @@ pragma Singleton
 import QtQuick
 import Quickshell
 import Quickshell.Io
+import Quickshell.Services.Pipewire
 
 Item {
     id: root
@@ -65,6 +66,21 @@ Item {
     function _validId(id) {
         var n = Number(id);
         return isFinite(n) && Math.floor(n) === n && n > 0;
+    }
+
+    function _nodeById(id) {
+        var target = Number(id);
+        if (!isFinite(target))
+            return null;
+        var list = Pipewire.nodes ? Pipewire.nodes.values : [];
+        if (!list)
+            return null;
+        for (var i = 0; i < list.length; i++) {
+            var n = list[i];
+            if (n && n.id === target)
+                return n;
+        }
+        return null;
     }
 
     function _pct(v) {
@@ -129,29 +145,69 @@ Item {
         var pct = root._pct(v);
         if (pct === "")
             return;
-        root._runSteps([["wpctl", "set-volume", String(Math.floor(Number(id))), pct]]);
+        var nidStr = String(Math.floor(Number(id)));
+        if (root.hasWpctl) {
+            root._runSteps([["wpctl", "set-volume", nidStr, pct]]);
+            return;
+        }
+        var n = root._nodeById(id);
+        var serial = (n && n.properties && n.properties["object.serial"] !== undefined && n.properties["object.serial"] !== null)
+            ? String(n.properties["object.serial"]) : "";
+        root._runSteps([["sh", "-c",
+            "idx=$(LC_ALL=C pactl list sink-inputs 2>/dev/null | awk -v serial=\"$1\" -v nid=\"$2\" '"
+            + "/^Sink Input #[0-9]+/ { id = substr($3, 2); next } "
+            + "id != \"\" && serial != \"\" && $1 == \"object.serial\" && $2 == \"=\" && $3 == (\"\\\"\" serial \"\\\"\") { s = id; exit } "
+            + "id != \"\" && nid != \"\" && n == \"\" && $1 == \"node.id\" && $2 == \"=\" && $3 == (\"\\\"\" nid \"\\\"\") { n = id } "
+            + "END { if (s != \"\") print s; else if (n != \"\") print n }"
+            + "'); [ -n \"$idx\" ] && pactl set-sink-input-volume \"$idx\" \"$3\"",
+            "_", serial, nidStr, pct]]);
     }
 
     function setDefaultSink(id) {
         if (!root._validId(id))
             return;
-        root._runSteps([["wpctl", "set-default", String(Math.floor(Number(id)))]]);
+        if (root.hasWpctl) {
+            root._runSteps([["wpctl", "set-default", String(Math.floor(Number(id)))]]);
+            return;
+        }
+        var n = root._nodeById(id);
+        if (n && n.name)
+            root._runSteps([["pactl", "set-default-sink", String(n.name)]]);
     }
 
     function setDefaultSource(id) {
         if (!root._validId(id))
             return;
-        root._runSteps([["wpctl", "set-default", String(Math.floor(Number(id)))]]);
+        if (root.hasWpctl) {
+            root._runSteps([["wpctl", "set-default", String(Math.floor(Number(id)))]]);
+            return;
+        }
+        var n = root._nodeById(id);
+        if (n && n.name)
+            root._runSteps([["pactl", "set-default-source", String(n.name)]]);
     }
 
     // Atomically switch default output and/or input device (used on headset
     // hotplug so sink and source switches never overwrite each other's batch).
     function setDefaultDevices(sinkId, sourceId) {
         var steps = [];
-        if (root._validId(sinkId))
-            steps.push(["wpctl", "set-default", String(Math.floor(Number(sinkId)))]);
-        if (root._validId(sourceId))
-            steps.push(["wpctl", "set-default", String(Math.floor(Number(sourceId)))]);
+        if (root.hasWpctl) {
+            if (root._validId(sinkId))
+                steps.push(["wpctl", "set-default", String(Math.floor(Number(sinkId)))]);
+            if (root._validId(sourceId))
+                steps.push(["wpctl", "set-default", String(Math.floor(Number(sourceId)))]);
+        } else {
+            if (root._validId(sinkId)) {
+                var sk = root._nodeById(sinkId);
+                if (sk && sk.name)
+                    steps.push(["pactl", "set-default-sink", String(sk.name)]);
+            }
+            if (root._validId(sourceId)) {
+                var sr = root._nodeById(sourceId);
+                if (sr && sr.name)
+                    steps.push(["pactl", "set-default-source", String(sr.name)]);
+            }
+        }
         if (steps.length > 0)
             root._runSteps(steps);
     }

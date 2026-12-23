@@ -91,6 +91,7 @@ pub struct ProcInfo {
     pub nice: i64,
     pub cmdline: String,
     pub role: String,
+    pub starttime: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -277,6 +278,21 @@ fn open_and_read(path: &Path, bufsize: usize) -> std::io::Result<Vec<u8>> {
     let n = file.read(&mut buf)?;
     buf.truncate(n);
     Ok(buf)
+}
+
+/// Read the live `starttime` field from `/proc/<pid>/stat`.
+pub fn read_proc_starttime(pid: i32) -> Option<Vec<u8>> {
+    let raw = open_and_read(Path::new(&format!("/proc/{pid}/stat")), 512).ok()?;
+    parse_proc_stat(&raw).map(|p| p.starttime)
+}
+
+/// Return `true` iff `expected` is non-empty and matches the live `starttime`
+/// of `pid` in `/proc/<pid>/stat`.
+pub fn proc_starttime_matches(pid: i32, expected: &[u8]) -> bool {
+    if expected.is_empty() {
+        return false;
+    }
+    read_proc_starttime(pid).as_deref() == Some(expected)
 }
 
 fn read_cmdline_raw(path: &Path, bufsize: usize) -> std::io::Result<Vec<u8>> {
@@ -743,7 +759,8 @@ impl SystemCollector {
             let Some(parsed) = parse_proc_stat(&raw) else {
                 continue;
             };
-            let key = (pid, parsed.starttime.clone());
+            let starttime = parsed.starttime;
+            let key = (pid, starttime.clone());
             seen_keys.insert(key.clone());
             let state = parsed.state;
             let ppid = parsed.ppid;
@@ -824,6 +841,7 @@ impl SystemCollector {
                 nice,
                 cmdline,
                 role,
+                starttime,
             });
         }
 
@@ -1079,6 +1097,21 @@ mod tests {
             infer_proc_role("x", "/usr/bin/chrome --type=renderer --type=zygote"),
             "渲染器"
         );
+    }
+
+    #[test]
+    fn read_proc_starttime_matches_self_and_rejects_mismatch() {
+        let pid = std::process::id() as i32;
+        let self_stat = open_and_read(Path::new("/proc/self/stat"), 512)
+            .expect("read /proc/self/stat");
+        let parsed = parse_proc_stat(&self_stat).expect("parse /proc/self/stat");
+        let live = read_proc_starttime(pid).expect("read_proc_starttime(self)");
+        assert!(!live.is_empty());
+        assert_eq!(live, parsed.starttime);
+        assert!(proc_starttime_matches(pid, &live));
+        assert!(!proc_starttime_matches(pid, b"0"));
+        assert!(!proc_starttime_matches(pid, b""));
+        assert_eq!(read_proc_starttime(-1), None);
     }
 
     #[test]

@@ -30,6 +30,34 @@ Item {
         return isFinite(n) ? n : NaN;
     }
 
+    // Format pactl output like wpctl ("Volume: 0.XX [MUTED]") so the OSD
+    // parser works on both WirePlumber (wpctl) and PulseAudio/pipewire-pulse (pactl).
+    function _pactlRead(kind) {
+        var target = (kind === "source") ? "@DEFAULT_SOURCE@" : "@DEFAULT_SINK@";
+        var gvol = (kind === "source") ? "get-source-volume" : "get-sink-volume";
+        var gmute = (kind === "source") ? "get-source-mute" : "get-sink-mute";
+        return "p=$(pactl " + gvol + " " + target + " 2>/dev/null | grep -o '[0-9]\\+%' | head -n1 | tr -d '%'); "
+            + "m=$(pactl " + gmute + " " + target + " 2>/dev/null | grep -qi yes && echo ' [MUTED]' || true); "
+            + "[ -n \"$p\" ] && awk -v p=\"$p\" -v m=\"$m\" 'BEGIN{printf \"Volume: %.2f%s\\n\", p/100, m}'";
+    }
+
+    function _volumeUpCmd() {
+        return "if command -v wpctl >/dev/null 2>&1; then "
+            + "wpctl set-mute @DEFAULT_AUDIO_SINK@ 0 && wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+ && wpctl get-volume @DEFAULT_AUDIO_SINK@; "
+            + "elif command -v pactl >/dev/null 2>&1; then "
+            + "pactl set-sink-mute @DEFAULT_SINK@ 0 && "
+            + "cur=$(pactl get-sink-volume @DEFAULT_SINK@ 2>/dev/null | grep -o '[0-9]\\+%' | head -n1 | tr -d '%'); "
+            + "if [ -n \"$cur\" ]; then next=$((cur + 5)); [ \"$next\" -gt 100 ] && next=100; "
+            + "pactl set-sink-volume @DEFAULT_SINK@ \"${next}%\"; fi && " + ipcRoot._pactlRead("sink") + "; fi";
+    }
+
+    function _volumeDownCmd() {
+        return "if command -v wpctl >/dev/null 2>&1; then "
+            + "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%- && wpctl get-volume @DEFAULT_AUDIO_SINK@; "
+            + "elif command -v pactl >/dev/null 2>&1; then "
+            + "pactl set-sink-volume @DEFAULT_SINK@ -5% && " + ipcRoot._pactlRead("sink") + "; fi";
+    }
+
     // ---- core: liveness probe + reload --------------------------------
     IpcHandler {
         target: "core"
@@ -186,14 +214,14 @@ Item {
                 return "ok";
             }
             if (k === "dockIconSize") {
-                var ds = Number(v);
-                if (!isFinite(ds)) return "invalid";
+                var ds = ipcRoot._parseFiniteNumber(v);
+                if (isNaN(ds)) return "invalid";
                 ShellState.dockIconSize = Math.max(20, Math.min(48, Math.round(ds)));
                 return "ok";
             }
             if (k === "toastCount") {
-                var tc = Number(v);
-                if (!isFinite(tc)) return "invalid";
+                var tc = ipcRoot._parseFiniteNumber(v);
+                if (isNaN(tc)) return "invalid";
                 ShellState.toastCount = Math.max(1, Math.min(10, Math.round(tc)));
                 return "ok";
             }
@@ -210,15 +238,15 @@ Item {
                 return "ok";
             }
             if (k === "keyRepeatRate") {
-                var rr = Number(v);
-                if (!isFinite(rr)) return "invalid";
+                var rr = ipcRoot._parseFiniteNumber(v);
+                if (isNaN(rr)) return "invalid";
                 ShellState.keyRepeatRate = Math.max(10, Math.min(80, Math.round(rr)));
                 ShellState.hasCustomKeyRepeat = true;
                 return "ok";
             }
             if (k === "keyRepeatDelay") {
-                var rd = Number(v);
-                if (!isFinite(rd)) return "invalid";
+                var rd = ipcRoot._parseFiniteNumber(v);
+                if (isNaN(rd)) return "invalid";
                 ShellState.keyRepeatDelay = Math.max(100, Math.min(1000, Math.round(rd)));
                 ShellState.hasCustomKeyRepeat = true;
                 return "ok";
@@ -233,8 +261,8 @@ Item {
             }
             if (k === "idleDimTimeout" || k === "idleLockTimeout"
                     || k === "idleDpmsTimeout" || k === "idleSuspendTimeout") {
-                var secs = Number(v);
-                if (!isFinite(secs)) return "invalid";
+                var secs = ipcRoot._parseFiniteNumber(v);
+                if (isNaN(secs)) return "invalid";
                 var clamped = Math.max(0, Math.min(86400, Math.round(secs)));
                 if (k === "idleDimTimeout") ShellState.idleDimTimeout = clamped;
                 else if (k === "idleLockTimeout") ShellState.idleLockTimeout = clamped;
@@ -873,31 +901,12 @@ Item {
             return "pong";
         }
 
-        // Format pactl output like wpctl ("Volume: 0.XX [MUTED]") so the OSD
-        // parser works on both WirePlumber (wpctl) and PulseAudio/pipewire-pulse (pactl).
-        function _pactlRead(kind: string): string {
-            var target = (kind === "source") ? "@DEFAULT_SOURCE@" : "@DEFAULT_SINK@";
-            var gvol = (kind === "source") ? "get-source-volume" : "get-sink-volume";
-            var gmute = (kind === "source") ? "get-source-mute" : "get-sink-mute";
-            return "p=$(pactl " + gvol + " " + target + " 2>/dev/null | grep -o '[0-9]\\+%' | head -n1 | tr -d '%'); "
-                + "m=$(pactl " + gmute + " " + target + " 2>/dev/null | grep -qi yes && echo ' [MUTED]' || true); "
-                + "[ -n \"$p\" ] && awk -v p=\"$p\" -v m=\"$m\" 'BEGIN{printf \"Volume: %.2f%s\\n\", p/100, m}'";
-        }
-
         function volumeUp(): void {
-            osdRunner.run("volume",
-                "if command -v wpctl >/dev/null 2>&1; then "
-                + "wpctl set-mute @DEFAULT_AUDIO_SINK@ 0 && wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+ && wpctl get-volume @DEFAULT_AUDIO_SINK@; "
-                + "elif command -v pactl >/dev/null 2>&1; then "
-                + "pactl set-sink-mute @DEFAULT_SINK@ 0 && pactl set-sink-volume @DEFAULT_SINK@ +5% && " + _pactlRead("sink") + "; fi");
+            osdRunner.run("volume", ipcRoot._volumeUpCmd());
         }
 
         function volumeDown(): void {
-            osdRunner.run("volume",
-                "if command -v wpctl >/dev/null 2>&1; then "
-                + "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%- && wpctl get-volume @DEFAULT_AUDIO_SINK@; "
-                + "elif command -v pactl >/dev/null 2>&1; then "
-                + "pactl set-sink-volume @DEFAULT_SINK@ -5% && " + _pactlRead("sink") + "; fi");
+            osdRunner.run("volume", ipcRoot._volumeDownCmd());
         }
 
         function mute(): void {
@@ -905,7 +914,7 @@ Item {
                 "if command -v wpctl >/dev/null 2>&1; then "
                 + "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle && wpctl get-volume @DEFAULT_AUDIO_SINK@; "
                 + "elif command -v pactl >/dev/null 2>&1; then "
-                + "pactl set-sink-mute @DEFAULT_SINK@ toggle && " + _pactlRead("sink") + "; fi");
+                + "pactl set-sink-mute @DEFAULT_SINK@ toggle && " + ipcRoot._pactlRead("sink") + "; fi");
         }
 
         function micMute(): void {
@@ -913,7 +922,7 @@ Item {
                 "if command -v wpctl >/dev/null 2>&1; then "
                 + "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle && wpctl get-volume @DEFAULT_AUDIO_SOURCE@; "
                 + "elif command -v pactl >/dev/null 2>&1; then "
-                + "pactl set-source-mute @DEFAULT_SOURCE@ toggle && " + _pactlRead("source") + "; fi");
+                + "pactl set-source-mute @DEFAULT_SOURCE@ toggle && " + ipcRoot._pactlRead("source") + "; fi");
         }
 
         function brightnessUp(): void {
@@ -1189,16 +1198,11 @@ Item {
         }
 
         function volumeUp(): void {
-            osdRunner.run("volume",
-                "wpctl set-mute @DEFAULT_AUDIO_SINK@ 0 && "
-                + "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+ && "
-                + "wpctl get-volume @DEFAULT_AUDIO_SINK@");
+            osdRunner.run("volume", ipcRoot._volumeUpCmd());
         }
 
         function volumeDown(): void {
-            osdRunner.run("volume",
-                "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%- && "
-                + "wpctl get-volume @DEFAULT_AUDIO_SINK@");
+            osdRunner.run("volume", ipcRoot._volumeDownCmd());
         }
 
         function mute(): void {

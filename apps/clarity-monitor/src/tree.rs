@@ -483,6 +483,7 @@ mod tests {
             nice: 0,
             cmdline: name.to_string(),
             role: infer_proc_role(name, name),
+            starttime: Vec::new(),
         }
     }
 

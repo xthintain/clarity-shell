@@ -489,7 +489,7 @@ preflight_platform() {
     local pkg min repo_ver
     for pkg in hyprland quickshell; do
         [[ "$pkg" == "hyprland" ]] && min="$HYPR_MIN" || min="$QS_MIN"
-        repo_ver="$(LC_ALL=C pacman -Si "$pkg" 2>/dev/null | awk -F': *' '/^Version/{print $2; exit}')"
+        repo_ver="$(LC_ALL=C pacman -Si "$pkg" 2>/dev/null | awk -F': *' '/^Version/{print $2; exit}' || true)"
         repo_ver="${repo_ver#*:}"
         repo_ver="${repo_ver%%-*}"
         if [[ -z "$repo_ver" ]]; then
@@ -506,7 +506,7 @@ arch_packages() {
         hyprland hyprpm hyprpaper hyprlock hyprsunset hyprland-guiutils
         quickshell
         kitty thunar gtk4 libadwaita vte4 python-gobject python-cairo
-        grim wl-clipboard cliphist imagemagick libnotify
+        grim wl-clipboard cliphist imagemagick libnotify squashfs-tools
         jq brightnessctl playerctl curl
         pipewire pipewire-pulse wireplumber
         networkmanager wpa_supplicant bluez bluez-utils linux-firmware
@@ -530,7 +530,7 @@ fedora_packages() {
         quickshell
         kitty Thunar gtk4 libadwaita vte291-gtk4 python3 python3-gobject python3-cairo
         cargo rustc gtk4-devel libadwaita-devel vte291-gtk4-devel cairo-devel glib2-devel gdk-pixbuf2-devel
-        grim wl-clipboard cliphist ImageMagick libnotify
+        grim wl-clipboard cliphist ImageMagick libnotify squashfs-tools
         jq brightnessctl playerctl curl dbus-tools
         pipewire pipewire-pulseaudio wireplumber
         NetworkManager NetworkManager-wifi NetworkManager-ppp wpa_supplicant linux-firmware bluez
@@ -922,10 +922,10 @@ check_versions() {
 
     local hypr_ver qs_ver
     if command -v Hyprland >/dev/null 2>&1; then
-        hypr_ver="$(Hyprland --version 2>/dev/null | awk '/^Hyprland /{print $2; exit}')"
+        hypr_ver="$(Hyprland --version 2>/dev/null | awk '/^Hyprland /{print $2; exit}' || true)"
     fi
     if command -v qs >/dev/null 2>&1; then
-        qs_ver="$(qs --version 2>/dev/null | awk '/^Quickshell /{print $2; exit}')"
+        qs_ver="$(qs --version 2>/dev/null | awk '/^Quickshell /{print $2; exit}' || true)"
     fi
 
     if [[ -z "${hypr_ver:-}" || -z "${qs_ver:-}" ]]; then
@@ -2717,7 +2717,12 @@ execute_step_attempt() {
         }
         trap '_step_on_err "$LINENO" "${FUNCNAME[0]:-main}" "$BASH_COMMAND"' ERR
 
-        "$fn"
+        local _fn_rc=0
+        "$fn" || _fn_rc=$?
+        if (( _fn_rc != 0 )); then
+            _step_write_meta "$_fn_rc" "$LINENO" "$fn" "$fn" ""
+            exit "$_fn_rc"
+        fi
 
         {
             local _v
@@ -3032,8 +3037,10 @@ main() {
         fi
 
         executed_cnt=$((executed_cnt + 1))
-        if ! run_step "$sid" "$fn" "$desc" "$step_idx" "$total_steps"; then
-            exit $?
+        local rc=0
+        run_step "$sid" "$fn" "$desc" "$step_idx" "$total_steps" || rc=$?
+        if (( rc != 0 )); then
+            exit "$rc"
         fi
     done
 

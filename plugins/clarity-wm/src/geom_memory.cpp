@@ -417,6 +417,17 @@ namespace Clarity::GeomMemory {
             g_writeCv.notify_all();
             if (worker.joinable())
                 worker.join();
+
+            std::optional<std::pair<std::filesystem::path, std::string>> leftover;
+            {
+                std::lock_guard<std::mutex> lk(g_writeMtx);
+                if (g_pendingWrite.has_value()) {
+                    leftover = std::move(*g_pendingWrite);
+                    g_pendingWrite.reset();
+                }
+            }
+            if (leftover.has_value())
+                writePayloadSync(leftover->first, leftover->second);
         }
 
     } // namespace

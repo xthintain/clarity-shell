@@ -1264,6 +1264,328 @@ else
     fail "clarity-app-launch: Exec parsing, exe resolution, failure reporting, and safe unlock-lock"
 fi
 
+# 6s. install.sh: main() propagates non-zero run_step exit status (T003-03)
+if (
+    set -euo pipefail
+    rc=0
+    (
+        export CLARITY_STATE_DIR="$UT_DIR/install-exit-ut"
+        export CLARITY_LOG_DIR="$UT_DIR/install-exit-ut/logs"
+        # shellcheck disable=SC1091
+        source "$ROOT/install.sh"
+        DRY_RUN=false
+        ASSUME_YES=true
+        detect_distro() { FAMILY=arch; DISTRO_ID=arch; PRETTY_NAME="Arch Linux"; }
+        preflight_platform() { return 0; }
+        check_environment() { return 0; }
+        ut_fail_step() { return 42; }
+        INSTALL_STEPS=("fail_step|ut_fail_step|Synthetic failing step")
+        main --yes --only fail_step >/dev/null 2>&1
+    ) || rc=$?
+    [[ "$rc" -eq 42 ]] \
+        && grep -Fq "OVERALL=failed" "$UT_DIR/install-exit-ut/install-snapshot.state" \
+        && grep -Fq "STEP|fail_step|failed|" "$UT_DIR/install-exit-ut/install-snapshot.state"
+); then
+    pass "install.sh: main() propagates non-zero run_step exit status"
+else
+    fail "install.sh: main() propagates non-zero run_step exit status"
+fi
+
+# 6t. install.sh: preflight_platform handles pacman -Si non-zero under set -euo pipefail (T003-04)
+if (
+    set -euo pipefail
+    mkdir -p "$UT_DIR/preflight-bin"
+    cat > "$UT_DIR/preflight-bin/pacman" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "-Si" ]]; then
+    exit 1
+fi
+exit 1
+EOF
+    chmod +x "$UT_DIR/preflight-bin/pacman"
+    export PATH="$UT_DIR/preflight-bin:$PATH"
+    # shellcheck disable=SC1091
+    source "$ROOT/install.sh"
+    FAMILY=arch
+    DISTRO_ID=arch
+    DISTRO_LIKE=arch
+    SKIP_VERSION_CHECK=false
+    SKIP_DEPS=false
+    err_log="$UT_DIR/preflight-stderr.log"
+    CLARITY_OSTREE_MARKER="$UT_DIR/no-ostree" preflight_platform 2>"$err_log"
+    grep -Fq "pacman has no 'hyprland'" "$err_log" \
+        && grep -Fq "pacman has no 'quickshell'" "$err_log"
+); then
+    pass "install.sh: preflight_platform warns and returns 0 when pacman -Si exits non-zero"
+else
+    fail "install.sh: preflight_platform warns and returns 0 when pacman -Si exits non-zero"
+fi
+
+# 6u. clarity-desktop-helper: tar escape rejection, harmless ./ dir acceptance, dst_bin pre-validation, and dir overlap rejection (T003-02, T003-07)
+if PYTHONDONTWRITEBYTECODE=1 python3 - "$ROOT/scripts/clarity-desktop-helper" "$UT_DIR/desktop-sec-ut" <<'PYEOF'
+import importlib.machinery, importlib.util, io, json, os, subprocess, sys, tarfile
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+helper, base = Path(sys.argv[1]), Path(sys.argv[2])
+fake_home = base / "home"
+apps_target = fake_home / "Applications"
+dl_dir = fake_home / "Downloads"
+dl_dir.mkdir(parents=True, exist_ok=True)
+apps_target.mkdir(parents=True, exist_ok=True)
+
+env = {
+    **os.environ,
+    "HOME": str(fake_home),
+    "XDG_DATA_HOME": str(fake_home / ".local" / "share"),
+    "XDG_CACHE_HOME": str(fake_home / ".cache"),
+    "PYTHONDONTWRITEBYTECODE": "1",
+}
+
+loader = importlib.machinery.SourceFileLoader("clarity_desktop_helper_ut", str(helper))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+
+def make_tar(path: Path, entries: list[tuple]) -> Path:
+    with tarfile.open(path, "w:gz") as tf:
+        for entry in entries:
+            kind, name = entry[0], entry[1]
+            ti = tarfile.TarInfo(name=name)
+            if kind == "file":
+                data = entry[2]
+                ti.size = len(data)
+                ti.mode = entry[3] if len(entry) > 3 else 0o644
+                tf.addfile(ti, io.BytesIO(data))
+            elif kind == "dir":
+                ti.type = tarfile.DIRTYPE
+                ti.mode = 0o755
+                tf.addfile(ti)
+            elif kind == "sym":
+                ti.type = tarfile.SYMTYPE
+                ti.linkname = entry[2]
+                tf.addfile(ti)
+            elif kind == "fifo":
+                ti.type = tarfile.FIFOTYPE
+                ti.mode = 0o644
+                tf.addfile(ti)
+    return path
+
+elf_bytes = b"\x7fELF" + b"\x00" * 64
+outside_marker = base / "outside-evil.txt"
+
+# 1. Malicious archives must be rejected without writing outside staging_dir
+bad_cases = {
+    "escape-sym": [
+        ("file", "pkg/app", elf_bytes, 0o755),
+        ("sym", "pkg/escape", "../../outside-evil.txt"),
+    ],
+    "chained-sym": [
+        ("file", "pkg/app", elf_bytes, 0o755),
+        ("sym", "pkg/link1", "sub"),
+        ("sym", "pkg/sub/link2", "../../../outside-evil.txt"),
+    ],
+    "dotdot": [
+        ("file", "pkg/../evil", elf_bytes, 0o755),
+    ],
+    "fifo": [
+        ("file", "pkg/app", elf_bytes, 0o755),
+        ("fifo", "pkg/pipe"),
+    ],
+    "newline": [
+        ("file", "pkg/bad\nname", elf_bytes, 0o755),
+    ],
+    "nondir-dot": [
+        ("file", "./", elf_bytes, 0o755),
+        ("file", "pkg/app", elf_bytes, 0o755),
+    ],
+}
+
+for label, entries in bad_cases.items():
+    arc = make_tar(dl_dir / f"{label}.tar.gz", entries)
+    staging = base / f"stage-{label}"
+    staging.mkdir(parents=True, exist_ok=True)
+    ok, err = mod.extract_archive_full(arc, mod.list_tar_members(arc), staging)
+    assert not ok and err, f"{label} should have been rejected by extract_archive_full"
+    assert not outside_marker.exists(), f"{label} wrote outside staging dir"
+    proc = subprocess.run(
+        [sys.executable, str(helper), "install", "--source", str(arc),
+         "--target-dir", str(apps_target), "--copy-mode", "archive",
+         "--name", f"Bad {label}", "--slug", f"bad-{label}", "--overwrite"],
+        env=env, capture_output=True, text=True, check=False,
+    )
+    assert proc.returncode != 0, f"{label} install should have failed: {proc.stdout}"
+    assert not outside_marker.exists(), f"{label} install wrote outside target"
+
+# 2. Harmless root directory entries ('.' and './') must be accepted
+dot_tar = make_tar(dl_dir / "DotRoot-1.0.tar.gz", [
+    ("dir", "."),
+    ("dir", "./"),
+    ("dir", "./dotapp"),
+    ("file", "./dotapp/dotapp", elf_bytes, 0o755),
+])
+dot_stage = base / "stage-dot-ok"
+dot_stage.mkdir(parents=True, exist_ok=True)
+ok_dot, err_dot = mod.extract_archive_full(dot_tar, mod.list_tar_members(dot_tar), dot_stage)
+assert ok_dot and (dot_stage / "dotapp" / "dotapp").is_file(), err_dot
+
+inst_ok = subprocess.run(
+    [sys.executable, str(helper), "install", "--source", str(dot_tar),
+     "--target-dir", str(apps_target), "--copy-mode", "archive",
+     "--archive-exec", "dotapp", "--name", "Dot App", "--slug", "dotapp"],
+    env=env, capture_output=True, text=True, check=True,
+)
+inst_json = json.loads(inst_ok.stdout)
+assert inst_json["ok"] is True, inst_json
+dst_root = Path(inst_json["entry"]["installedRoot"])
+assert (dst_root / "dotapp").is_file()
+
+# 3. dst_bin pre-validation: failed --overwrite must preserve existing dst_root sentinel (T003-07)
+sentinel = dst_root / "keep.txt"
+sentinel.write_text("preserve-me", encoding="utf-8")
+for bad_exec in ("does-not-exist", "../escape"):
+    fail_ov = subprocess.run(
+        [sys.executable, str(helper), "install", "--source", str(dot_tar),
+         "--target-dir", str(apps_target), "--copy-mode", "archive",
+         "--archive-exec", bad_exec, "--name", "Dot App", "--slug", "dotapp", "--overwrite"],
+        env=env, capture_output=True, text=True, check=False,
+    )
+    assert fail_ov.returncode != 0, f"expected failure for --archive-exec {bad_exec}: {fail_ov.stdout}"
+    assert sentinel.is_file() and sentinel.read_text("utf-8") == "preserve-me", f"sentinel lost for {bad_exec}"
+
+# 4. dir mode ancestor/descendant overlap rejection (T003-07)
+overlap_root = fake_home / "OverlapApps"
+outer_dir = overlap_root / "outer"
+inner_dir = outer_dir / "inner"
+inner_dir.mkdir(parents=True, exist_ok=True)
+outer_bin = outer_dir / "outer-bin"
+inner_bin = inner_dir / "inner-bin"
+outer_bin.write_bytes(elf_bytes)
+inner_bin.write_bytes(elf_bytes)
+outer_keep = outer_dir / "keep-outer.txt"
+outer_keep.write_text("outer-intact", encoding="utf-8")
+
+# dst_root (OverlapApps/outer) is ancestor of src_parent (OverlapApps/outer/inner)
+ov_anc = subprocess.run(
+    [sys.executable, str(helper), "install", "--source", str(inner_bin),
+     "--target-dir", str(overlap_root), "--copy-mode", "dir",
+     "--name", "Outer", "--slug", "outer", "--overwrite"],
+    env=env, capture_output=True, text=True, check=False,
+)
+assert ov_anc.returncode != 0, f"ancestor overlap should fail: {ov_anc.stdout}"
+assert outer_keep.read_text("utf-8") == "outer-intact"
+
+# dst_root (OverlapApps/outer/nested) is descendant of src_parent (OverlapApps/outer)
+ov_desc = subprocess.run(
+    [sys.executable, str(helper), "install", "--source", str(outer_bin),
+     "--target-dir", str(outer_dir), "--copy-mode", "dir",
+     "--name", "Nested", "--slug", "nested", "--overwrite"],
+    env=env, capture_output=True, text=True, check=False,
+)
+assert ov_desc.returncode != 0, f"descendant overlap should fail: {ov_desc.stdout}"
+assert outer_keep.read_text("utf-8") == "outer-intact"
+PYEOF
+then
+    pass "clarity-desktop-helper: rejects tar escapes/specials, accepts ./ dir, preserves dst_root, rejects dir overlap"
+else
+    fail "clarity-desktop-helper: rejects tar escapes/specials, accepts ./ dir, preserves dst_root, rejects dir overlap"
+fi
+
+# 6v. clarity-autostart-helper: newline injection rejection & ExecStart= escaping (T003-06)
+if PYTHONDONTWRITEBYTECODE=1 python3 - "$ROOT/scripts/clarity-autostart-helper" "$UT_DIR/autostart-sec-ut" <<'PYEOF'
+import json, os, subprocess, sys
+from pathlib import Path
+
+helper, base = Path(sys.argv[1]), Path(sys.argv[2])
+cfg_home = base / "config"
+data_home = base / "share"
+systemd_dir = cfg_home / "systemd" / "user"
+cfg_home.mkdir(parents=True, exist_ok=True)
+data_home.mkdir(parents=True, exist_ok=True)
+
+env = {
+    **os.environ,
+    "HOME": str(base),
+    "XDG_CONFIG_HOME": str(cfg_home),
+    "XDG_DATA_HOME": str(data_home),
+    "CLARITY_NO_SYSTEMCTL": "1",
+    "CLARITY_SKIP_SYS_AUTOSTART": "1",
+    "PYTHONDONTWRITEBYTECODE": "1",
+}
+
+# 1. Control-char / newline injection rejected across header and exec fields
+for field, val in (
+    ("--name", "Evil\nExecStart=/bin/evil"),
+    ("--comment", "Note\nExecStart=/bin/evil"),
+    ("--icon", "icon\nExecStart=/bin/evil"),
+    ("--exec", "/bin/echo ok\nExecStart=/bin/evil"),
+):
+    args = [sys.executable, str(helper), "add", "--name", "Safe", "--exec", "/bin/echo ok", "--slug", "inj-test"]
+    if field in ("--name", "--exec"):
+        idx = args.index(field)
+        args[idx + 1] = val
+    else:
+        args.extend([field, val])
+    p = subprocess.run(args, env=env, capture_output=True, text=True, check=False)
+    assert p.returncode != 0, f"{field} injection should fail: {p.stdout}"
+    assert not systemd_dir.exists() or not any(systemd_dir.glob("*.service")), f"{field} wrote a unit file!"
+
+# 2. '%' and '$' escaped properly inside ExecStart= without raw newlines
+p_esc = subprocess.run(
+    [sys.executable, str(helper), "add", "--name", "Escape Test", "--slug", "esc-test",
+     "--exec", "/bin/echo 100% $HOME"],
+    env=env, capture_output=True, text=True, check=True,
+)
+res = json.loads(p_esc.stdout)
+assert res["ok"] is True, res
+unit_text = Path(res["path"]).read_text("utf-8")
+exec_lines = [ln for ln in unit_text.splitlines() if ln.startswith("ExecStart=")]
+assert len(exec_lines) == 1, unit_text
+exec_line = exec_lines[0]
+assert "100%%" in exec_line and "$$HOME" in exec_line, exec_line
+# Ensure no unescaped single '%' or '$' remains in ExecStart=
+stripped = exec_line.replace("%%", "").replace("$$", "")
+assert "%" not in stripped and "$" not in stripped, exec_line
+PYEOF
+then
+    pass "clarity-autostart-helper: rejects newline injection and escapes %/$ in ExecStart="
+else
+    fail "clarity-autostart-helper: rejects newline injection and escapes %/$ in ExecStart="
+fi
+
+# 6w. ClipboardState.looksSensitive: JWT, Bearer, credentialed URL, and secret query params (T001-05)
+if command -v node >/dev/null 2>&1; then
+    if node - "$ROOT/quickshell/ClipboardState.qml" <<'JSEOF'
+const fs = require("fs");
+const assert = require("assert");
+
+const src = fs.readFileSync(process.argv[2], "utf8");
+const m = src.match(/^([ \t]*)function looksSensitive\(text\)\s*\{[\s\S]*?^\1\}/m);
+assert.ok(m, "could not extract looksSensitive() from ClipboardState.qml");
+const fn = new Function(`${m[0]}\nreturn looksSensitive;`)();
+
+const cases = [
+  ["eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c", true],
+  ["Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc123def456", true],
+  ["https://alice:s3cr3tPass@example.com/path", true],
+  ["https://example.com/callback?token=abcdef123456", true],
+  ["https://example.com/docs/getting-started", false],
+];
+
+for (const [input, expected] of cases) {
+  const actual = fn(input);
+  assert.strictEqual(actual, expected, `looksSensitive(${JSON.stringify(input)}) => ${actual}, expected ${expected}`);
+}
+JSEOF
+    then
+        pass "ClipboardState.looksSensitive: detects JWT, Bearer, credentialed URL, and secret query params"
+    else
+        fail "ClipboardState.looksSensitive: detects JWT, Bearer, credentialed URL, and secret query params"
+    fi
+else
+    skip "ClipboardState.looksSensitive test (node not installed)"
+fi
+
 echo
 if (( FAIL )); then
     echo "Some checks failed."

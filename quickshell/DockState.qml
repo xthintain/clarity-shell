@@ -2141,8 +2141,7 @@ Item {
     }
 
     // Closes every window of the app across all workspaces using validated
-    // addresses, then safely cleans up a leftover tray/daemon process if the
-    // binary basename is safe.
+    // addresses (respects unsaved-changes prompts; no forced process termination).
     function quitApp(app) {
         if (!app)
             return false;
@@ -2169,25 +2168,6 @@ Item {
             root._optimisticMarkClosed(addrs);
             minRefreshTimer.restart();
             settledRefreshTimer.restart();
-        }
-
-        // Process cleanup for apps that keep a tray/daemon instance alive after
-        // their last window closes. Extract a safe basename and pass it as a
-        // positional argument (never interpolated into the shell script).
-        var bin = "";
-        if (!app.appId || app.appId === "") {
-            var cmdToken = String(app.cmd || "").trim().split(/\s+/)[0] || "";
-            var slash = cmdToken.lastIndexOf("/");
-            bin = slash >= 0 ? cmdToken.slice(slash + 1) : cmdToken;
-        } else {
-            var seg = root._lastDnsSegment(app.appId);
-            if (seg !== "")
-                bin = seg;
-        }
-        if (bin !== "" && root._isSafeBinName(bin)) {
-            Quickshell.execDetached(["sh", "-c",
-                "sleep 1.2; pkill -i -x -- \"$1\" 2>/dev/null || true",
-                "_", bin]);
         }
         return true;
     }

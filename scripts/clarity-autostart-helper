@@ -399,9 +399,43 @@ def cmd_list_apps() -> None:
     jprint({"ok": True, "apps": apps})
 
 
+_SYSTEMD_CTRL_CHARS = ("\r", "\n", "\0")
+_SYSTEMD_QUOTE_CHARS = set(" \t\"'\\;$%&|<>()[]{}*?~!#")
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ch in value for ch in _SYSTEMD_CTRL_CHARS)
+
+
+def _escape_systemd_arg(token: str) -> str:
+    """Escape a single ExecStart= argument according to systemd.syntax(7)."""
+    escaped = (
+        token.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("%", "%%")
+        .replace("$", "$$")
+    )
+    if not token or any(ch in _SYSTEMD_QUOTE_CHARS for ch in token):
+        return f'"{escaped}"'
+    return escaped
+
+
 def cmd_add(args: argparse.Namespace) -> None:
-    name = (args.name or "").strip()
-    exec_cmd = strip_desktop_field_codes((args.exec_cmd or "").strip())
+    raw_name = args.name or ""
+    raw_exec = args.exec_cmd or ""
+    raw_icon = args.icon if args.icon is not None else "system-run-symbolic"
+    raw_comment = args.comment or ""
+    for field_label, field_val in (
+        ("名称", raw_name),
+        ("启动命令", raw_exec),
+        ("图标", raw_icon),
+        ("描述", raw_comment),
+    ):
+        if _has_control_chars(field_val):
+            jprint({"ok": False, "error": f"{field_label}包含非法控制字符"}, 1)
+
+    name = raw_name.strip()
+    exec_cmd = strip_desktop_field_codes(raw_exec.strip())
     if not name:
         jprint({"ok": False, "error": "请填写自启应用名称"}, 1)
     if not exec_cmd:
@@ -415,8 +449,8 @@ def cmd_add(args: argparse.Namespace) -> None:
 
     USER_SYSTEMD_DIR.mkdir(parents=True, exist_ok=True)
     delay = max(0, min(120, int(args.delay or 0)))
-    icon = (args.icon or "system-run-symbolic").strip()
-    comment = (args.comment or "").strip()
+    icon = (raw_icon or "system-run-symbolic").strip()
+    comment = raw_comment.strip()
 
     # Validate executable token formatting for systemd ExecStart (absolute path preferred)
     try:
@@ -425,6 +459,8 @@ def cmd_add(args: argparse.Namespace) -> None:
         jprint({"ok": False, "error": f"启动命令格式无效：{exc}"}, 1)
     if not tokens:
         jprint({"ok": False, "error": "启动命令不能为空"}, 1)
+    if any(_has_control_chars(t) for t in tokens):
+        jprint({"ok": False, "error": "启动命令参数包含非法控制字符"}, 1)
     exe0 = os.path.expanduser(tokens[0])
     if "/" not in exe0:
         resolved = shutil.which(exe0)
@@ -447,10 +483,10 @@ def cmd_add(args: argparse.Namespace) -> None:
                 os.chmod(exe_path, new_mode)
             except OSError as exc:
                 jprint({"ok": False, "error": f"目标程序缺少可执行权限且无法自动赋予 +x：{exe0} ({exc})"}, 1)
+    if _has_control_chars(exe0):
+        jprint({"ok": False, "error": "可执行文件路径包含非法控制字符"}, 1)
     tokens[0] = exe0
-    formatted_exec = " ".join(
-        (f'"{t}"' if any(ch in t for ch in " \t") else t) for t in tokens
-    )
+    formatted_exec = " ".join(_escape_systemd_arg(t) for t in tokens)
 
     lines = [
         "[Unit]",

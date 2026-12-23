@@ -682,7 +682,6 @@ pub struct WindowState {
     devices: RefCell<Vec<DeviceSummary>>,
     selected_uuid: RefCell<String>,
     selected_summary: RefCell<Option<ConnSummary>>,
-    #[allow(dead_code)]
     selected_detail: RefCell<Option<ConnDetail>>,
     show_virtual: Cell<bool>,
     search_text: RefCell<String>,
@@ -1453,6 +1452,7 @@ impl WindowState {
             .find(|c| c.uuid == uuid)
             .cloned();
         self.selected_summary.replace(summary.clone());
+        self.selected_detail.replace(None);
         self.rebuild_sidebar();
         let Some(summary) = summary else {
             self.right_stack.set_visible_child_name("empty");
@@ -2000,7 +2000,20 @@ impl WindowState {
             }
             let psk = self.f_wifi_psk.text().to_string();
             if !psk.is_empty() {
-                push_pair(&mut mods, "802-11-wireless-security.key-mgmt", "wpa-psk");
+                let detail_ref = self.selected_detail.borrow();
+                let key_mgmt = detail_ref
+                    .as_ref()
+                    .filter(|d| {
+                        d.props
+                            .get("connection.uuid")
+                            .map(|u| u.trim() == summary.uuid.as_str())
+                            .unwrap_or(true)
+                    })
+                    .and_then(|d| d.props.get("802-11-wireless-security.key-mgmt"))
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("wpa-psk");
+                push_pair(&mut mods, "802-11-wireless-security.key-mgmt", key_mgmt);
                 push_pair(&mut mods, "802-11-wireless-security.psk", &psk);
             }
             let band = WIFI_BANDS

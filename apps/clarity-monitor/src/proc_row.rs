@@ -131,6 +131,7 @@ mod tests {
                 nice: 0,
                 cmdline: "proc --flag".into(),
                 role: "".into(),
+                starttime: Vec::new(),
             },
             depth: 0,
             has_children: false,

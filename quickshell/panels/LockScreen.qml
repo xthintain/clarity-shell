@@ -25,7 +25,7 @@ WlSessionLock {
     onLockedChanged: {
         LockState.secure = lockRoot.secure;
         if (!lockRoot.locked && LockState.locked)
-            LockState.unlock();
+            console.warn("LockScreen: compositor dropped ext-session-lock while LockState.locked is true");
     }
 
     surface: Component {
@@ -251,13 +251,28 @@ WlSessionLock {
                             // keep hammering PAM.
                             enabled: !LockState.coolingDown
                             opacity: LockState.coolingDown ? 0.45 : 1.0
-                            text: LockState.password
 
                             Behavior on opacity {
                                 NumberAnimation { duration: Motion.animFast; easing.type: Motion.easeType }
                             }
 
-                            onTextChanged: LockState.password = text
+                            Component.onCompleted: {
+                                if (LockState.password !== "")
+                                    pw.text = LockState.password;
+                            }
+
+                            onTextChanged: {
+                                if (LockState.password !== text)
+                                    LockState.password = text;
+                            }
+
+                            Connections {
+                                target: LockState
+                                function onPasswordChanged() {
+                                    if (pw.text !== LockState.password)
+                                        pw.text = LockState.password;
+                                }
+                            }
 
                             Text {
                                 anchors.verticalCenter: parent.verticalCenter

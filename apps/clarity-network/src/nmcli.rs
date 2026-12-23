@@ -120,6 +120,46 @@ pub fn unescape_nmcli_fields(line: &str) -> Vec<String> {
     out
 }
 
+fn unescape_nmcli_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut esc = false;
+    for ch in raw.chars() {
+        if esc {
+            out.push(ch);
+            esc = false;
+        } else if ch == '\\' {
+            esc = true;
+        } else {
+            out.push(ch);
+        }
+    }
+    if esc {
+        out.push('\\');
+    }
+    out
+}
+
+/// Split a terse `nmcli -t` `KEY:VALUE` line on the first unescaped colon and
+/// unescape `\:` / `\\` in both key and value.
+pub fn split_nmcli_kv(line: &str) -> Option<(String, String)> {
+    let mut esc = false;
+    let mut split_at: Option<usize> = None;
+    for (idx, ch) in line.char_indices() {
+        if esc {
+            esc = false;
+        } else if ch == '\\' {
+            esc = true;
+        } else if ch == ':' {
+            split_at = Some(idx);
+            break;
+        }
+    }
+    let idx = split_at?;
+    let raw_key = &line[..idx];
+    let raw_val = &line[idx + 1..];
+    Some((unescape_nmcli_value(raw_key), unescape_nmcli_value(raw_val)))
+}
+
 /// Human relative time label matching the Python reference wording.
 pub fn format_relative_time(ts: i64) -> String {
     let now = SystemTime::now()
@@ -412,7 +452,7 @@ pub fn fetch_connection_detail(uuid: &str, device: &str) -> ConnDetail {
     }
     if rc == 0 {
         for raw in out.lines() {
-            let Some((k, v)) = raw.split_once(':') else {
+            let Some((k, v)) = split_nmcli_kv(raw) else {
                 continue;
             };
             merge_field(&mut detail.props, k.trim(), v.trim(), true);
@@ -441,7 +481,7 @@ pub fn fetch_connection_detail(uuid: &str, device: &str) -> ConnDetail {
             run_nmcli_str(&["-t", "dev", "show", dev.as_str()], false, DEFAULT_TIMEOUT_SECS);
         if rc2 == 0 {
             for raw in out2.lines() {
-                let Some((k, v)) = raw.split_once(':') else {
+                let Some((k, v)) = split_nmcli_kv(raw) else {
                     continue;
                 };
                 let k = k.trim();
@@ -503,6 +543,38 @@ mod tests {
             unescape_nmcli_fields(r"连接\:名称:wifi"),
             vec!["连接:名称", "wifi"]
         );
+    }
+
+    #[test]
+    fn split_nmcli_kv_unescapes_ipv6_bssid_and_secrets() {
+        assert_eq!(
+            split_nmcli_kv(r"IP6.ADDRESS[1]:2001\:db8\:\:1/64"),
+            Some(("IP6.ADDRESS[1]".to_string(), "2001:db8::1/64".to_string()))
+        );
+        assert_eq!(
+            split_nmcli_kv(r"GENERAL.HWADDR:AA\:BB\:CC\:DD\:EE\:FF"),
+            Some((
+                "GENERAL.HWADDR".to_string(),
+                "AA:BB:CC:DD:EE:FF".to_string()
+            ))
+        );
+        assert_eq!(
+            split_nmcli_kv(r"802-11-wireless-security.psk:p\:ss\\word:tail"),
+            Some((
+                "802-11-wireless-security.psk".to_string(),
+                "p:ss\\word:tail".to_string()
+            ))
+        );
+        assert_eq!(
+            split_nmcli_kv(r"802-11-wireless.ssid:Home\:Net\\5G"),
+            Some(("802-11-wireless.ssid".to_string(), "Home:Net\\5G".to_string()))
+        );
+        assert_eq!(
+            split_nmcli_kv(r"key\\:val\\"),
+            Some(("key\\".to_string(), "val\\".to_string()))
+        );
+        assert_eq!(split_nmcli_kv(r"no_unescaped\:colon"), None);
+        assert_eq!(split_nmcli_kv(""), None);
     }
 
     #[test]

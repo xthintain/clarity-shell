@@ -1,0 +1,10 @@
+# Atomic Tasks Index
+
+| ID | File | Wave | Depends On | Owned Paths | Author Model | Executor Model | TypeName | Workspace | Mode | Status |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| T001 | [T001-quickshell-core-fixes.md](./T001-quickshell-core-fixes.md) | 1 | - | `quickshell/IconFallback.qml`, `quickshell/DockState.qml`, `quickshell/Ipc.qml`, `quickshell/ScreenshotState.qml`, `quickshell/AudioBus.qml`, `quickshell/ClipboardState.qml` | `Gemini Hydrogen (High)` | `Gemini Helium (High)` | `self` | `inherit` | `invoke_subagent` | `DONE` |
+| T002 | [T002-quickshell-ui-fixes.md](./T002-quickshell-ui-fixes.md) | 1 | - | `quickshell/panels/LockScreen.qml`, `quickshell/components/ListRow.qml`, `quickshell/panels/Dock.qml`, `quickshell/components/TrayIcon.qml` | `Gemini Hydrogen (High)` | `Gemini Helium (High)` | `self` | `inherit` | `invoke_subagent` | `DONE` |
+| T003 | [T003-scripts-and-installer-fixes.md](./T003-scripts-and-installer-fixes.md) | 1 | - | `scripts/clarity-desktop-helper`, `scripts/clarity-autostart-helper`, `install.sh` | `Gemini Hydrogen (High)` | `Gemini Helium (High)` | `self` | `inherit` | `invoke_subagent` | `DONE` |
+| T004 | [T004-clarity-wm-geom-fix.md](./T004-clarity-wm-geom-fix.md) | 1 | - | `plugins/clarity-wm/src/geom_memory.cpp` | `Gemini Hydrogen (High)` | `Gemini Helium (High)` | `self` | `inherit` | `invoke_subagent` | `DONE` |
+| T005 | [T005-native-rust-apps-fixes.md](./T005-native-rust-apps-fixes.md) | 1 | - | `apps/clarity-settings/src/prefs.rs`, `apps/clarity-network/src/nmcli.rs`, `apps/clarity-network/src/window.rs`, `apps/clarity-files/src/actions.rs`, `apps/clarity-monitor/src/procs.rs`, `apps/clarity-monitor/src/collector.rs`, `apps/clarity-monitor/src/proc_row.rs`, `apps/clarity-monitor/src/tree.rs`, `apps/clarity-monitor/src/window.rs` | `Gemini Hydrogen (High)` | `Gemini Helium (High)` | `self` | `inherit` | `invoke_subagent` | `DONE` |
+| T006 | [T006-regression-tests.md](./T006-regression-tests.md) | 2 | `T001, T002, T003, T004, T005` | `tests/check.sh` | `Gemini Hydrogen (High)` | `Gemini Helium (High)` | `self` | `inherit` | `invoke_subagent` | `DONE` |

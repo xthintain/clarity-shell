@@ -525,6 +525,7 @@ PanelWindow {
                     model: TrayState.inlineItems
                     TrayIcon {
                         item: modelData
+                        hostScreen: dock.screen
                         hostX: dock.screenX
                         hostY: dock.screenY
                         onActivated: { ShellState.closeAll(); TrayState.activate(modelData); }
@@ -566,7 +567,7 @@ PanelWindow {
                 Connections {
                     target: ShellState
                     function onTrayOpenChanged() {
-                        if (ShellState.trayOpen)
+                        if (ShellState.trayOpen && ShellState.popoverScreen === dock.screen)
                             trayChevronBtn.syncAnchor();
                     }
                 }
@@ -577,8 +578,9 @@ PanelWindow {
                     cursorShape: Qt.PointingHandCursor
                     onClicked: {
                         dock.dismissMenus();
-                        trayChevronBtn.syncAnchor();
-                        ShellState.toggleOnly("tray");
+                        if (!ShellState.trayOpen)
+                            trayChevronBtn.syncAnchor();
+                        ShellState.toggleOnly("tray", dock.screen);
                     }
                 }
             }

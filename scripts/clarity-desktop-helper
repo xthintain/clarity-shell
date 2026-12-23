@@ -506,30 +506,6 @@ def extract_from_appimage(path: Path, out_dir: Path) -> tuple[list[dict[str, Any
                 if target.is_dir():
                     extracted_root = target
 
-        if extracted_root is None:
-            # Safe scoped extraction using AppImage runtime only for verified AI\x02 binaries
-            try:
-                head = path.read_bytes()[:16]
-            except OSError:
-                head = b""
-            if len(head) >= 11 and head[:4] == b"\x7fELF" and head[8:11] in (b"AI\x02", b"AI\x01"):
-                exec_copy = tmp_dir / path.name
-                shutil.copy2(path, exec_copy)
-                exec_copy.chmod(0o755)
-                for pattern in (".DirIcon", "*.desktop", "usr/share/icons/hicolor/*/apps/*", "*.png", "*.svg"):
-                    subprocess.run(
-                        [str(exec_copy), "--appimage-extract", pattern],
-                        cwd=str(tmp_dir),
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        timeout=12,
-                        check=False,
-                        env={**os.environ, "APPIMAGE_EXTRACT_AND_RUN": "0"},
-                    )
-                cand_root = tmp_dir / "squashfs-root"
-                if cand_root.is_dir():
-                    extracted_root = cand_root
-
         if extracted_root is not None:
             for dfile in sorted(extracted_root.glob("*.desktop")):
                 meta = parse_desktop_file(dfile)
@@ -845,67 +821,169 @@ def _normalize_tar_member(name: str) -> str:
 
 
 def _is_safe_tar_path(name: str) -> bool:
-    if not name or name.startswith("/") or name.startswith("\\"):
+    if not name or any(c in name for c in ("\0", "\r", "\n")):
+        return False
+    if name.startswith("/") or name.startswith("\\"):
         return False
     parts = [p for p in name.replace("\\", "/").split("/") if p]
     return all(p != ".." for p in parts)
 
 
-def list_tar_members(archive_path: Path) -> list[dict[str, Any]]:
-    """Return list of {name, norm, mode, size, is_file, is_exec, is_link, link_target}."""
-    members: list[dict[str, Any]] = []
-    tar_bin = shutil.which("tar")
-    if tar_bin:
-        try:
-            proc = subprocess.run(
-                [tar_bin, "--quoting-style=literal", "-tvf", str(archive_path)],
-                capture_output=True,
-                text=True,
-                timeout=45,
-                check=False,
-                env={**os.environ, "LC_ALL": "C"},
-            )
-            if proc.returncode == 0 and proc.stdout:
-                line_re = re.compile(
-                    r"^([\-dlcbps][rwxstST\-]{9})\s+\S+\s+(\d+)\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?\s+(.*)$"
-                )
-                for line in proc.stdout.splitlines():
-                    m = line_re.match(line)
-                    if not m:
-                        continue
-                    mode_s, size_s, rest = m.group(1), m.group(2), m.group(3)
-                    ftype = mode_s[0]
-                    link_target = ""
-                    raw_name = rest
-                    if ftype == "l" and " -> " in rest:
-                        raw_name, link_target = rest.rsplit(" -> ", 1)
-                    elif ftype == "h" and " link to " in rest:
-                        raw_name, link_target = rest.rsplit(" link to ", 1)
-                    norm = _normalize_tar_member(raw_name)
-                    if not norm:
-                        continue
-                    members.append({
-                        "name": raw_name,
-                        "norm": norm,
-                        "mode": mode_s,
-                        "size": int(size_s),
-                        "is_file": ftype == "-",
-                        "is_dir": ftype == "d",
-                        "is_exec": ftype == "-" and ("x" in mode_s[1:10] or "s" in mode_s[1:10]),
-                        "is_link": ftype in ("l", "h"),
-                        "link_target": link_target,
-                    })
-                if members:
-                    return members
-        except (OSError, subprocess.SubprocessError):
-            pass
+def _resolve_in_archive(
+    raw_parts: list[str],
+    symlinks: dict[str, str],
+    max_links: int = 40,
+) -> tuple[bool, str]:
+    """Resolve a POSIX path in-memory against the archive's symlink map."""
+    resolved: list[str] = []
+    queue = list(raw_parts)
+    expansions = 0
+    while queue:
+        part = queue.pop(0)
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if not resolved:
+                return (False, "路径通过 .. 越界")
+            resolved.pop()
+            continue
+        cur = "/".join(resolved + [part])
+        if cur in symlinks:
+            expansions += 1
+            if expansions > max_links:
+                return (False, "符号链接存在循环或跳转过深")
+            target = symlinks[cur]
+            if target.startswith("/"):
+                return (False, "绝对符号链接越界")
+            target_parts = [p for p in target.split("/") if p]
+            queue = target_parts + queue
+        else:
+            resolved.append(part)
+    return (True, "/".join(resolved))
 
-    # Portable Python tarfile fallback (handles .tar, .tar.gz, .tar.xz, .tar.bz2)
+
+def _validate_tar_members(
+    tar_members: list[tarfile.TarInfo],
+    staging_dir: Path | None = None,
+) -> tuple[bool, str]:
+    """Strictly validate tar members before extraction (paths, types, symlinks, hardlinks)."""
+    import posixpath
+
+    if not tar_members:
+        return (False, "压缩包为空")
+
+    regular_files: set[str] = set()
+    symlinks: dict[str, str] = {}
+    hardlinks: dict[str, str] = {}
+    seen_entries: dict[str, str] = {}
+    normalized: list[tuple[tarfile.TarInfo, str]] = []
+
+    for ti in tar_members:
+        raw_name = ti.name
+        if ti.isdir() and raw_name in (".", "./"):
+            continue
+        norm = _normalize_tar_member(raw_name)
+        if not norm or not _is_safe_tar_path(raw_name) or not _is_safe_tar_path(norm):
+            return (False, f"压缩包包含不安全路径，已拒绝解压：{raw_name!r}")
+
+        norm_posix = posixpath.normpath(norm)
+        if norm_posix in ("", ".", "..") or norm_posix.startswith("../") or norm_posix.startswith("/"):
+            return (False, f"压缩包包含不安全路径，已拒绝解压：{raw_name!r}")
+
+        if not (ti.isfile() or ti.isdir() or ti.issym() or ti.islnk()):
+            return (False, f"压缩包包含不支持的特殊文件，已拒绝解压：{raw_name}")
+
+        if ti.isfile():
+            kind = "file"
+        elif ti.isdir():
+            kind = "dir"
+        elif ti.issym():
+            kind = "sym"
+        else:
+            kind = "lnk"
+
+        prev_kind = seen_entries.get(norm_posix)
+        if prev_kind is not None and (prev_kind in ("sym", "lnk") or kind in ("sym", "lnk")):
+            return (False, f"压缩包包含冲突的重复链接条目，已拒绝解压：{raw_name}")
+        seen_entries[norm_posix] = kind
+
+        if ti.issym() or ti.islnk():
+            lt = ti.linkname or ""
+            if any(c in lt for c in ("\0", "\r", "\n")):
+                return (False, f"压缩包链接目标包含非法控制字符，已拒绝解压：{raw_name}")
+            lt_norm = lt.replace("\\", "/")
+            if not lt_norm or lt_norm.startswith("/"):
+                return (False, f"压缩包包含绝对或空链接，已拒绝解压：{raw_name} -> {lt}")
+            if ti.issym():
+                symlinks[norm_posix] = lt_norm
+            else:
+                hardlinks[norm_posix] = lt_norm
+        elif ti.isfile():
+            regular_files.add(norm_posix)
+
+        normalized.append((ti, norm_posix))
+
+    if not normalized:
+        return (False, "压缩包为空")
+
+    staging_root = staging_dir.resolve() if staging_dir is not None else None
+
+    # Validate every entry's ancestors and target links (including chained symlinks)
+    for ti, norm_posix in normalized:
+        parent_str = posixpath.dirname(norm_posix)
+        parent_parts = [] if parent_str in ("", ".") else parent_str.split("/")
+        ok_parent, err_parent = _resolve_in_archive(parent_parts, symlinks)
+        if not ok_parent:
+            return (False, f"压缩包包含越界父级符号链接，已拒绝解压：{ti.name} ({err_parent})")
+
+        if staging_root is not None:
+            try:
+                (staging_root / norm_posix).parent.resolve().relative_to(staging_root)
+            except ValueError:
+                return (False, f"压缩包条目父目录越界，已拒绝解压：{ti.name}")
+
+        if ti.issym():
+            lt_norm = symlinks[norm_posix]
+            ok_sym, err_sym = _resolve_in_archive(parent_parts + lt_norm.split("/"), symlinks)
+            if not ok_sym:
+                return (False, f"压缩包包含越界符号链接，已拒绝解压：{ti.name} -> {lt_norm} ({err_sym})")
+            if staging_root is not None:
+                try:
+                    link_parent = (staging_root / norm_posix).parent
+                    (link_parent / lt_norm).resolve().relative_to(staging_root)
+                except ValueError:
+                    return (False, f"压缩包包含越界符号链接，已拒绝解压：{ti.name} -> {lt_norm}")
+        elif ti.islnk():
+            lt_norm = hardlinks[norm_posix]
+            if not _is_safe_tar_path(lt_norm):
+                return (False, f"压缩包包含不安全硬链接，已拒绝解压：{ti.name} -> {lt_norm}")
+            hl_target = posixpath.normpath(_normalize_tar_member(lt_norm))
+            if hl_target in ("", ".", "..") or hl_target.startswith("../") or hl_target.startswith("/"):
+                return (False, f"压缩包包含越界硬链接，已拒绝解压：{ti.name} -> {lt_norm}")
+            if hl_target not in regular_files:
+                return (False, f"压缩包硬链接目标不是已知常规文件，已拒绝解压：{ti.name} -> {lt_norm}")
+            ok_hl, err_hl = _resolve_in_archive(hl_target.split("/"), symlinks)
+            if not ok_hl:
+                return (False, f"压缩包硬链接目标越界，已拒绝解压：{ti.name} -> {lt_norm} ({err_hl})")
+            if staging_root is not None:
+                try:
+                    (staging_root / hl_target).resolve().relative_to(staging_root)
+                except ValueError:
+                    return (False, f"压缩包硬链接目标越界，已拒绝解压：{ti.name} -> {lt_norm}")
+
+    return (True, "")
+
+
+def list_tar_members(archive_path: Path) -> list[dict[str, Any]]:
+    """Return list of {name, norm, mode, size, is_file, is_dir, is_exec, is_link, link_target}."""
+    members: list[dict[str, Any]] = []
     try:
         with tarfile.open(archive_path, "r:*") as tf:
             for ti in tf.getmembers():
+                if ti.isdir() and ti.name in (".", "./"):
+                    continue
                 norm = _normalize_tar_member(ti.name)
-                if not norm:
+                if not norm or norm == ".":
                     continue
                 is_file = ti.isfile()
                 is_exec = is_file and bool(ti.mode & 0o111)
@@ -1032,72 +1110,41 @@ def select_archive_executables(
 def extract_archive_subset(archive_path: Path, member_names: list[str], dst_dir: Path) -> None:
     if not member_names:
         return
-    tar_bin = shutil.which("tar")
-    if tar_bin:
-        try:
-            proc = subprocess.run(
-                [tar_bin, "-xf", str(archive_path), "-C", str(dst_dir), "--", *member_names],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=60,
-                check=False,
-            )
-            if proc.returncode == 0:
-                return
-        except (OSError, subprocess.SubprocessError):
-            pass
-
     wanted = set(member_names)
+    dst_root = dst_dir.resolve()
     try:
         with tarfile.open(archive_path, "r:*") as tf:
             for ti in tf.getmembers():
-                if ti.name in wanted and ti.isfile() and _is_safe_tar_path(ti.name):
+                if ti.name not in wanted or not ti.isfile():
+                    continue
+                norm = _normalize_tar_member(ti.name)
+                if not norm or not _is_safe_tar_path(ti.name) or not _is_safe_tar_path(norm):
+                    continue
+                try:
+                    (dst_root / norm).resolve().relative_to(dst_root)
+                except ValueError:
+                    continue
+                try:
+                    tf.extract(ti, path=dst_dir, set_attrs=False, filter="data")
+                except TypeError:
                     tf.extract(ti, path=dst_dir, set_attrs=False)
     except (OSError, tarfile.TarError):
         pass
 
 
 def extract_archive_full(archive_path: Path, members: list[dict[str, Any]], staging_dir: Path) -> tuple[bool, str]:
-    """Safely extract a validated tar archive into `staging_dir`."""
-    for m in members:
-        if not _is_safe_tar_path(m["norm"]):
-            return (False, f"压缩包包含不安全路径，已拒绝解压：{m['name']}")
-        if m["is_link"] and m["link_target"]:
-            lt = m["link_target"].replace("\\", "/")
-            if lt.startswith("/"):
-                return (False, f"压缩包包含绝对符号链接，已拒绝解压：{m['name']} -> {lt}")
-            # Verify relative symlink does not escape staging_dir
-            try:
-                link_parent = (staging_dir / m["norm"]).parent
-                resolved = (link_parent / lt).resolve()
-                resolved.relative_to(staging_dir.resolve())
-            except ValueError:
-                return (False, f"压缩包包含越界符号链接，已拒绝解压：{m['name']} -> {lt}")
-
-    tar_bin = shutil.which("tar")
-    if tar_bin:
-        try:
-            proc = subprocess.run(
-                [tar_bin, "-xf", str(archive_path), "-C", str(staging_dir)],
-                capture_output=True,
-                text=True,
-                timeout=180,
-                check=False,
-            )
-            if proc.returncode == 0:
-                return (True, "")
-            err = (proc.stderr or "").strip()
-            if err:
-                return (False, f"tar 解压失败：{err[:240]}")
-        except (OSError, subprocess.SubprocessError) as exc:
-            return (False, f"tar 解压异常：{exc}")
-
+    """Safely extract a validated tar archive into `staging_dir` using Python tarfile."""
     try:
         with tarfile.open(archive_path, "r:*") as tf:
+            tar_members = tf.getmembers()
+            ok_val, err_val = _validate_tar_members(tar_members, staging_dir)
+            if not ok_val:
+                return (False, err_val)
+            safe_members = [ti for ti in tar_members if not (ti.isdir() and ti.name in (".", "./"))]
             try:
-                tf.extractall(path=staging_dir, filter="data")
+                tf.extractall(path=staging_dir, members=safe_members, filter="data")
             except TypeError:
-                tf.extractall(path=staging_dir)
+                tf.extractall(path=staging_dir, members=safe_members)
         return (True, "")
     except (OSError, tarfile.TarError) as exc:
         return (False, f"解压压缩包失败：{exc}")
@@ -1771,6 +1818,13 @@ def cmd_install(args: argparse.Namespace) -> None:
                 if not ok_ext:
                     jprint({"ok": False, "error": err_ext}, 1)
                 extract_root = (staging_dir / strip_prefix) if (strip_prefix and (staging_dir / strip_prefix).is_dir()) else staging_dir
+                cand_bin = (extract_root / rel_exec).resolve()
+                try:
+                    cand_bin.relative_to(extract_root.resolve())
+                except ValueError:
+                    jprint({"ok": False, "error": f"压缩包入口程序路径越界：{rel_exec}"}, 1)
+                if not cand_bin.is_file():
+                    jprint({"ok": False, "error": f"解压后未找到指定入口程序：{rel_exec}"}, 1)
                 dst_root = target_dir / slug
                 if dst_root.exists():
                     shutil.rmtree(dst_root)
@@ -1792,7 +1846,11 @@ def cmd_install(args: argparse.Namespace) -> None:
             if src_parent == Path.home() or src_parent.name.lower() in ("downloads", "download", "desktop", "tmp", "bin"):
                 jprint({"ok": False, "error": "源文件直接位于通用目录（如 Downloads），请改用「仅复制二进制文件」模式。"}, 1)
             dst_root = target_dir / slug
-            if dst_root.resolve() != src_parent.resolve():
+            dst_res = dst_root.resolve()
+            src_res = src_parent.resolve()
+            if dst_res != src_res:
+                if dst_res in src_res.parents or src_res in dst_res.parents:
+                    jprint({"ok": False, "error": "目标安装目录与源目录存在包含关系，已拒绝覆盖"}, 1)
                 if dst_root.exists():
                     shutil.rmtree(dst_root)
                 shutil.copytree(src_parent, dst_root, symlinks=True)

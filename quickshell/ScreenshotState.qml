@@ -20,6 +20,9 @@ Item {
     property var screenFrames: ({})
     property string _sessionDir: ""
     property string errorText: ""
+    property int _grabGen: 0
+    property int _cropGen: 0
+    property bool _cancelled: false
 
     // Selection in logical screen coordinates for the active screen.
     property int selX: 0
@@ -85,14 +88,25 @@ Item {
     // ---- capture the frozen frame (per-output for multi-screen & HiDPI) ----
     Process {
         id: grabber
+        property int gen: 0
         property string targetDir: ""
         property var expectedScreens: []
         command: ["sh", "-c", "true"]
         stderr: StdioCollector { id: grabberErr }
         onExited: function (code) {
-            root.busy = false;
+            var g = grabber.gen;
             var dir = grabber.targetDir;
             var names = grabber.expectedScreens;
+            if (g !== root._grabGen || root._cancelled) {
+                if (dir !== "")
+                    Quickshell.execDetached(["rm", "-rf", dir]);
+                grabber.targetDir = "";
+                grabber.expectedScreens = [];
+                if (g === root._grabGen)
+                    root.busy = false;
+                return;
+            }
+            root.busy = false;
             grabber.targetDir = "";
             grabber.expectedScreens = [];
 
@@ -153,6 +167,9 @@ Item {
                     names.push(String(screens[i].name));
             }
         }
+        root._cancelled = false;
+        root._grabGen += 1;
+        grabber.gen = root._grabGen;
         grabber.targetDir = dir;
         grabber.expectedScreens = names;
         if (names.length > 0) {
@@ -169,17 +186,22 @@ Item {
         grabber.running = true;
     }
 
-    // Cancel must stop any in-flight grabber and delete frozen frames.
+    // Cancel must stop any in-flight grabber/cropper and delete frozen frames.
     function cancel() {
-        if (grabber.running) {
+        root._cancelled = true;
+        root._grabGen += 1;
+        root._cropGen += 1;
+        if (grabber.running || grabber.targetDir !== "") {
             var pendingDir = grabber.targetDir;
             grabber.targetDir = "";
             grabber.expectedScreens = [];
             grabber.running = false;
             if (pendingDir !== "")
                 Quickshell.execDetached(["rm", "-rf", pendingDir]);
-            root.busy = false;
         }
+        if (cropper.running)
+            cropper.running = false;
+        root.busy = false;
         root.active = false;
         root.selW = 0;
         root.selH = 0;
@@ -210,11 +232,18 @@ Item {
     // honest: the pixels are exactly what the user saw.
     Process {
         id: cropper
+        property int gen: 0
         property string mode: "copy"
         property string outPath: ""
         command: ["sh", "-c", "true"]
         stderr: StdioCollector { id: cropperErr }
         onExited: function (code) {
+            var g = cropper.gen;
+            if (g !== root._cropGen || root._cancelled) {
+                if (g === root._cropGen)
+                    root.busy = false;
+                return;
+            }
             root.busy = false;
             if (code !== 0) {
                 var detail = String(cropperErr.text || "").trim().split("\n")[0];
@@ -273,6 +302,9 @@ Item {
             return;
 
         root.busy = true;
+        root._cancelled = false;
+        root._cropGen += 1;
+        cropper.gen = root._cropGen;
 
         // Convert logical selection coordinates to physical image pixels for HiDPI.
         var scaleX = (root.selImgW > 0 && root.selScreenW > 0) ? (root.selImgW / root.selScreenW) : 1.0;

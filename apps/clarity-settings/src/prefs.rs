@@ -45,15 +45,22 @@ pub fn network_app_path() -> PathBuf {
     local_bin("clarity-network")
 }
 
-fn read_settings_at(path: &Path) -> Value {
-    if let Ok(text) = std::fs::read_to_string(path) {
-        if let Ok(value) = serde_json::from_str::<Value>(&text) {
-            if value.is_object() {
-                return value;
-            }
-        }
+fn read_settings_result_at(path: &Path) -> Result<Value, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(json!({})),
+        Err(err) => return Err(format!("read failed: {err}")),
+    };
+    let value: Value = serde_json::from_str(&text).map_err(|err| format!("invalid JSON: {err}"))?;
+    if value.is_object() {
+        Ok(value)
+    } else {
+        Err("root JSON value is not an object".to_string())
     }
-    json!({})
+}
+
+fn read_settings_at(path: &Path) -> Value {
+    read_settings_result_at(path).unwrap_or_else(|_| json!({}))
 }
 
 pub fn read_settings() -> Value {
@@ -62,18 +69,79 @@ pub fn read_settings() -> Value {
 
 static SETTINGS_DISK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+struct FileLockGuard {
+    file: std::fs::File,
+}
+
+impl FileLockGuard {
+    fn acquire(path: &Path) -> std::io::Result<Self> {
+        use std::os::unix::io::AsRawFd;
+        let lock_path = {
+            let mut os = path.as_os_str().to_os_string();
+            os.push(".lock");
+            PathBuf::from(os)
+        };
+        if let Some(parent) = lock_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .open(&lock_path)?;
+        let fd = file.as_raw_fd();
+        loop {
+            let rc = unsafe { libc::flock(fd, libc::LOCK_EX) };
+            if rc == 0 {
+                return Ok(Self { file });
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+    }
+}
+
+impl Drop for FileLockGuard {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        unsafe {
+            let _ = libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
 fn write_setting_disk_at(path: &Path, key: &str, value: &Value) {
     let _guard = SETTINGS_DISK_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let mut data = read_settings_at(path);
-    if let Some(obj) = data.as_object_mut() {
-        obj.insert(key.to_string(), value.clone());
-    } else {
-        let mut map = serde_json::Map::new();
-        map.insert(key.to_string(), value.clone());
-        data = Value::Object(map);
-    }
+    let _file_lock = match FileLockGuard::acquire(path) {
+        Ok(guard) => guard,
+        Err(err) => {
+            eprintln!(
+                "clarity-settings: refusing to update {} without lock: {err}",
+                path.display()
+            );
+            return;
+        }
+    };
+    let mut data = match read_settings_result_at(path) {
+        Ok(value) => value,
+        Err(reason) => {
+            eprintln!(
+                "clarity-settings: refusing to overwrite unreadable/corrupt {}: {reason}",
+                path.display()
+            );
+            return;
+        }
+    };
+    let Some(obj) = data.as_object_mut() else {
+        return;
+    };
+    obj.insert(key.to_string(), value.clone());
     let content = match serde_json::to_string_pretty(&data) {
         Ok(text) => format!("{text}\n"),
         Err(_) => return,
@@ -260,6 +328,78 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
         dir
+    }
+
+    #[test]
+    fn write_setting_disk_creates_missing_and_preserves_existing_keys() {
+        let dir = temp_dir("create-preserve");
+        let path = dir.join("settings.json");
+
+        write_setting_disk_at(&path, "theme", &json!("dark"));
+        assert_eq!(read_settings_at(&path), json!({ "theme": "dark" }));
+
+        write_setting_disk_at(&path, "fontSize", &json!(14));
+        assert_eq!(
+            read_settings_at(&path),
+            json!({ "theme": "dark", "fontSize": 14 })
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_setting_disk_refuses_to_overwrite_corrupt_or_non_object_json() {
+        let dir = temp_dir("corrupt");
+        let corrupt = dir.join("corrupt.json");
+        let raw_corrupt = "{not valid json";
+        std::fs::write(&corrupt, raw_corrupt).expect("write corrupt file");
+        assert!(read_settings_result_at(&corrupt).is_err());
+
+        write_setting_disk_at(&corrupt, "theme", &json!("light"));
+        assert_eq!(
+            std::fs::read_to_string(&corrupt).expect("read back corrupt file"),
+            raw_corrupt
+        );
+
+        let array_file = dir.join("array.json");
+        let raw_array = "[1, 2, 3]";
+        std::fs::write(&array_file, raw_array).expect("write array file");
+        assert!(read_settings_result_at(&array_file).is_err());
+
+        write_setting_disk_at(&array_file, "theme", &json!("light"));
+        assert_eq!(
+            std::fs::read_to_string(&array_file).expect("read back array file"),
+            raw_array
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_lock_guard_excludes_independent_open() {
+        use std::os::unix::io::AsRawFd;
+        let dir = temp_dir("flock");
+        let path = dir.join("settings.json");
+        let guard = FileLockGuard::acquire(&path).expect("acquire lock");
+        let lock_path = dir.join("settings.json.lock");
+        let probe = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .open(&lock_path)
+            .expect("open lock probe");
+        let rc = unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_ne!(rc, 0, "second LOCK_NB must fail while guard is held");
+        assert_eq!(
+            std::io::Error::last_os_error().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        drop(guard);
+        let rc_after = unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(rc_after, 0, "second LOCK_NB must succeed after drop");
+        unsafe {
+            let _ = libc::flock(probe.as_raw_fd(), libc::LOCK_UN);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

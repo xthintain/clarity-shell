@@ -484,6 +484,7 @@ pub(crate) struct WindowState {
     pub(crate) expanded_pids: RefCell<HashSet<i32>>,
     pub(crate) search_text: RefCell<String>,
     pub(crate) selected_pid: Cell<Option<i32>>,
+    pub(crate) selected_starttime: RefCell<Option<Vec<u8>>>,
     pub(crate) latest_procs: RefCell<HashMap<i32, ProcInfo>>,
     pub(crate) latest_row_data: RefCell<HashMap<i32, Rc<ProcRowData>>>,
     pub(crate) latest_children: RefCell<HashMap<i32, Vec<i32>>>,
@@ -662,6 +663,7 @@ impl WindowState {
             expanded_pids: RefCell::new(HashSet::new()),
             search_text: RefCell::new(String::new()),
             selected_pid: Cell::new(None),
+            selected_starttime: RefCell::new(None),
             latest_procs: RefCell::new(HashMap::new()),
             latest_row_data: RefCell::new(HashMap::new()),
             latest_children: RefCell::new(HashMap::new()),
@@ -880,7 +882,13 @@ impl WindowState {
                             return glib::Propagation::Stop;
                         }
                         if let Some(par) = parent_opt {
+                            let par_start = st
+                                .latest_procs
+                                .borrow()
+                                .get(&par)
+                                .map(|p| p.starttime.clone());
                             st.selected_pid.set(Some(par));
+                            *st.selected_starttime.borrow_mut() = par_start;
                             st.rebuild_proc_list();
                             return glib::Propagation::Stop;
                         }

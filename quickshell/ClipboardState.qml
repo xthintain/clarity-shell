@@ -68,12 +68,28 @@ Item {
     // strings. Masking is display-only; copy / search still use the real text.
     function looksSensitive(text) {
         var s = String(text || "").trim();
-        if (s.length < 4 || s.length > 128 || /\s/.test(s))
+        if (s.length < 4)
+            return false;
+        // High-confidence secret patterns checked before length/whitespace/URL
+        // early returns so long tokens, Bearer headers, JWTs, credentialed URLs,
+        // and URLs with secret query parameters are still masked.
+        if (/^Bearer\s+[A-Za-z0-9._~+/=-]{16,}/i.test(s))
+            return true;                                              // Authorization Bearer token
+        if (s.length <= 8192 && !/\s/.test(s)
+                && /^eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*$/.test(s))
+            return true;                                              // JWT (3 base64url segments)
+        if (s.length <= 4096 && !/\s/.test(s)
+                && /^(ghp_|gho_|ghs_|github_pat_|glpat-|sk-|xox[abpsr]-|AKIA|AIza|eyJ)/.test(s))
+            return true;                                              // well-known token prefixes
+        if (/^[a-z][a-z0-9+.-]*:\/\/[^\/\s:@]+:[^\/\s@]+@[^\s]+$/i.test(s))
+            return true;                                              // credentialed URL (user:pass@host)
+        if (/:\/\//.test(s)
+                && /[?&](?:token|api_?key|access_token|secret|pass(?:word|wd)?|auth|key)=[^&#\s]{4,}/i.test(s))
+            return true;                                              // URL with sensitive query parameter
+        if (s.length > 128 || /\s/.test(s))
             return false;
         if (/^[0-9]{4,8}$/.test(s))                                   // OTP / PIN
             return true;
-        if (/^(ghp_|gho_|ghs_|github_pat_|glpat-|sk-|xox[abpsr]-|AKIA|AIza|eyJ)/.test(s))
-            return true;                                              // well-known token prefixes
         if (/:\/\//.test(s) || /^(www\.|\/|~|\.\/|git@)/.test(s))     // URLs and paths
             return false;
         if (/^[^@\s]+@[^@\s]+\.[A-Za-z]{2,}$/.test(s))                // e-mail address

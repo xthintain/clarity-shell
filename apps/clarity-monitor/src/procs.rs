@@ -14,7 +14,7 @@ use clarity_common::pango;
 use clarity_common::proc_util::spawn_detached;
 use gtk4::prelude::*;
 
-use crate::collector::{cpu_count, my_uid, ProcInfo};
+use crate::collector::{cpu_count, my_uid, proc_starttime_matches, ProcInfo};
 use crate::proc_row::ProcRow;
 use crate::tree::{
     build_flat_rows, build_tree_rows, collect_subtree_pids, ProcRowData, TreeBuildResult,
@@ -884,8 +884,12 @@ impl WindowState {
             .proc_sel
             .selected_item()
             .and_then(|obj| obj.downcast::<ProcRow>().ok());
-        let pid = item.and_then(|row| row.data()).map(|d| d.proc.pid);
+        let (pid, starttime) = match item.and_then(|row| row.data()) {
+            Some(d) => (Some(d.proc.pid), Some(d.proc.starttime.clone())),
+            None => (None, None),
+        };
         self.selected_pid.set(pid);
+        *self.selected_starttime.borrow_mut() = starttime;
         self.refresh_selection_footer();
     }
 
@@ -992,6 +996,38 @@ impl WindowState {
         if pid == my_pid {
             return;
         }
+        let expected_start = self
+            .selected_starttime
+            .borrow()
+            .clone()
+            .filter(|st| !st.is_empty())
+            .or_else(|| {
+                self.latest_procs
+                    .borrow()
+                    .get(&pid)
+                    .map(|p| p.starttime.clone())
+                    .filter(|st| !st.is_empty())
+            });
+        let Some(expected_start) = expected_start else {
+            self.selected_pid.set(None);
+            *self.selected_starttime.borrow_mut() = None;
+            self.set_force_procs(true);
+            self.shared.wake();
+            self.procs
+                .sel_info
+                .set_text("目标进程已退出或 PID 已被复用，已取消操作");
+            return;
+        };
+        if !proc_starttime_matches(pid, &expected_start) {
+            self.selected_pid.set(None);
+            *self.selected_starttime.borrow_mut() = None;
+            self.set_force_procs(true);
+            self.shared.wake();
+            self.procs
+                .sel_info
+                .set_text("目标进程已退出或 PID 已被复用，已取消操作");
+            return;
+        }
         let rc = unsafe { libc::kill(pid, sig) };
         if rc == 0 {
             self.set_force_procs(true);
@@ -1001,6 +1037,16 @@ impl WindowState {
         let err = std::io::Error::last_os_error();
         let code = err.raw_os_error().unwrap_or(0);
         if code == libc::EPERM {
+            if !proc_starttime_matches(pid, &expected_start) {
+                self.selected_pid.set(None);
+                *self.selected_starttime.borrow_mut() = None;
+                self.set_force_procs(true);
+                self.shared.wake();
+                self.procs
+                    .sel_info
+                    .set_text("目标进程已退出或 PID 已被复用，已取消操作");
+                return;
+            }
             let argv = vec![
                 "pkexec".to_string(),
                 "kill".to_string(),
@@ -1020,6 +1066,7 @@ impl WindowState {
             }
         } else if code == libc::ESRCH {
             self.selected_pid.set(None);
+            *self.selected_starttime.borrow_mut() = None;
             self.set_force_procs(true);
             self.shared.wake();
         } else {
@@ -1037,31 +1084,78 @@ impl WindowState {
         if pid == my_pid {
             return;
         }
-        let targets = {
+        let root_reused = {
+            let sel_start = self.selected_starttime.borrow();
+            match sel_start.as_deref() {
+                Some(st) if !st.is_empty() => self
+                    .latest_procs
+                    .borrow()
+                    .get(&pid)
+                    .map(|p| p.starttime.as_slice() != st)
+                    .unwrap_or(true),
+                _ => false,
+            }
+        };
+        if root_reused {
+            self.selected_pid.set(None);
+            *self.selected_starttime.borrow_mut() = None;
+            self.set_force_procs(true);
+            self.shared.wake();
+            self.procs
+                .sel_info
+                .set_text("目标进程已退出或 PID 已被复用，已取消操作");
+            return;
+        }
+        let targets: Vec<(i32, Vec<u8>)> = {
             let procs = self.latest_procs.borrow();
             let children = self.latest_children.borrow();
             collect_subtree_pids(pid, my_pid, &procs, &children)
+                .into_iter()
+                .filter_map(|tpid| {
+                    let st = procs.get(&tpid)?.starttime.clone();
+                    if st.is_empty() {
+                        None
+                    } else {
+                        Some((tpid, st))
+                    }
+                })
+                .collect()
         };
         if targets.is_empty() {
             return;
         }
-        let mut need_elevate: Vec<String> = Vec::new();
-        for tpid in targets {
+        let mut need_elevate: Vec<(i32, Vec<u8>)> = Vec::new();
+        for (tpid, expected_start) in targets {
+            if !proc_starttime_matches(tpid, &expected_start) {
+                continue;
+            }
             let rc = unsafe { libc::kill(tpid, sig) };
             if rc != 0 {
                 let err = std::io::Error::last_os_error();
-                if err.raw_os_error() == Some(libc::EPERM) {
-                    need_elevate.push(tpid.to_string());
+                if err.raw_os_error() == Some(libc::EPERM)
+                    && proc_starttime_matches(tpid, &expected_start)
+                {
+                    need_elevate.push((tpid, expected_start));
                 }
             }
         }
-        if !need_elevate.is_empty() {
+        let elevate_args: Vec<String> = need_elevate
+            .into_iter()
+            .filter_map(|(tpid, expected_start)| {
+                if proc_starttime_matches(tpid, &expected_start) {
+                    Some(tpid.to_string())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if !elevate_args.is_empty() {
             let mut argv = vec![
                 "pkexec".to_string(),
                 "kill".to_string(),
                 format!("-{sig}"),
             ];
-            argv.extend(need_elevate);
+            argv.extend(elevate_args);
             if let Err(e) = spawn_detached(&argv, None) {
                 self.procs
                     .sel_info
@@ -1119,6 +1213,29 @@ impl WindowState {
         let want = rc_rows.len();
         let cur = self.procs.proc_store.n_items() as usize;
         let sel_pid = self.selected_pid.get();
+        let sel_start = self.selected_starttime.borrow().clone();
+        if let (Some(sp), Some(st)) = (sel_pid, sel_start.as_deref()) {
+            if !st.is_empty() {
+                let reused = self
+                    .latest_procs
+                    .borrow()
+                    .get(&sp)
+                    .map(|p| p.starttime.as_slice() != st)
+                    .unwrap_or(false);
+                if reused {
+                    self.selected_pid.set(None);
+                    *self.selected_starttime.borrow_mut() = None;
+                }
+            }
+        }
+        let sel_pid = self.selected_pid.get();
+        let sel_matches = |p: &ProcInfo| -> bool {
+            sel_pid == Some(p.pid)
+                && match sel_start.as_deref() {
+                    Some(st) if !st.is_empty() => p.starttime.as_slice() == st,
+                    _ => true,
+                }
+        };
         let mut sel_idx: Option<usize> = None;
         let mut added_opt: Option<Vec<ProcRow>> = None;
         {
@@ -1129,7 +1246,7 @@ impl WindowState {
             let common = cur.min(want);
             for i in 0..common {
                 pool[i].set_data(rc_rows[i].clone());
-                if sel_pid == Some(rc_rows[i].proc.pid) {
+                if sel_matches(&rc_rows[i].proc) {
                     sel_idx = Some(i);
                 }
             }
@@ -1138,7 +1255,7 @@ impl WindowState {
                 for i in cur..want {
                     pool[i].set_data(rc_rows[i].clone());
                     added.push(pool[i].clone());
-                    if sel_pid == Some(rc_rows[i].proc.pid) {
+                    if sel_matches(&rc_rows[i].proc) {
                         sel_idx = Some(i);
                     }
                 }

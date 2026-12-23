@@ -27,6 +27,9 @@ Item {
     property var _index: ({})
     property bool _hasScanned: false
     property bool _forceNextScan: false
+    // Plain JS object so mutating scanQueued emits zero QML notify signals
+    // (avoids binding loops when resolve() runs inside an active QML binding).
+    readonly property var _priv: ({ scanQueued: false })
     property double _lastScanMs: 0
     readonly property int _minRescanGapMs: 2500
 
@@ -96,7 +99,13 @@ Item {
                 return symHit;
         }
 
-        root.scheduleScan(false);
+        if (!root._priv.scanQueued) {
+            root._priv.scanQueued = true;
+            Qt.callLater(function () {
+                root._priv.scanQueued = false;
+                root.scheduleScan(false);
+            });
+        }
         return "";
     }
 
