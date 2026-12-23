@@ -394,6 +394,21 @@ QtObject {
         var p = IconFallback.resolve(name);
         if (p !== "")
             return p;
-        return fallbackPath ? fallbackPath : "";
+        // If `fallbackPath` is a conventional /usr/share/icons/... path, resolve
+        // its icon stem via XDG_DATA_DIRS first so NixOS / older Adwaita /
+        // non-Adwaita icon themes still find a valid icon without hardcoding /usr.
+        if (fallbackPath) {
+            var fb = String(fallbackPath);
+            var slash = fb.lastIndexOf("/");
+            var base = slash >= 0 ? fb.slice(slash + 1) : fb;
+            var stem = base.replace(/\.(svgz|svg|png|webp|xpm|ico)$/i, "");
+            if (stem !== "" && stem !== name) {
+                var p2 = IconFallback.resolve(stem);
+                if (p2 !== "")
+                    return p2;
+            }
+            return fb;
+        }
+        return "";
     }
 }

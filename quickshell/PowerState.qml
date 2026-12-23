@@ -132,18 +132,38 @@ Item {
     Process {
         id: ppdProbe
         command: ["sh", "-c",
-            "busctl --system call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus NameHasOwner s org.freedesktop.UPower.PowerProfiles 2>/dev/null | grep -q 'true' "
-            + "|| busctl --system call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus NameHasOwner s net.hadess.PowerProfiles 2>/dev/null | grep -q 'true'"]
+            "if command -v busctl >/dev/null 2>&1; then "
+            + "busctl --system call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus NameHasOwner s org.freedesktop.UPower.PowerProfiles 2>/dev/null | grep -q 'true' "
+            + "|| busctl --system call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus NameHasOwner s net.hadess.PowerProfiles 2>/dev/null | grep -q 'true'; "
+            + "elif command -v gdbus >/dev/null 2>&1; then "
+            + "gdbus call --system --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus --method org.freedesktop.DBus.NameHasOwner org.freedesktop.UPower.PowerProfiles 2>/dev/null | grep -q 'true' "
+            + "|| gdbus call --system --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus --method org.freedesktop.DBus.NameHasOwner net.hadess.PowerProfiles 2>/dev/null | grep -q 'true'; "
+            + "else exit 1; fi"]
         stdout: StdioCollector {}
         stderr: StdioCollector {}
         onExited: function (code) {
             if (code === 0) {
                 root._ppdDetected = true;
                 ppdRetryTimer.stop();
-            } else if (root._ppdProbeRetries < root._ppdMaxRetries) {
+            } else {
                 root._ppdProbeRetries += 1;
+                // Fast 5s retries during cold boot, then slow 30s poll so a
+                // daemon started later is still picked up without reloading.
+                ppdRetryTimer.interval = (root._ppdProbeRetries < root._ppdMaxRetries) ? 5000 : 30000;
                 ppdRetryTimer.restart();
             }
+        }
+    }
+
+    Connections {
+        target: ShellState
+        function onControlCenterOpenChanged() {
+            if (ShellState.controlCenterOpen && !root._ppdDetected && !ppdProbe.running)
+                ppdProbe.running = true;
+        }
+        function onPowerOpenChanged() {
+            if (ShellState.powerOpen && !root._ppdDetected && !ppdProbe.running)
+                ppdProbe.running = true;
         }
     }
 

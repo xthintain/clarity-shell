@@ -512,6 +512,36 @@ ShellRoot {
         }
     }
 
+    // Warn once in logs if another daemon (mako/dunst/swaync) already owns
+    // org.freedesktop.Notifications, so missing toasts are never a silent mystery.
+    Timer {
+        interval: 2000
+        running: true
+        repeat: false
+        onTriggered: notifOwnerProbe.running = true
+    }
+
+    Process {
+        id: notifOwnerProbe
+        command: ["sh", "-c",
+            "command -v busctl >/dev/null 2>&1 || exit 0; "
+            + "owner=$(busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus GetNameOwner s org.freedesktop.Notifications 2>/dev/null | awk '{gsub(/\"/,\"\",$2); print $2}'); "
+            + "[ -n \"$owner\" ] || exit 0; "
+            + "pid=$(busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus GetConnectionUnixProcessID s \"$owner\" 2>/dev/null | awk '{print $2}'); "
+            + "[ -n \"$pid\" ] || exit 0; "
+            + "comm=$(cat \"/proc/$pid/comm\" 2>/dev/null || true); "
+            + "case \"$comm\" in *quickshell*|qs) exit 0 ;; esac; "
+            + "printf '%s (pid %s)' \"${comm:-unknown}\" \"$pid\""]
+        stdout: StdioCollector {
+            onStreamFinished: {
+                var other = String(text || "").trim();
+                if (other !== "")
+                    console.warn("Clarity Shell: org.freedesktop.Notifications is owned by " + other
+                                 + " — toasts will not appear here. Stop/mask that daemon and reload.");
+            }
+        }
+    }
+
     // Every panel is a separate layer surface; shell.qml just mounts them.
     // LockScreen is mounted FIRST so boot-time login locks on frame 1 before
     // any other surface maps. Infrequent popups use LazyLoader so cold start

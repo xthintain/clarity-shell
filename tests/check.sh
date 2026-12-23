@@ -339,6 +339,26 @@ else
     fail "deploy_hypr_hardware_overrides: VM/NVIDIA/AMD profiles, kb_layout, and user override preservation"
 fi
 
+# 6a4. deploy_pam_lock (system-auth & common-auth)
+if (
+    # shellcheck disable=SC1091
+    source "$ROOT/install.sh"
+    DRY_RUN=false
+    as_root() { "$@"; }
+    # system-auth (Fedora / Arch)
+    p1="$UT_DIR/pam-sys"; mkdir -p "$p1"; touch "$p1/system-auth"
+    CLARITY_PAM_DIR="$p1" deploy_pam_lock >/dev/null 2>&1
+    grep -q 'include.*system-auth' "$p1/clarity-lock" || exit 1
+    # common-auth (Debian / Ubuntu)
+    p2="$UT_DIR/pam-deb"; mkdir -p "$p2"; touch "$p2/common-auth"
+    CLARITY_PAM_DIR="$p2" deploy_pam_lock >/dev/null 2>&1
+    grep -q '@include common-auth' "$p2/clarity-lock" || exit 1
+); then
+    pass "deploy_pam_lock: installs system-auth and common-auth PAM lock profiles"
+else
+    fail "deploy_pam_lock: installs system-auth and common-auth PAM lock profiles"
+fi
+
 # 6b. fedora_rewrite_repo: metalink only (inserts baseurl cleanly after [section])
 cat > "$UT_DIR/metalink-only.repo" <<'EOF'
 [fedora]

@@ -1,0 +1,5 @@
+#%PAM-1.0
+# Clarity Shell screen lock PAM stack (auth only).
+# Avoids /etc/pam.d/login session/lastlog/nologin hooks and inherits the
+# system authentication stack (including fprintd when enrolled).
+auth        include     system-auth

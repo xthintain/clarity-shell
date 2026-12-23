@@ -68,7 +68,8 @@ PanelWindow {
             return;
         }
         // Scanning only while the panel is open keeps the radio quiet the rest
-        // of the time.
+        // of the time. Also refresh NM liveness in case the daemon started late.
+        NetState.probeNetworkManager();
         if (NetState.hasWifi && NetState.wifiEnabled)
             NetBus.wifiScan(true);
         if (NetState.hasBt && NetState.btEnabled)
@@ -195,9 +196,10 @@ PanelWindow {
 
                 Text {
                     Layout.fillWidth: true
-                    text: !NetState.hasWifi ? "No WiFi adapter"
+                    text: !NetState.nmRunning ? "NetworkManager 未运行"
+                          : (!NetState.hasWifi ? "No WiFi adapter"
                           : (NetState.wifiConnected ? ("WiFi: " + NetState.currentSsid())
-                                                    : "WiFi")
+                                                    : "WiFi"))
                     color: NetState.hasWifi ? Theme.textSecondary : Theme.textMuted
                     font.pixelSize: Theme.fontMd
                     elide: Text.ElideRight

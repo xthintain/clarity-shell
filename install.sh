@@ -1955,6 +1955,24 @@ deploy_udev_rule() {
     try_root udevadm trigger --subsystem-match=input --action=change
 }
 
+deploy_pam_lock() {
+    local pam_dir="${CLARITY_PAM_DIR:-/etc/pam.d}"
+    local dst="$pam_dir/clarity-lock"
+    [[ -d "$pam_dir" ]] || return 0
+    if [[ -f "$pam_dir/system-auth" ]]; then
+        log "Installing PAM lock profile to $dst (system-auth)"
+        as_root install -Dm644 "$SCRIPT_DIR/system/clarity-lock.pam" "$dst"
+    elif [[ -f "$pam_dir/common-auth" ]]; then
+        log "Installing PAM lock profile to $dst (common-auth)"
+        if [[ "$DRY_RUN" == "true" ]]; then
+            printf '  [dry-run] write @include common-auth -> %s\n' "$dst"
+        else
+            printf '#%%PAM-1.0\n@include common-auth\n' | as_root tee "$dst" >/dev/null
+            as_root chmod 644 "$dst"
+        fi
+    fi
+}
+
 # ---------------------------------------------------------------------------
 # services and legacy conflict cleanup
 # ---------------------------------------------------------------------------
@@ -2394,6 +2412,7 @@ step_configure_system_extras() {
     resolve_live_hyprland_env
     deploy_keyd
     deploy_udev_rule
+    deploy_pam_lock
     configure_nmcli_sudo
     configure_tty1_autologin
     retire_legacy_wm_and_watchdog

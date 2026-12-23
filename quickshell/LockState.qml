@@ -61,12 +61,26 @@ Item {
     property bool _watcherUnavailable: false
     property string _pendingSignal: ""
 
-    // PAM service used for authentication. "login" is the system default; a
-    // test service can be pointed at via IPC (lock pamConfig <name> <dir>).
+    // PAM service used for authentication. Prefer dedicated auth-only
+    // /etc/pam.d/clarity-lock when installed (avoids login's session/lastlog
+    // hooks), falling back to "login". Can be overridden via IPC.
     property string pamConfig: "login"
+    property bool _pamOverridden: false
     // Must be a real directory: PamContext refuses to start when the configured
     // directory is not a directory (an empty string is not).
     property string pamConfigDirectory: "/etc/pam.d"
+
+    Process {
+        id: pamServiceProbe
+        command: ["sh", "-c", "test -r /etc/pam.d/clarity-lock"]
+        running: true
+        onExited: function (code) {
+            if (code === 0 && !root._pamOverridden && !root.authenticating
+                    && root.pamConfigDirectory === "/etc/pam.d" && root.pamConfig === "login") {
+                root.pamConfig = "clarity-lock";
+            }
+        }
+    }
 
     Process {
         id: whoami
@@ -212,6 +226,7 @@ Item {
     function setPamService(name, dir) {
         if (root.locked)
             return "locked-refused";
+        root._pamOverridden = true;
         root.pamConfig = name && name !== "" ? name : "login";
         root.pamConfigDirectory = (dir && dir !== "") ? dir : "/etc/pam.d";
         return root.pamConfig + (root.pamConfigDirectory !== "" ? "@" + root.pamConfigDirectory : "");

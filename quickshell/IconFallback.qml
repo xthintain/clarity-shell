@@ -85,6 +85,16 @@ Item {
         var hit = root._index[key];
         if (hit && hit !== "")
             return hit;
+        // Cross-match symbolic / non-symbolic names across older or non-Adwaita themes.
+        if (key.length > 9 && key.slice(-9) === "-symbolic") {
+            var baseHit = root._index[key.slice(0, -9)];
+            if (baseHit && baseHit !== "")
+                return baseHit;
+        } else {
+            var symHit = root._index[key + "-symbolic"];
+            if (symHit && symHit !== "")
+                return symHit;
+        }
 
         root.scheduleScan(false);
         return "";
@@ -120,18 +130,24 @@ Item {
         "    ('/usr/share/pixmaps', 4, True, 1),\n" +
         "    ('/usr/share/icons/AdwaitaLegacy', 2, True, 0),\n" +
         "    ('/usr/share/icons/Adwaita', 1, True, 0),\n" +
+        "    ('/usr/share/icons/breeze', 1, True, 0),\n" +
+        "    ('/usr/share/icons/Papirus', 1, True, 0),\n" +
         "]\n" +
         "seen_bases = set(os.path.realpath(r[0]) for r in roots if os.path.isdir(r[0]))\n" +
         "for d in os.environ.get('XDG_DATA_DIRS', '').split(':'):\n" +
         "    if not d:\n" +
         "        continue\n" +
-        "    for sub, p in (('icons/hicolor', 6), ('pixmaps', 2)):\n" +
+        "    for sub, p, t in (\n" +
+        "        ('icons/hicolor', 6, 1), ('pixmaps', 2, 1),\n" +
+        "        ('icons/AdwaitaLegacy', 2, 0), ('icons/Adwaita', 1, 0),\n" +
+        "        ('icons/breeze', 1, 0), ('icons/Papirus', 1, 0),\n" +
+        "    ):\n" +
         "        cand = os.path.join(d, sub)\n" +
         "        if os.path.isdir(cand):\n" +
         "            rp = os.path.realpath(cand)\n" +
         "            if rp not in seen_bases:\n" +
         "                seen_bases.add(rp)\n" +
-        "                roots.append((cand, p, True, 1))\n" +
+        "                roots.append((cand, p, True, t))\n" +
         "exts = {'.svg': 40, '.png': 30, '.webp': 20, '.xpm': 10}\n" +
         "size_re = re.compile(r'^(\\d+)x\\d+(?:@(\\d+))?$')\n" +
         "best = {}\n" +

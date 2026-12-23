@@ -69,19 +69,18 @@ Item {
         "blueman": "blueman-tray"
     })
 
-    // Direct scalable SVG fallbacks for common Linux tray icons whose theme
-    // names sometimes miss in Adwaita (which causes Quickshell's image://icon/
-    // provider to render a magenta/black missing-texture checkerboard) or resolve
-    // to blurry 16px bitmaps.
-    readonly property var svgFallbacks: ({
-        "input-keyboard-symbolic": "file:///usr/share/icons/Adwaita/scalable/devices/input-keyboard.svg",
-        "input-keyboard":          "file:///usr/share/icons/Adwaita/scalable/devices/input-keyboard.svg",
-        "fcitx-rime":              "file:///usr/share/icons/hicolor/scalable/apps/fcitx-rime.svg",
-        "fcitx":                   "file:///usr/share/icons/hicolor/scalable/apps/fcitx.svg",
-        "fcitx-kbd":               "file:///usr/share/icons/Adwaita/scalable/devices/input-keyboard.svg",
-        "nm-device-wired":         "file:///usr/share/icons/hicolor/scalable/apps/nm-device-wired.svg",
-        "blueman-tray":            "file:///usr/share/icons/hicolor/scalable/status/blueman-tray.svg",
-        "blueman":                 "file:///usr/share/icons/hicolor/scalable/status/blueman-tray.svg"
+    // Canonical icon-name aliases for tray apps whose reported icon name often
+    // misses in Adwaita or resolves to a blurry 16px bitmap. Resolved through
+    // IconFallback (XDG_DATA_DIRS + SVG preference) instead of hardcoded /usr paths.
+    readonly property var nameAliases: ({
+        "input-keyboard-symbolic": "input-keyboard",
+        "input-keyboard":          "input-keyboard",
+        "fcitx-rime":              "fcitx-rime",
+        "fcitx":                   "fcitx",
+        "fcitx-kbd":               "input-keyboard",
+        "nm-device-wired":         "nm-device-wired",
+        "blueman-tray":            "blueman-tray",
+        "blueman":                 "blueman-tray"
     })
 
     function _mapped(item) {
@@ -111,10 +110,12 @@ Item {
         if (n === "")
             return "";
         var low = n.toLowerCase();
-        // Prefer crisp scalable SVG when we know a theme ships blurry 16px PNG
-        // or misses the symbolic variant in Adwaita.
-        if (root.svgFallbacks[low] !== undefined)
-            return root.svgFallbacks[low];
+        var alias = root.nameAliases[low];
+        if (alias !== undefined) {
+            var pa = IconFallback.resolve(alias);
+            if (pa !== "")
+                return pa;
+        }
         var p = IconFallback.resolve(n);
         if (p !== "")
             return p;

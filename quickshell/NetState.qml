@@ -4,6 +4,7 @@
 pragma Singleton
 import QtQuick
 import Quickshell
+import Quickshell.Io
 import Quickshell.Networking
 import Quickshell.Bluetooth
 
@@ -11,6 +12,30 @@ Item {
     id: root
     width: 0
     height: 0
+
+    // Distinguish "NetworkManager is not running" (e.g. iwd-only or
+    // systemd-networkd hosts) from "no Wi-Fi hardware", because Quickshell's
+    // Networking module talks exclusively to NetworkManager.
+    property bool nmRunning: true
+
+    Process {
+        id: nmProbe
+        running: true
+        command: ["sh", "-c",
+            "if command -v busctl >/dev/null 2>&1; then "
+            + "busctl --system call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus NameHasOwner s org.freedesktop.NetworkManager 2>/dev/null | grep -q 'true'; "
+            + "elif command -v nmcli >/dev/null 2>&1; then "
+            + "nmcli -t -f RUNNING general 2>/dev/null | grep -qi running; "
+            + "else exit 1; fi"]
+        stdout: StdioCollector {}
+        stderr: StdioCollector {}
+        onExited: function (code) { root.nmRunning = (code === 0); }
+    }
+
+    function probeNetworkManager() {
+        if (!nmProbe.running)
+            nmProbe.running = true;
+    }
 
     // ---- WiFi --------------------------------------------------------------
     readonly property bool wifiEnabled: Networking.wifiEnabled
