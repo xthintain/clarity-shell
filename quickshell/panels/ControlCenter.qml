@@ -17,10 +17,12 @@ PanelWindow {
     WlrLayershell.layer: WlrLayer.Overlay
     WlrLayershell.keyboardFocus: WlrKeyboardFocus.OnDemand
 
+    readonly property real screenH: cc.screen ? cc.screen.height : 1200
     anchors { bottom: true; right: true }
     margins { bottom: Theme.dockHeight + 16; right: 16 }
     implicitWidth: 364
-    implicitHeight: contentCol.implicitHeight + Theme.spaceLg * 2
+    implicitHeight: Math.min(contentCol.implicitHeight + Theme.spaceLg * 2,
+                             Math.max(240, cc.screenH - Theme.dockHeight - 32))
     color: "transparent"
 
     // Outside clicks are dismissed by MenuCatcher (ShellState.anyPopoverOpen)
@@ -49,9 +51,17 @@ PanelWindow {
         panelRadius: Theme.radiusPopover
         showHighlight: true
 
+        Flickable {
+            anchors { fill: parent; margins: Theme.spaceLg }
+            clip: true
+            contentWidth: width
+            contentHeight: contentCol.implicitHeight
+            interactive: contentHeight > height
+            boundsBehavior: Flickable.StopAtBounds
+
         ColumnLayout {
             id: contentCol
-            anchors { fill: parent; margins: Theme.spaceLg }
+            width: parent.width
             spacing: Theme.spaceMd
 
             // ---- Header -----------------------------------------------------
@@ -81,8 +91,7 @@ PanelWindow {
                         cursorShape: Qt.PointingHandCursor
                         onClicked: {
                             ShellState.closeAll();
-                            var h = String(Quickshell.env("HOME") || "");
-                            Quickshell.execDetached([h !== "" ? (h + "/.local/bin/clarity-settings") : "clarity-settings"]);
+                            ShellState.launchNativeApp("clarity-settings", []);
                         }
                     }
                 }
@@ -526,8 +535,7 @@ PanelWindow {
                         cursorShape: Qt.PointingHandCursor
                         onClicked: {
                             ShellState.closeAll();
-                            var h = String(Quickshell.env("HOME") || "");
-                            Quickshell.execDetached([h !== "" ? (h + "/.local/bin/clarity-monitor") : "clarity-monitor"]);
+                            ShellState.launchNativeApp("clarity-monitor", []);
                         }
                     }
                 }
@@ -661,6 +669,7 @@ PanelWindow {
                     }
                 }
             }
+        }
         }
     }
 }

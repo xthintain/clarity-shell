@@ -29,19 +29,25 @@ Item {
         return true;
     }
 
+    function _powerAction(verb) {
+        Quickshell.execDetached(["sh", "-c",
+            "if command -v loginctl >/dev/null 2>&1; then exec loginctl \"$1\"; else exec systemctl \"$1\"; fi",
+            "_", String(verb)]);
+    }
+
     function reboot(): bool {
-        Quickshell.execDetached(["systemctl", "reboot"]);
+        root._powerAction("reboot");
         return true;
     }
 
     function poweroff(): bool {
-        Quickshell.execDetached(["systemctl", "poweroff"]);
+        root._powerAction("poweroff");
         return true;
     }
 
     function suspend(): bool {
         LockState.lock();
-        Quickshell.execDetached(["systemctl", "suspend"]);
+        root._powerAction("suspend");
         return true;
     }
 

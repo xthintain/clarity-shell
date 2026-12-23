@@ -16,6 +16,23 @@ local function shell_quote(s)
     return "'" .. tostring(s):gsub("'", "'\\''") .. "'"
 end
 
+local function safe_call(label, fn, ...)
+    local ok, err = pcall(fn, ...)
+    if not ok then
+        print(string.format("[clarity-hypr] %s failed: %s", label, tostring(err)))
+    end
+    return ok
+end
+
+local function load_dropin(name)
+    if home == "" then return end
+    local path = home .. "/.config/hypr/" .. name
+    local f = io.open(path, "r")
+    if not f then return end
+    f:close()
+    safe_call("dropin:" .. name, dofile, path)
+end
+
 local tpScript = (home ~= "") and (home .. "/.config/hypr/scripts/touchpad-toggle.sh") or nil
 local refreshScript = (home ~= "") and (home .. "/.config/hypr/scripts/refresh-cycle.sh") or nil
 
@@ -67,7 +84,9 @@ hl.on("hyprland.start", function()
         -- Bring graphical-session.target up *before* anything talks to D-Bus:
         -- xdg-desktop-portal is Requisite=graphical-session.target, so if
         -- Quickshell (Qt) activates the portal first, that start fails and
-        -- apps launched in the first second get no portal. Bounded wait.
+        -- apps launched in the first second get no portal. Resetting first
+        -- clears any stale target left behind after a compositor crash.
+        "systemctl --user stop clarity-session.target >/dev/null 2>&1 || true",
         "timeout 5 systemctl --user start clarity-session.target >/dev/null 2>&1 || true",
         "hyprpaper >/dev/null 2>&1 &",
         "(\n" .. table.concat(bg, "\n") .. "\n) >/dev/null 2>&1 &",
@@ -100,14 +119,16 @@ hl.env("XCURSOR_THEME", "Adwaita")
 hl.env("XCURSOR_SIZE", "24")
 hl.env("HYPRCURSOR_SIZE", "24")
 hl.env("QT_QPA_PLATFORM", "wayland;xcb")
-hl.env("GDK_BACKEND", "wayland,x11")
+hl.env("GDK_BACKEND", "wayland,x11,*")
 -- Run Electron/Chromium apps (VS Code, Antigravity, etc.) natively on Wayland
 -- so CSD titlebar drag (xdg_toplevel.move) and crisp HiDPI text work; Hyprland's
 -- XWayland backend does not implement _NET_WM_MOVERESIZE titlebar drags.
 hl.env("ELECTRON_OZONE_PLATFORM_HINT", "auto")
 
 -- --- Core Compositor Configuration ------------------------------------------
-hl.config({
+-- Guarded with pcall so a renamed option in a future Hyprland release logs a
+-- message instead of aborting the script before keybinds are registered.
+safe_call("hl.config", hl.config, {
     general = {
         gaps_in = 6,
         gaps_out = 10,
@@ -212,6 +233,7 @@ hl.config({
 })
 
 -- --- Animations (Apple-style Spring + Smooth Ease) --------------------------
+safe_call("animations", function()
 hl.curve("mac_spring", { type = "spring", mass = 1, stiffness = 85, damping = 14.4 })
 hl.curve("mac_ease",   { type = "bezier", points = { { 0.16, 1.0 }, { 0.30, 1.0 } } })
 hl.curve("mac_soft",   { type = "bezier", points = { { 0.25, 0.10 }, { 0.25, 1.0 } } })
@@ -238,6 +260,15 @@ hl.animation({ leaf = "layersOut",     enabled = true, speed = 3.0,  bezier = "m
 hl.animation({ leaf = "fadeLayersIn",  enabled = true, speed = 3.0,  bezier = "mac_ease" })
 hl.animation({ leaf = "fadeLayersOut", enabled = true, speed = 3.0,  bezier = "mac_ease" })
 hl.animation({ leaf = "zoomFactor",    enabled = true, speed = 6.0,  bezier = "mac_ease" })
+end)
+
+local function safe_window_rule(spec)
+    safe_call("window_rule:" .. tostring(spec.name or "?"), hl.window_rule, spec)
+end
+
+local function safe_layer_rule(spec)
+    safe_call("layer_rule:" .. tostring(spec.name or "?"), hl.layer_rule, spec)
+end
 
 -- ============================================================================
 -- Window & Layer Rules: Floating-First (macOS / Windows Z-Order Stacking)
@@ -248,7 +279,7 @@ hl.animation({ leaf = "zoomFactor",    enabled = true, speed = 6.0,  bezier = "m
 --    already-floating popups/dialogs, and empty-class XWayland windows so tiny
 --    popups and dialogs are never stretched to 72% x 78%.
 --    max_size reserves 72px vertically so floating windows never hide under the bottom Dock.
-hl.window_rule({
+safe_window_rule({
     name = "clarity-floating-first",
     match = {
         class = "negative:^(fcitx|fcitx5|ibus-ui-gtk3|polkit-gnome-authentication-agent-1|org\\.kde\\.polkit-kde-authentication-agent-1|hyprpolkitagent|[Ss]nipaste|)$",
@@ -268,7 +299,7 @@ hl.window_rule({
 
 -- Wayland apps that omit xdg_toplevel.set_app_id (empty class, non-empty title)
 -- must still float so they are not trapped beneath floating windows in the tiled layer.
-hl.window_rule({
+safe_window_rule({
     name = "clarity-floating-empty-class",
     match = {
         class = "^$",
@@ -287,7 +318,7 @@ hl.window_rule({
 
 -- Empty class/title XWayland popups (e.g. WeChat/Steam/Electron menus & tooltips):
 -- preserve natural size, disable blur/shadow/animation, and never steal focus.
-hl.window_rule({
+safe_window_rule({
     name = "clarity-xwayland-popup",
     match = {
         xwayland = true,
@@ -302,7 +333,7 @@ hl.window_rule({
 
 -- IME candidate popups (fcitx5 / ibus): preserve natural size & cursor anchor,
 -- disable blur/shadow/rounding/animation/border, and never steal focus.
-hl.window_rule({
+safe_window_rule({
     name = "clarity-ime-popup",
     match = { class = "^(fcitx|fcitx5|ibus-ui-gtk3)$" },
     float = true,
@@ -315,7 +346,7 @@ hl.window_rule({
 })
 
 -- 2. Dedicated Clarity Terminal (native GTK4+VTE4 Wayland CSD — zero flicker)
-hl.window_rule({
+safe_window_rule({
     name = "clarity-term-default",
     match = { class = "^io\\.clarity\\.Terminal$" },
     float = true,
@@ -326,7 +357,7 @@ hl.window_rule({
 })
 
 -- 2a. Clarity Task Manager & Resource Monitor (native GTK4+Adw Wayland CSD)
-hl.window_rule({
+safe_window_rule({
     name = "clarity-monitor-default",
     match = { class = "^io\\.clarity\\.Monitor$" },
     float = true,
@@ -337,7 +368,7 @@ hl.window_rule({
 })
 
 -- 2b. Clarity Files (native GTK4+Adw Wayland CSD file manager)
-hl.window_rule({
+safe_window_rule({
     name = "clarity-files-default",
     match = { class = "^io\\.clarity\\.Files$" },
     float = true,
@@ -348,7 +379,7 @@ hl.window_rule({
 })
 
 -- 2c. Clarity Network (native GTK4+Adw Wayland CSD network connection manager)
-hl.window_rule({
+safe_window_rule({
     name = "clarity-network-default",
     match = { class = "^io\\.clarity\\.Network$" },
     float = true,
@@ -359,7 +390,7 @@ hl.window_rule({
 })
 
 -- 2d. Clarity Settings (native GTK4+Adw Wayland CSD system settings)
-hl.window_rule({
+safe_window_rule({
     name = "clarity-settings-default",
     match = { class = "^io\\.clarity\\.Settings$" },
     float = true,
@@ -372,7 +403,7 @@ hl.window_rule({
 -- 2b. Legacy/external terminals (kitty / ghostty / foot / Alacritty):
 --    Fixes kitty always opening maximized by forcing fullscreen_state = "0 0",
 --    disabling persistent_size, and assigning a crisp centered 54% x 58% default size.
-hl.window_rule({
+safe_window_rule({
     name = "clarity-terminal-default",
     match = { class = "^(kitty|com\\.mitchellh\\.ghostty|foot|Alacritty)$" },
     float = true,
@@ -384,7 +415,7 @@ hl.window_rule({
 })
 
 -- 3. Compact utility & dialog windows (Settings / Audio / Network / File pickers)
-hl.window_rule({
+safe_window_rule({
     name = "clarity-utility-size",
     match = { class = "^(org\\.pulseaudio\\.pavucontrol|pavucontrol|nm-connection-editor|blueman-manager|xdg-desktop-portal-gtk)$" },
     float = true,
@@ -400,7 +431,7 @@ hl.window_rule({
 -- disk-backed window geometry memory are all handled natively in clarity-wm.so.
 -- ============================================================================
 
-hl.layer_rule({
+safe_layer_rule({
     name = "clarity-shell-glass",
     match = { namespace = "clarity-.*" },
     blur = true,
@@ -408,7 +439,7 @@ hl.layer_rule({
     xray = true,
 })
 
-hl.layer_rule({
+safe_layer_rule({
     name = "clarity-launcher-glass",
     match = { namespace = "vicinae" },
     blur = true,
@@ -418,7 +449,7 @@ hl.layer_rule({
 -- Centred popovers (Spotlight launcher, clipboard history) must not use the
 -- global edge `slide`: it drags them ~400px down from the top screen edge.
 -- Pop in place from 92% instead, like macOS Spotlight.
-hl.layer_rule({
+safe_layer_rule({
     name = "clarity-centered-popin",
     match = { namespace = "^clarity-(launcher|clipboard)$" },
     animation = "popin 92%",
@@ -427,7 +458,7 @@ hl.layer_rule({
 -- Context menus and the tray overflow popup must be there instantly: no
 -- slide-in, no resize animation. The shell maps them at their final geometry,
 -- so the compositor's layer animation is the only thing left that slides.
-hl.layer_rule({
+safe_layer_rule({
     name = "clarity-menus-no-anim",
     match = { namespace = "^clarity-(tray-menu|tray-submenu|tray-popup|dock-menu|dock-preview)$" },
     no_anim = true,
@@ -436,7 +467,7 @@ hl.layer_rule({
 
 -- Full source-size Aero Peek preview when hovering a DockPreview card:
 -- instant appear/disappear with zero blur overhead.
-hl.layer_rule({
+safe_layer_rule({
     name = "clarity-dock-peek",
     match = { namespace = "^clarity-dock-peek$" },
     blur = false,
@@ -445,7 +476,7 @@ hl.layer_rule({
 
 -- The window switcher must be on screen the instant the shortcut fires.
 -- (Finder / Settings are native xdg-toplevel apps and use window animations.)
-hl.layer_rule({
+safe_layer_rule({
     name = "clarity-windows-no-anim",
     match = { namespace = "^clarity-switcher$" },
     no_anim = true,
@@ -453,7 +484,7 @@ hl.layer_rule({
 
 -- The frozen screenshot overlay is opaque and full-screen: blurring what is
 -- behind it is wasted GPU work on every damage event while dragging.
-hl.layer_rule({
+safe_layer_rule({
     name = "clarity-screenshot-clean",
     match = { namespace = "^clarity-screenshot$" },
     blur = false,
@@ -483,7 +514,7 @@ local function bind_entry(id, default_combo, action, opts)
             default_combo = ov.combo
         end
     end
-    hl.bind(default_combo, action, opts)
+    safe_call("bind:" .. tostring(id), hl.bind, default_combo, action, opts)
 end
 
 -- SUPER+Space is the Clarity launcher (DesktopEntries); vicinae stays on
@@ -706,8 +737,14 @@ for _, item in ipairs(_kb_custom) do
     if type(item) == "table" and item.enabled ~= false
             and type(item.combo) == "string" and item.combo ~= ""
             and type(item.exec) == "string" and item.exec ~= "" then
-        hl.bind(item.combo, hl.dsp.exec_cmd(item.exec), {
+        safe_call("custom_bind:" .. item.combo, hl.bind, item.combo, hl.dsp.exec_cmd(item.exec), {
             description = (type(item.name) == "string" and item.name ~= "") and item.name or item.exec,
         })
     end
 end
+
+-- Optional hardware & user drop-in overrides (auto-generated by install.sh
+-- or authored by the user; loaded last so they take precedence cleanly).
+load_dropin("gpu.lua")
+load_dropin("monitors.lua")
+load_dropin("input.lua")

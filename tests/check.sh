@@ -303,6 +303,42 @@ else
     fail "preflight_platform: ostree gate, Fedora < 44 gate, tuned-ppd exclusion, and IME/polkit/portal pkgs"
 fi
 
+# 6a3. deploy_hypr_hardware_overrides (VM, NVIDIA, AMD, user-owned preservation, kb_layout)
+if (
+    # shellcheck disable=SC1091
+    source "$ROOT/install.sh"
+    DRY_RUN=false
+    # 1. VM disables blur/shadow/xray
+    HYPR_DIR="$UT_DIR/hw-vm"; mkdir -p "$HYPR_DIR"
+    CLARITY_VIRT_OVERRIDE="kvm" CLARITY_DRM_SYSFS="$UT_DIR/no-drm" CLARITY_KB_LAYOUT_OVERRIDE="us" \
+        deploy_hypr_hardware_overrides >/dev/null 2>&1
+    grep -q 'blur = { enabled = false }' "$HYPR_DIR/gpu.lua" || exit 1
+    grep -q 'xray = false' "$HYPR_DIR/gpu.lua" || exit 1
+    [[ ! -e "$HYPR_DIR/input.lua" ]] || exit 1
+    # 2. NVIDIA sets env + no_hardware_cursors = 2 + direct_scanout = 0
+    HYPR_DIR="$UT_DIR/hw-nv"; mkdir -p "$HYPR_DIR" "$UT_DIR/drm-nv/card0/device"
+    printf '0x10de\n' > "$UT_DIR/drm-nv/card0/device/vendor"
+    CLARITY_VIRT_OVERRIDE="" CLARITY_DRM_SYSFS="$UT_DIR/drm-nv" CLARITY_KB_LAYOUT_OVERRIDE="de" \
+        deploy_hypr_hardware_overrides >/dev/null 2>&1
+    grep -q 'LIBVA_DRIVER_NAME.*nvidia' "$HYPR_DIR/gpu.lua" || exit 1
+    grep -q 'no_hardware_cursors = 2' "$HYPR_DIR/gpu.lua" || exit 1
+    grep -q 'kb_layout = "de"' "$HYPR_DIR/input.lua" || exit 1
+    # 3. AMD (without Intel) sets no_hardware_cursors = 2; user-edited gpu.lua is preserved
+    HYPR_DIR="$UT_DIR/hw-amd"; mkdir -p "$HYPR_DIR" "$UT_DIR/drm-amd/card0/device"
+    printf '0x1002\n' > "$UT_DIR/drm-amd/card0/device/vendor"
+    CLARITY_VIRT_OVERRIDE="" CLARITY_DRM_SYSFS="$UT_DIR/drm-amd" CLARITY_KB_LAYOUT_OVERRIDE="us" \
+        deploy_hypr_hardware_overrides >/dev/null 2>&1
+    grep -q 'no_hardware_cursors = 2' "$HYPR_DIR/gpu.lua" || exit 1
+    printf -- '-- user custom\n' > "$HYPR_DIR/gpu.lua"
+    CLARITY_VIRT_OVERRIDE="kvm" CLARITY_DRM_SYSFS="$UT_DIR/drm-amd" CLARITY_KB_LAYOUT_OVERRIDE="us" \
+        deploy_hypr_hardware_overrides >/dev/null 2>&1
+    grep -q '^-- user custom$' "$HYPR_DIR/gpu.lua" || exit 1
+); then
+    pass "deploy_hypr_hardware_overrides: VM/NVIDIA/AMD profiles, kb_layout, and user override preservation"
+else
+    fail "deploy_hypr_hardware_overrides: VM/NVIDIA/AMD profiles, kb_layout, and user override preservation"
+fi
+
 # 6b. fedora_rewrite_repo: metalink only (inserts baseurl cleanly after [section])
 cat > "$UT_DIR/metalink-only.repo" <<'EOF'
 [fedora]

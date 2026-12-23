@@ -38,8 +38,23 @@ Item {
     property string lastAction: "none"
     property string lastRegion: ""
 
-    // Where saved shots go when not copying.
-    readonly property string saveDir: String(Quickshell.env("HOME") || "") + "/Pictures/Screenshots"
+    // Where saved shots go when not copying. Respects XDG Pictures dir (e.g.
+    // ~/图片/Screenshots on zh_CN locales) and falls back to ~/Pictures.
+    property string _picturesDir: String(Quickshell.env("HOME") || "") + "/Pictures"
+    readonly property string saveDir: root._picturesDir + "/Screenshots"
+
+    Process {
+        id: xdgPicProbe
+        running: true
+        command: ["sh", "-c", "command -v xdg-user-dir >/dev/null 2>&1 && xdg-user-dir PICTURES"]
+        stdout: StdioCollector {
+            onStreamFinished: {
+                var p = String(text || "").trim().replace(/\/+$/, "");
+                if (p !== "" && p !== String(Quickshell.env("HOME") || "").replace(/\/+$/, ""))
+                    root._picturesDir = p;
+            }
+        }
+    }
 
     function _tmpBase() {
         var rt = String(Quickshell.env("XDG_RUNTIME_DIR") || "").trim();

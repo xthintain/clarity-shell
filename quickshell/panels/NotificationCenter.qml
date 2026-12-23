@@ -17,10 +17,11 @@ PanelWindow {
     WlrLayershell.layer: WlrLayer.Overlay
     WlrLayershell.keyboardFocus: WlrKeyboardFocus.OnDemand
 
+    readonly property real screenH: center.screen ? center.screen.height : 1200
     anchors { top: true; right: true }
     margins { top: 16; right: 16 }
     implicitWidth: 380
-    implicitHeight: 560
+    implicitHeight: Math.min(560, Math.max(280, center.screenH - Theme.dockHeight - 40))
     color: "transparent"
 
     // Outside clicks are dismissed by MenuCatcher (ShellState.anyPopoverOpen)

@@ -9,7 +9,7 @@ import "../components"
 PanelWindow {
     id: menu
 
-    screen: DockState.dockScreen || (Quickshell.screens.length > 0 ? Quickshell.screens[0] : null)
+    screen: ShellState.liveScreen(DockState.dockScreen)
 
     readonly property real screenW: menu.screen ? menu.screen.width : 1920
     readonly property real screenH: menu.screen ? menu.screen.height : 1200

@@ -31,6 +31,57 @@ PanelWindow {
 
     readonly property var pinnedApps: DockState.pinnedApps
 
+    // Per-monitor workspace list: on the primary monitor (or single screen)
+    // keep the classic 1..4 slots plus any extra workspaces owned by it; on
+    // secondary monitors show the workspaces actually living on that monitor
+    // so the dots reflect where the user is working.
+    readonly property var monitorObj: dock.screen ? Hyprland.monitorFor(dock.screen) : null
+    readonly property int activeWsId: {
+        if (dock.monitorObj && dock.monitorObj.activeWorkspace)
+            return dock.monitorObj.activeWorkspace.id;
+        return Hyprland.focusedWorkspace ? Hyprland.focusedWorkspace.id : 1;
+    }
+    readonly property var workspaceIds: {
+        var mon = dock.monitorObj;
+        var monName = mon ? mon.name : (dock.screen ? dock.screen.name : "");
+        var isPrimary = !mon || mon.id === 0 || (Quickshell.screens && Quickshell.screens.length <= 1);
+        var ids = [];
+        var seen = {};
+        var ownedElsewhere = {};
+        var wsList = Hyprland.workspaces ? Hyprland.workspaces.values : null;
+        if (wsList) {
+            for (var i = 0; i < wsList.length; i++) {
+                var w = wsList[i];
+                if (!w || w.id <= 0)
+                    continue;
+                var wMon = w.monitor ? w.monitor.name : "";
+                if (monName !== "" && wMon !== "" && wMon !== monName) {
+                    ownedElsewhere[w.id] = true;
+                    continue;
+                }
+                if (monName === "" || wMon === monName) {
+                    if (!seen[w.id]) {
+                        seen[w.id] = true;
+                        ids.push(w.id);
+                    }
+                }
+            }
+        }
+        if (isPrimary) {
+            for (var d = 1; d <= 4; d++) {
+                if (!seen[d] && !ownedElsewhere[d]) {
+                    seen[d] = true;
+                    ids.push(d);
+                }
+            }
+        } else if (dock.activeWsId > 0 && !seen[dock.activeWsId]) {
+            seen[dock.activeWsId] = true;
+            ids.push(dock.activeWsId);
+        }
+        ids.sort(function (a, b) { return a - b; });
+        return ids.length > 0 ? ids : [1];
+    }
+
     // HH:mm has no seconds, so wake at the next minute boundary instead of
     // once per second: 60x fewer timer wakeups and dock surface redraws.
     function _msUntilNextMinute() {
@@ -98,6 +149,7 @@ PanelWindow {
 
         // ---- LEFT ZONE: launcher + workspace morphing dots ------------------
         RowLayout {
+            id: leftZone
             anchors { left: parent.left; leftMargin: 12; verticalCenter: parent.verticalCenter }
             spacing: Theme.spaceMd
 
@@ -116,11 +168,10 @@ PanelWindow {
             Row {
                 spacing: Theme.spaceSm
                 Repeater {
-                    model: 4
+                    model: dock.workspaceIds
                     Rectangle {
-                        property int wsId: index + 1
-                        property bool isActive: Hyprland.focusedWorkspace
-                                                && Hyprland.focusedWorkspace.id === wsId
+                        property int wsId: modelData
+                        property bool isActive: dock.activeWsId === wsId
                         width: isActive ? 20 : 6
                         height: 6
                         radius: Theme.radiusDot
@@ -144,8 +195,30 @@ PanelWindow {
         }
 
         // ---- CENTER ZONE: pinned apps + dynamic running apps ----------------
+        // Stays dead-center when space permits (clip=false so hover scale and
+        // running indicator pills are never cut); on narrow screens or with
+        // many open apps it shifts inside the free budget and scrolls
+        // horizontally instead of overlapping the tray/clock.
+        Flickable {
+            id: centerScroll
+            readonly property real minX: leftZone.x + leftZone.width + 12
+            readonly property real maxRight: rightZone.x - 12
+            readonly property real availW: Math.max(Theme.dockIcon, maxRight - minX)
+            readonly property bool overflow: centerRow.implicitWidth > availW
+            width: Math.min(centerRow.implicitWidth, availW)
+            height: parent.height
+            x: Math.max(minX, Math.min(maxRight - width, Math.round((parent.width - width) / 2)))
+            anchors.verticalCenter: parent.verticalCenter
+            contentWidth: centerRow.implicitWidth
+            contentHeight: height
+            clip: overflow
+            interactive: overflow
+            flickableDirection: Flickable.HorizontalFlick
+            boundsBehavior: Flickable.StopAtBounds
+
         RowLayout {
-            anchors.centerIn: parent
+            id: centerRow
+            anchors.verticalCenter: parent.verticalCenter
             spacing: Theme.spaceMd
 
             Repeater {
@@ -437,9 +510,11 @@ PanelWindow {
                 }
             }
         }
+        }
 
         // ---- RIGHT ZONE: SNI tray + chevron + live Control Center cluster + clock ----
         RowLayout {
+            id: rightZone
             anchors { right: parent.right; rightMargin: Theme.spaceLg; verticalCenter: parent.verticalCenter }
             spacing: Theme.spaceMd
 
@@ -583,8 +658,7 @@ PanelWindow {
                         if (monitorPill.monitorRunning) {
                             DockState.activateApp(monitorPill.monitorApp);
                         } else {
-                            var h = String(Quickshell.env("HOME") || "");
-                            Quickshell.execDetached([h !== "" ? (h + "/.local/bin/clarity-monitor") : "clarity-monitor"]);
+                            ShellState.launchNativeApp("clarity-monitor", []);
                         }
                     }
                 }

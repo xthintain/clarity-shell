@@ -140,17 +140,12 @@ Item {
     IpcHandler {
         target: "settings"
 
-        function _settingsBin(): string {
-            var h = String(Quickshell.env("HOME") || "");
-            return h !== "" ? (h + "/.local/bin/clarity-settings") : "clarity-settings";
-        }
-
         function _launchNative(page: string): void {
             ShellState.closeAll();
-            var argv = [_settingsBin()];
+            var argv = [];
             if (page && String(page).trim() !== "")
                 argv.push("--page", String(page).trim());
-            Quickshell.execDetached(argv);
+            ShellState.launchNativeApp("clarity-settings", argv);
         }
 
         function toggle(): void {
@@ -878,29 +873,47 @@ Item {
             return "pong";
         }
 
+        // Format pactl output like wpctl ("Volume: 0.XX [MUTED]") so the OSD
+        // parser works on both WirePlumber (wpctl) and PulseAudio/pipewire-pulse (pactl).
+        function _pactlRead(kind: string): string {
+            var target = (kind === "source") ? "@DEFAULT_SOURCE@" : "@DEFAULT_SINK@";
+            var gvol = (kind === "source") ? "get-source-volume" : "get-sink-volume";
+            var gmute = (kind === "source") ? "get-source-mute" : "get-sink-mute";
+            return "p=$(pactl " + gvol + " " + target + " 2>/dev/null | grep -o '[0-9]\\+%' | head -n1 | tr -d '%'); "
+                + "m=$(pactl " + gmute + " " + target + " 2>/dev/null | grep -qi yes && echo ' [MUTED]' || true); "
+                + "[ -n \"$p\" ] && awk -v p=\"$p\" -v m=\"$m\" 'BEGIN{printf \"Volume: %.2f%s\\n\", p/100, m}'";
+        }
+
         function volumeUp(): void {
             osdRunner.run("volume",
-                "wpctl set-mute @DEFAULT_AUDIO_SINK@ 0 && "
-                + "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+ && "
-                + "wpctl get-volume @DEFAULT_AUDIO_SINK@");
+                "if command -v wpctl >/dev/null 2>&1; then "
+                + "wpctl set-mute @DEFAULT_AUDIO_SINK@ 0 && wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+ && wpctl get-volume @DEFAULT_AUDIO_SINK@; "
+                + "elif command -v pactl >/dev/null 2>&1; then "
+                + "pactl set-sink-mute @DEFAULT_SINK@ 0 && pactl set-sink-volume @DEFAULT_SINK@ +5% && " + _pactlRead("sink") + "; fi");
         }
 
         function volumeDown(): void {
             osdRunner.run("volume",
-                "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%- && "
-                + "wpctl get-volume @DEFAULT_AUDIO_SINK@");
+                "if command -v wpctl >/dev/null 2>&1; then "
+                + "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%- && wpctl get-volume @DEFAULT_AUDIO_SINK@; "
+                + "elif command -v pactl >/dev/null 2>&1; then "
+                + "pactl set-sink-volume @DEFAULT_SINK@ -5% && " + _pactlRead("sink") + "; fi");
         }
 
         function mute(): void {
             osdRunner.run("volume",
-                "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle && "
-                + "wpctl get-volume @DEFAULT_AUDIO_SINK@");
+                "if command -v wpctl >/dev/null 2>&1; then "
+                + "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle && wpctl get-volume @DEFAULT_AUDIO_SINK@; "
+                + "elif command -v pactl >/dev/null 2>&1; then "
+                + "pactl set-sink-mute @DEFAULT_SINK@ toggle && " + _pactlRead("sink") + "; fi");
         }
 
         function micMute(): void {
             osdRunner.run("mic",
-                "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle && "
-                + "wpctl get-volume @DEFAULT_AUDIO_SOURCE@");
+                "if command -v wpctl >/dev/null 2>&1; then "
+                + "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle && wpctl get-volume @DEFAULT_AUDIO_SOURCE@; "
+                + "elif command -v pactl >/dev/null 2>&1; then "
+                + "pactl set-source-mute @DEFAULT_SOURCE@ toggle && " + _pactlRead("source") + "; fi");
         }
 
         function brightnessUp(): void {
@@ -934,14 +947,19 @@ Item {
 
         function rfkillStatus(): void {
             // Delay briefly so kernel rfkill finishes toggling before reading state.
+            // Check wifi + bluetooth (not wifi alone) so BT-only hosts still report accurately.
             osdRunner.run("rfkill",
-                "sleep 0.12; if rfkill list wifi 2>/dev/null | grep -q 'Soft blocked: yes'; then echo blocked; else echo unblocked; fi");
+                "sleep 0.12; out=$(rfkill list wifi bluetooth 2>/dev/null); [ -n \"$out\" ] || exit 0; "
+                + "if printf '%s\\n' \"$out\" | grep -q 'Soft blocked: yes'; then echo blocked; else echo unblocked; fi");
         }
 
         function cameraStatus(): void {
+            // Only IdeaPad exposes this sysfs switch; exit silently elsewhere
+            // so unrelated hardware never gets a misleading "Camera Enabled" OSD.
             osdRunner.run("camera",
                 "sleep 0.08; f=/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/camera_power; "
-                + "if [ -r \"$f\" ] && [ \"$(cat \"$f\" 2>/dev/null)\" = '0' ]; then echo off; else echo on; fi");
+                + "[ -r \"$f\" ] || exit 0; "
+                + "if [ \"$(cat \"$f\" 2>/dev/null)\" = '0' ]; then echo off; else echo on; fi");
         }
 
         function state(): string {

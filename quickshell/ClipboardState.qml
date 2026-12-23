@@ -23,8 +23,16 @@ Item {
     property int selectedIndex: 0
     property string query: ""
     property bool loading: false
+    property bool available: true
     property string lastAction: "none"
     property string lastCopied: ""
+
+    Process {
+        id: availProbe
+        running: true
+        command: ["sh", "-c", "command -v cliphist >/dev/null 2>&1 && command -v wl-copy >/dev/null 2>&1"]
+        onExited: function (code) { root.available = (code === 0); }
+    }
 
     readonly property var filtered: {
         if (root.query === "")
@@ -114,10 +122,13 @@ Item {
         onExited: function (code) {
             root.loading = false;
             if (code !== 0) {
+                if (code === 127)
+                    root.available = false;
                 root.entries = [];
                 root._buffer = [];
                 return;
             }
+            root.available = true;
             var out = [];
             var buf = root._buffer;
             for (var i = 0; i < buf.length && out.length < root.visibleLimit; i++) {

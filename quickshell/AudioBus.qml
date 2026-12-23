@@ -17,6 +17,14 @@ Item {
     property var _activeSteps: []
     property var _pendingSteps: null
     property bool busy: false
+    property bool hasWpctl: true
+
+    Process {
+        id: wpctlProbe
+        running: true
+        command: ["sh", "-c", "command -v wpctl >/dev/null 2>&1"]
+        onExited: function (code) { root.hasWpctl = (code === 0); }
+    }
 
     Process {
         id: proc
@@ -71,28 +79,48 @@ Item {
         var pct = root._pct(v);
         if (pct === "")
             return;
-        root._runSteps([
-            ["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0"],
-            ["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", pct]
-        ]);
+        if (root.hasWpctl) {
+            root._runSteps([
+                ["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0"],
+                ["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", pct]
+            ]);
+        } else {
+            root._runSteps([
+                ["pactl", "set-sink-mute", "@DEFAULT_SINK@", "0"],
+                ["pactl", "set-sink-volume", "@DEFAULT_SINK@", pct]
+            ]);
+        }
     }
 
     function setSourceVolume(v) {
         var pct = root._pct(v);
         if (pct === "")
             return;
-        root._runSteps([
-            ["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "0"],
-            ["wpctl", "set-volume", "@DEFAULT_AUDIO_SOURCE@", pct]
-        ]);
+        if (root.hasWpctl) {
+            root._runSteps([
+                ["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "0"],
+                ["wpctl", "set-volume", "@DEFAULT_AUDIO_SOURCE@", pct]
+            ]);
+        } else {
+            root._runSteps([
+                ["pactl", "set-source-mute", "@DEFAULT_SOURCE@", "0"],
+                ["pactl", "set-source-volume", "@DEFAULT_SOURCE@", pct]
+            ]);
+        }
     }
 
     function toggleSinkMute() {
-        root._runSteps([["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"]]);
+        if (root.hasWpctl)
+            root._runSteps([["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"]]);
+        else
+            root._runSteps([["pactl", "set-sink-mute", "@DEFAULT_SINK@", "toggle"]]);
     }
 
     function toggleSourceMute() {
-        root._runSteps([["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"]]);
+        if (root.hasWpctl)
+            root._runSteps([["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"]]);
+        else
+            root._runSteps([["pactl", "set-source-mute", "@DEFAULT_SOURCE@", "toggle"]]);
     }
 
     function setStreamVolume(id, v) {

@@ -10,7 +10,7 @@ import "../components"
 PanelWindow {
     id: popup
 
-    screen: TrayState.popupScreen || (Quickshell.screens.length > 0 ? Quickshell.screens[0] : null)
+    screen: ShellState.liveScreen(TrayState.popupScreen || DockState.dockScreen)
 
     readonly property int columns: Math.max(1, Math.min(4, TrayState.overflowItems.length))
     readonly property int cell: 40

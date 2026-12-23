@@ -19,10 +19,11 @@ PanelWindow {
     // Same anchor as the Control Center: clicking the Wi-Fi/Bluetooth tile
     // swaps the control center for this panel in place, instead of throwing it
     // into the opposite (bottom-left) corner of the screen.
+    readonly property real screenH: panel.screen ? panel.screen.height : 1200
     anchors { bottom: true; right: true }
     margins { bottom: Theme.dockHeight + 16; right: 16 }
     implicitWidth: 380
-    implicitHeight: 480
+    implicitHeight: Math.min(480, Math.max(280, panel.screenH - Theme.dockHeight - 32))
     color: "transparent"
 
     readonly property var networkList: NetState.networks()
@@ -146,9 +147,7 @@ PanelWindow {
                         cursorShape: Qt.PointingHandCursor
                         onClicked: {
                             panel.close();
-                            var h = String(Quickshell.env("HOME") || "");
-                            var bin = h !== "" ? (h + "/.local/bin/clarity-network") : "clarity-network";
-                            Quickshell.execDetached([bin]);
+                            ShellState.launchNativeApp("clarity-network", []);
                         }
                     }
                 }

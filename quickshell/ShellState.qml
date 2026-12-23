@@ -30,14 +30,18 @@ QtObject {
     // opens follow `focusedScreen`. Cleared automatically when all popovers
     // close or if the screen is unplugged.
     property var _anchorScreen: null
-    readonly property var popoverScreen: {
-        var anchor = state._anchorScreen;
-        if (anchor) {
+    readonly property var popoverScreen: state.liveScreen(state._anchorScreen)
+
+    // Return `screenObj` if it is still attached to the session, otherwise
+    // fall back to the focused monitor. Protects Dock/Tray popups across
+    // monitor hotplug/unplug so they never hold a dangling ScreenInfo.
+    function liveScreen(screenObj) {
+        if (screenObj) {
             var screens = Quickshell.screens;
             if (screens) {
                 for (var i = 0; i < screens.length; i++) {
-                    if (screens[i] === anchor)
-                        return anchor;
+                    if (screens[i] === screenObj)
+                        return screenObj;
                 }
             }
         }
@@ -134,9 +138,20 @@ QtObject {
         else if (panelKey === "settings")      launchNativeApp("clarity-settings", []);
     }
 
+    // Prefer ~/.local/bin/<bin>, fall back to PATH (e.g. /usr/bin), and
+    // surface a notification instead of failing silently if absent.
     function launchNativeApp(bin, args) {
-        var h = String(Quickshell.env("HOME") || "");
-        var argv = [h !== "" ? (h + "/.local/bin/" + bin) : bin];
+        var name = String(bin || "").trim();
+        if (name === "")
+            return;
+        var argv = [
+            "sh", "-c",
+            "bin=\"$1\"; shift; "
+            + "if [ -n \"${HOME:-}\" ] && [ -x \"$HOME/.local/bin/$bin\" ]; then exec \"$HOME/.local/bin/$bin\" \"$@\"; fi; "
+            + "if command -v \"$bin\" >/dev/null 2>&1; then exec \"$bin\" \"$@\"; fi; "
+            + "command -v notify-send >/dev/null 2>&1 && notify-send -u normal 'Clarity Shell' \"未找到应用：$bin\"; exit 127",
+            "_", name
+        ];
         for (var i = 0; i < (args || []).length; i++)
             argv.push(String(args[i]));
         Quickshell.execDetached(argv);

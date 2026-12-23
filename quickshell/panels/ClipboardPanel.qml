@@ -15,8 +15,8 @@ PanelWindow {
     screen: ShellState.popoverScreen
     readonly property real screenW: panel.screen ? panel.screen.width : 1920
     readonly property real screenH: panel.screen ? panel.screen.height : 1200
-    readonly property int panelWidth: 460
-    readonly property int panelHeight: 560
+    readonly property int panelWidth: Math.min(460, Math.max(300, Math.round(panel.screenW - 32)))
+    readonly property int panelHeight: Math.min(560, Math.max(300, Math.round(panel.screenH - Theme.dockHeight - 64)))
 
     visible: ShellState.clipboardOpen
     WlrLayershell.namespace: "clarity-clipboard"
@@ -313,9 +313,10 @@ PanelWindow {
 
                     Text {
                         anchors.horizontalCenter: parent.horizontalCenter
-                        text: ClipboardState.loading ? "加载中…"
+                        text: !ClipboardState.available ? "未安装 cliphist 或 wl-clipboard"
+                              : (ClipboardState.loading ? "加载中…"
                               : (ClipboardState.count === 0 ? "剪贴板历史为空"
-                                                            : "没有匹配项")
+                                                            : "没有匹配项"))
                         color: Theme.textMuted
                         font.pixelSize: Theme.fontMd
                     }

@@ -137,15 +137,16 @@ Item {
     function toggleAirplane() {
         var enable = !root.airplaneOn;
         root.airplaneOn = enable;
+        // Target wifi + bluetooth specifically so WWAN/NFC/UWB radios are not killed.
         if (enable) {
             root._runArgv(["sh", "-c",
-                "nmcli radio all off 2>/dev/null || true; "
-                + "if ! rfkill block all 2>/dev/null; then sudo -n rfkill block all 2>/dev/null || true; fi"],
+                "nmcli radio wifi off 2>/dev/null || true; "
+                + "if ! rfkill block wifi bluetooth 2>/dev/null; then sudo -n rfkill block wifi bluetooth 2>/dev/null || true; fi"],
                 "airplane");
         } else {
             root._runArgv(["sh", "-c",
-                "if ! rfkill unblock all 2>/dev/null; then sudo -n rfkill unblock all 2>/dev/null || true; fi; "
-                + "nmcli radio all on 2>/dev/null || true"],
+                "if ! rfkill unblock wifi bluetooth 2>/dev/null; then sudo -n rfkill unblock wifi bluetooth 2>/dev/null || true; fi; "
+                + "nmcli radio wifi on 2>/dev/null || true"],
                 "airplane");
         }
         return root.airplaneOn;

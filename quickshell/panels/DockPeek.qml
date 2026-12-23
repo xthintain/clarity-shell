@@ -11,7 +11,7 @@ import ".."
 PanelWindow {
     id: peek
 
-    screen: DockState.dockScreen || (Quickshell.screens.length > 0 ? Quickshell.screens[0] : null)
+    screen: ShellState.liveScreen(DockState.dockScreen)
 
     readonly property real screenX: peek.screen ? peek.screen.x : 0
     readonly property real screenY: peek.screen ? peek.screen.y : 0

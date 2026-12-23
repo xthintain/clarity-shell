@@ -14,10 +14,13 @@ PanelWindow {
     screen: ShellState.focusedScreen
     readonly property real screenW: switcher.screen ? switcher.screen.width : 1920
     readonly property real screenH: switcher.screen ? switcher.screen.height : 1200
-    readonly property int columns: Math.min(4, Math.max(1, SwitcherState.count))
-    readonly property int rows: Math.max(1, Math.ceil(SwitcherState.count / columns))
     readonly property int cellW: 244
     readonly property int cellH: 160
+    readonly property int maxCols: Math.max(1, Math.min(4, Math.floor((switcher.screenW - 80) / (switcher.cellW + Theme.spaceMd))))
+    readonly property int columns: Math.min(switcher.maxCols, Math.max(1, SwitcherState.count))
+    readonly property int rows: Math.max(1, Math.ceil(SwitcherState.count / columns))
+    readonly property int maxVisibleRows: Math.max(1, Math.floor((switcher.screenH - Theme.dockHeight - 140) / (switcher.cellH + Theme.spaceMd)))
+    readonly property int visibleRows: Math.min(switcher.rows, switcher.maxVisibleRows)
 
     visible: SwitcherState.open && SwitcherState.count > 0
     onVisibleChanged: {
@@ -34,7 +37,7 @@ PanelWindow {
         left: Math.max(40, Math.round((switcher.screenW - switcher.implicitWidth) / 2))
     }
     implicitWidth: switcher.columns * switcher.cellW + (switcher.columns - 1) * Theme.spaceMd + Theme.spaceLg * 2
-    implicitHeight: switcher.rows * switcher.cellH + (switcher.rows - 1) * Theme.spaceMd + Theme.spaceLg * 2 + 32
+    implicitHeight: switcher.visibleRows * switcher.cellH + (switcher.visibleRows - 1) * Theme.spaceMd + Theme.spaceLg * 2 + 32
     color: "transparent"
 
     Item {
@@ -74,9 +77,34 @@ PanelWindow {
                 Text { text: "Tab / arrows · ↵ focus · Esc cancel"; color: Theme.textMuted; font.family: Theme.fontFamily; font.pixelSize: Theme.fontXs }
             }
 
-            GridLayout {
+            Flickable {
+                id: gridFlick
                 Layout.fillWidth: true
                 Layout.fillHeight: true
+                clip: true
+                contentWidth: width
+                contentHeight: gridLayout.implicitHeight
+                boundsBehavior: Flickable.StopAtBounds
+
+                Connections {
+                    target: SwitcherState
+                    function onSelectedIndexChanged() {
+                        if (!switcher.visible || switcher.columns <= 0)
+                            return;
+                        var r = Math.floor(SwitcherState.selectedIndex / switcher.columns);
+                        var rowStep = switcher.cellH + Theme.spaceMd;
+                        var top = r * rowStep;
+                        var bottom = top + switcher.cellH;
+                        if (top < gridFlick.contentY)
+                            gridFlick.contentY = top;
+                        else if (bottom > gridFlick.contentY + gridFlick.height)
+                            gridFlick.contentY = Math.max(0, bottom - gridFlick.height);
+                    }
+                }
+
+            GridLayout {
+                id: gridLayout
+                width: gridFlick.width
                 columns: switcher.columns
                 rowSpacing: Theme.spaceMd
                 columnSpacing: Theme.spaceMd
@@ -162,6 +190,7 @@ PanelWindow {
                         }
                     }
                 }
+            }
             }
         }
     }

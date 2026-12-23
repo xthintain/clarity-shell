@@ -517,7 +517,14 @@ ShellRoot {
     // any other surface maps. Infrequent popups use LazyLoader so cold start
     // only builds LockScreen + Dock + core overlays.
     LockScreen {}
-    Dock {}
+    Variants {
+        model: Quickshell.screens
+        Scope {
+            id: dockScope
+            required property var modelData
+            Dock { screen: dockScope.modelData }
+        }
+    }
     Notifications {}
     Osd {}
     DockPreview {}

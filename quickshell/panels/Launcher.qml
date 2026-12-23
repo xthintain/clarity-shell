@@ -14,11 +14,11 @@ PanelWindow {
     screen: ShellState.popoverScreen
     readonly property real screenW: launcher.screen ? launcher.screen.width : 1920
     readonly property real screenH: launcher.screen ? launcher.screen.height : 1200
-    readonly property int panelWidth: 640
+    readonly property int panelWidth: Math.min(640, Math.max(340, Math.round(launcher.screenW - 32)))
     readonly property int rowHeight: 48
     readonly property int rowSpacing: 2
     readonly property int rowStep: rowHeight + rowSpacing
-    readonly property int maxRows: 8
+    readonly property int maxRows: Math.min(8, Math.max(3, Math.floor((launcher.screenH - Theme.dockHeight - 190) / launcher.rowStep)))
     readonly property int footerHeight: 16
 
     readonly property int visibleRows: Math.max(1,

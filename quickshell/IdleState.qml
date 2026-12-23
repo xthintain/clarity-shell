@@ -106,7 +106,7 @@ Item {
         if (root.dimmed) {
             if (root.savedBrightness > 0 && PowerState.hasBacklight)
                 root._run(["brightnessctl", "-c", "backlight", "set", String(root.savedBrightness) + "%"]);
-            root._run(["sh", "-c", "brightnessctl -rd rgb:kbd_backlight >/dev/null 2>&1 || true"]);
+            root._run(["sh", "-c", "brightnessctl -rd '*::kbd_backlight' >/dev/null 2>&1 || true"]);
             root.savedBrightness = -1;
             root.dimmed = false;
         }
@@ -230,7 +230,7 @@ Item {
             } else {
                 root.savedBrightness = -1;
             }
-            root._run(["sh", "-c", "brightnessctl -sd rgb:kbd_backlight set 0 >/dev/null 2>&1 || true"]);
+            root._run(["sh", "-c", "brightnessctl -sd '*::kbd_backlight' set 0 >/dev/null 2>&1 || true"]);
             root.lastAction = "dim";
         }
 
@@ -256,7 +256,7 @@ Item {
             if (root.suspendOnAc || PowerState.onBattery) {
                 root.lastAction = "suspend";
                 LockState.lock();
-                root._run(["systemctl", "suspend"]);
+                root._run(["sh", "-c", "if command -v loginctl >/dev/null 2>&1; then exec loginctl suspend; else exec systemctl suspend; fi"]);
             } else {
                 root.lastAction = "suspend-skipped-ac";
             }

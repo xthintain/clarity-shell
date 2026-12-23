@@ -1426,8 +1426,106 @@ deploy_hypr() {
     run cp -f "$SCRIPT_DIR/hypr/scripts/refresh-cycle.sh" "$HYPR_DIR/scripts/refresh-cycle.sh"
     run chmod 755 "$HYPR_DIR/scripts/refresh-cycle.sh"
 
+    deploy_hypr_hardware_overrides
     deploy_wallpaper
     configure_csd_buttons
+}
+
+# Detect GPU vendor / virtualization / system keyboard layout and write small
+# drop-in files (~/.config/hypr/gpu.lua, input.lua) that hyprland.lua loads
+# last. User-authored files (without the auto-generated header) are preserved.
+deploy_hypr_hardware_overrides() {
+    local drm_root="${CLARITY_DRM_SYSFS:-/sys/class/drm}"
+    local gpu_file="$HYPR_DIR/gpu.lua"
+    local virt=""
+    if [[ -n "${CLARITY_VIRT_OVERRIDE+x}" ]]; then
+        virt="$CLARITY_VIRT_OVERRIDE"
+    elif command -v systemd-detect-virt >/dev/null 2>&1; then
+        virt="$(systemd-detect-virt 2>/dev/null || true)"
+        [[ "$virt" == "none" ]] && virt=""
+    fi
+
+    local has_nvidia=false has_amd=false has_intel=false vf v
+    for vf in "$drm_root"/card*/device/vendor; do
+        [[ -r "$vf" ]] || continue
+        v="$(tr '[:upper:]' '[:lower:]' < "$vf" 2>/dev/null | tr -d '[:space:]')"
+        case "$v" in
+            0x10de) has_nvidia=true ;;
+            0x1002) has_amd=true ;;
+            0x8086) has_intel=true ;;
+        esac
+    done
+
+    local gpu_content=""
+    if [[ -n "$virt" ]]; then
+        gpu_content="-- clarity-auto-generated (vm: ${virt})
+-- Disable blur, shadows and xray in virtualized environments for smooth rendering.
+hl.config({
+    decoration = {
+        dim_inactive = false,
+        shadow = { enabled = false },
+        blur = { enabled = false },
+    },
+    render = { direct_scanout = 0 },
+})
+hl.layer_rule({
+    name = \"clarity-vm-no-blur\",
+    match = { namespace = \"clarity-.*\" },
+    blur = false,
+    xray = false,
+})
+"
+    elif [[ "$has_nvidia" == "true" ]]; then
+        gpu_content="-- clarity-auto-generated (gpu: nvidia)
+-- NVIDIA Wayland environment & compositor safeguards.
+hl.env(\"LIBVA_DRIVER_NAME\", \"nvidia\")
+hl.env(\"__GLX_VENDOR_LIBRARY_NAME\", \"nvidia\")
+hl.env(\"GBM_BACKEND\", \"nvidia-drm\")
+hl.env(\"NVD_BACKEND\", \"direct\")
+hl.config({
+    cursor = { no_hardware_cursors = 2 },
+    render = { direct_scanout = 0 },
+})
+"
+    elif [[ "$has_amd" == "true" && "$has_intel" == "false" ]]; then
+        gpu_content="-- clarity-auto-generated (gpu: amd)
+-- Use hardware cursors on AMD (software cursor workaround is Intel-only).
+hl.config({
+    cursor = { no_hardware_cursors = 2 },
+})
+"
+    fi
+
+    if [[ -n "$gpu_content" ]]; then
+        if [[ ! -e "$gpu_file" ]] || head -n 1 "$gpu_file" 2>/dev/null | grep -q '^-- clarity-auto-generated'; then
+            if [[ "$DRY_RUN" == "true" ]]; then
+                log "[dry-run] Would write hardware profile to $gpu_file"
+            else
+                printf '%s' "$gpu_content" > "$gpu_file"
+                log "Wrote hardware GPU/VM profile: $gpu_file"
+            fi
+        fi
+    fi
+
+    # Preserve non-US X11 keyboard layout if the system already configured one.
+    local input_file="$HYPR_DIR/input.lua"
+    if [[ ! -e "$input_file" ]]; then
+        local kb=""
+        if [[ -n "${CLARITY_KB_LAYOUT_OVERRIDE+x}" ]]; then
+            kb="$CLARITY_KB_LAYOUT_OVERRIDE"
+        elif command -v localectl >/dev/null 2>&1; then
+            kb="$(localectl status 2>/dev/null | awk -F': *' '/X11 Layout:/{print $2; exit}' | tr -d '[:space:]')"
+        fi
+        if [[ -n "$kb" && "$kb" != "us" && "$kb" != "(unset)" && "$kb" != "n/a" && "$kb" =~ ^[A-Za-z0-9,_+-]+$ ]]; then
+            if [[ "$DRY_RUN" == "true" ]]; then
+                log "[dry-run] Would write keyboard layout ($kb) to $input_file"
+            else
+                printf -- '-- clarity-auto-generated (kb_layout: %s)\nhl.config({ input = { kb_layout = "%s" } })\n' \
+                    "$kb" "$kb" > "$input_file"
+                log "Preserved system keyboard layout '$kb' in $input_file"
+            fi
+        fi
+    fi
 }
 
 configure_csd_buttons() {

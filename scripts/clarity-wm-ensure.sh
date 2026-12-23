@@ -105,6 +105,11 @@ rebuild_plugin() {
         return 0
     fi
     tail -n 25 "$BUILD_LOG" >&2 || true
+    if [[ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]] && command -v notify-send >/dev/null 2>&1; then
+        notify-send -u critical -a "Clarity WM" \
+            "clarity-wm rebuild failed" \
+            "Hyprland API may have changed. Check $BUILD_LOG" >/dev/null 2>&1 || true
+    fi
     return 1
 }
 

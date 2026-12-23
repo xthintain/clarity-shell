@@ -12,7 +12,7 @@ import "../components"
 PanelWindow {
     id: sub
 
-    screen: TrayState.popupScreen || DockState.dockScreen || ShellState.focusedScreen
+    screen: ShellState.liveScreen(TrayState.popupScreen || DockState.dockScreen)
     readonly property int rowHeight: 28
     readonly property int menuWidth: 248
     readonly property int separatorHeight: 7
