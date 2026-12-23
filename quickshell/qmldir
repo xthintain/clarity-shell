@@ -46,7 +46,4 @@ LockScreen 1.0 panels/LockScreen.qml
 DockPreview 1.0 panels/DockPreview.qml
 DockPeek 1.0 panels/DockPeek.qml
 DockMenu 1.0 panels/DockMenu.qml
-SettingsPanel 1.0 panels/SettingsPanel.qml
-SettingsDragLayer 1.0 panels/SettingsDragLayer.qml
-Finder 1.0 panels/Finder.qml
 MenuCatcher 1.0 panels/MenuCatcher.qml
