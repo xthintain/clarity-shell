@@ -163,7 +163,7 @@ All five bundled apps are standalone native ELF executables compiled from Rust (
 | :--- | :--- |
 | <kbd>cmd</kbd> + <kbd>Shift</kbd> + <kbd>3</kbd> / <kbd>Shift</kbd> + <kbd>Print</kbd> | Full screenshot to clipboard |
 | <kbd>cmd</kbd> + <kbd>Shift</kbd> + <kbd>4</kbd> / <kbd>Print</kbd> | Region screenshot overlay (<kbd>Super</kbd> + <kbd>S</kbd> saves to file) |
-| <kbd>Ctrl</kbd> + <kbd>cmd</kbd> + <kbd>Q</kbd> | Clarity Lock Screen |
+| <kbd>Super</kbd> + <kbd>L</kbd> / <kbd>Ctrl</kbd> + <kbd>cmd</kbd> + <kbd>Q</kbd> | Clarity Lock Screen |
 | <kbd>Ctrl</kbd> + <kbd>cmd</kbd> + <kbd>Shift</kbd> + <kbd>Q</kbd> | `hyprlock` fallback lock screen |
 | <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>Delete</kbd> | Log out (clears boot-unlock marker and exits Hyprland) |
 

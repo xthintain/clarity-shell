@@ -117,6 +117,7 @@ def builtin_catalog(cmd: str) -> list[dict[str, str]]:
         {"id": "print_full", "name": "全屏截图（Shift + Print）", "en": "Shift Print full screenshot", "category": "system", "defaultCombo": "SHIFT + Print", "actionHint": "grim - | wl-copy"},
         {"id": "clipboard", "name": "打开剪贴板历史面板", "en": "Clipboard history panel cliphist", "category": "system", "defaultCombo": f"{cmd} + SHIFT + V", "actionHint": "clipboard toggle"},
         {"id": "notifications", "name": "打开通知历史中心", "en": "Notification history center nc", "category": "system", "defaultCombo": f"{cmd} + N", "actionHint": "nc toggle"},
+        {"id": "lock_screen_win", "name": "锁定屏幕（Windows 风格）", "en": "Lock screen Windows Win+L Super+L clarity lock", "category": "system", "defaultCombo": "SUPER + L", "actionHint": "lock lock"},
         {"id": "lock_screen", "name": "锁定屏幕（Clarity 锁屏）", "en": "Lock screen clarity lock", "category": "system", "defaultCombo": f"CTRL + {cmd} + Q", "actionHint": "lock lock"},
         {"id": "lock_fallback", "name": "锁定屏幕（hyprlock 备选）", "en": "Fallback hyprlock lock screen", "category": "system", "defaultCombo": f"CTRL + {cmd} + SHIFT + Q", "actionHint": "hyprlock --grace 2"},
         {"id": "logout", "name": "注销当前会话", "en": "Log out session exit", "category": "system", "defaultCombo": "CTRL + ALT + Delete", "actionHint": "session logout"},

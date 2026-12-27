@@ -1072,6 +1072,8 @@ def run_json(*args: str, expect_rc: int = 0) -> dict:
 
 lst = run_json("list")
 assert lst["ok"] and lst["stats"]["total"] >= 40, lst["stats"]
+assert lst["stats"]["conflicts"] == 0, lst["stats"]
+assert any(x["id"] == "lock_screen_win" and x["combo"] == "SUPER + L" and x["enabled"] is True for x in lst["items"]), lst["items"]
 
 # Override built-in terminal shortcut and verify Lua file generation
 res = run_json("set", "--id", "terminal", "--combo", "SUPER + SHIFT + Return")

@@ -630,8 +630,9 @@ bind_entry("screenshot_region", cmd .. " + SHIFT + 4", hl.dsp.exec_cmd("qs -c cl
 -- ⌘ + Shift + V : Clarity clipboard history panel
 bind_entry("clipboard", cmd .. " + SHIFT + V", hl.dsp.exec_cmd("qs -c clarity-shell ipc call clipboard toggle"), { description = "Clipboard history" })
 
--- ⌃ + ⌘ + Q : Lock Screen
-bind_entry("lock_screen",   "CTRL + " .. cmd .. " + Q",         hl.dsp.exec_cmd("qs -c clarity-shell ipc call lock lock"), { description = "Clarity lock screen" })
+-- Win + L / ⌃ + ⌘ + Q : Lock Screen
+bind_entry("lock_screen_win", "SUPER + L",                        hl.dsp.exec_cmd("qs -c clarity-shell ipc call lock lock"), { description = "Clarity lock screen (Win+L)" })
+bind_entry("lock_screen",     "CTRL + " .. cmd .. " + Q",         hl.dsp.exec_cmd("qs -c clarity-shell ipc call lock lock"), { description = "Clarity lock screen" })
 -- Fallback if the QML shell is not running: hyprlock still locks the session.
 bind_entry("lock_fallback", "CTRL + " .. cmd .. " + SHIFT + Q", hl.dsp.exec_cmd("hyprlock --grace 2"), { description = "hyprlock (fallback lock screen)" })
 
