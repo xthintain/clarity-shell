@@ -1577,6 +1577,65 @@ def _refresh_cached_status(config: dict[str, Any]) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _quickshell_has_stale_libs() -> bool:
+    if not shutil.which("pgrep"):
+        return False
+    try:
+        proc = subprocess.run(
+            ["pgrep", "-x", "quickshell"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    if proc.returncode != 0:
+        return False
+    markers = ("/quickshell", "/libQt6", "/libwayland-", "/libEGL", "/libGL")
+    for raw_pid in proc.stdout.splitlines():
+        pid = raw_pid.strip()
+        if not pid.isdigit():
+            continue
+        maps_path = Path(f"/proc/{pid}/maps")
+        try:
+            content = maps_path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for line in content.splitlines():
+            if "(deleted)" in line and any(m in line for m in markers):
+                return True
+    return False
+
+
+def _post_system_upgrade_takeover() -> list[str]:
+    notes: list[str] = []
+    ensure_bin = Path.home() / ".local" / "bin" / "clarity-wm-ensure.sh"
+    if ensure_bin.is_file() and os.access(ensure_bin, os.X_OK):
+        try:
+            proc = subprocess.run(
+                [str(ensure_bin), "--wait-pkg", "--reload-if-rebuilt"],
+                capture_output=True,
+                text=True,
+                timeout=240,
+                check=False,
+            )
+            if proc.returncode == 0:
+                notes.append("clarity-wm 已校验接管")
+            else:
+                notes.append("clarity-wm 接管失败，请查看 clarity-wm-load.log")
+        except (OSError, subprocess.TimeoutExpired):
+            notes.append("clarity-wm 接管超时")
+
+    if _quickshell_has_stale_libs():
+        notes.append("底层库已更新，建议重启 Clarity Shell")
+        _send_notification(
+            "Clarity Shell 建议重启",
+            "系统 Qt / 图形库已更新，重启 Clarity Shell 可加载新版本库。",
+        )
+    return notes
+
+
 def _send_notification(summary: str, body: str) -> None:
     if not shutil.which("notify-send"):
         return
@@ -1990,13 +2049,17 @@ def _upgrade_one_app(
             }
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1200, check=False)
         if proc.returncode == 0:
+            takeover_notes = _post_system_upgrade_takeover()
+            detail = "系统软件包已完成更新"
+            if takeover_notes:
+                detail = f"{detail}（{'；'.join(takeover_notes)}）"
             return {
                 "id": app_id,
                 "action": "upgraded",
                 "oldVersion": "",
                 "newVersion": "",
                 "ok": True,
-                "detail": "系统软件包已完成更新",
+                "detail": detail,
             }
         err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
         return {

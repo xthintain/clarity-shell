@@ -7,23 +7,26 @@
 # loading it into Hyprland, so users never lose WM features after an update.
 #
 # Usage:
-#   clarity-wm-ensure.sh                 # Rebuild if needed, then load into Hyprland
-#   clarity-wm-ensure.sh --reload        # Rebuild if needed, then unload+load into Hyprland
-#   clarity-wm-ensure.sh --rebuild-only  # Rebuild if needed (for systemd/pacman hooks)
-#   clarity-wm-ensure.sh --wait-pkg      # Wait for active pkg transaction before checking/rebuilding
-#   clarity-wm-ensure.sh --force         # Force rebuild regardless of stamp
+#   clarity-wm-ensure.sh                    # Rebuild if needed, then load into Hyprland
+#   clarity-wm-ensure.sh --reload           # Rebuild if needed, then unload+load into Hyprland
+#   clarity-wm-ensure.sh --reload-if-rebuilt # Rebuild if needed; reload live only if rebuilt or missing
+#   clarity-wm-ensure.sh --rebuild-only     # Rebuild if needed (for systemd/pacman hooks)
+#   clarity-wm-ensure.sh --wait-pkg         # Wait for active pkg transaction before checking/rebuilding
+#   clarity-wm-ensure.sh --force            # Force rebuild regardless of stamp
 set -euo pipefail
 
 REBUILD_ONLY=false
 WAIT_PKG=false
 FORCE=false
 RELOAD=false
+RELOAD_IF_REBUILT=false
 for arg in "$@"; do
     case "$arg" in
-        --rebuild-only) REBUILD_ONLY=true ;;
-        --wait-pkg)     WAIT_PKG=true ;;
-        --force)        FORCE=true ;;
-        --reload)       RELOAD=true ;;
+        --rebuild-only)      REBUILD_ONLY=true ;;
+        --wait-pkg)          WAIT_PKG=true ;;
+        --force)             FORCE=true ;;
+        --reload)            RELOAD=true ;;
+        --reload-if-rebuilt) RELOAD_IF_REBUILT=true ;;
     esac
 done
 
@@ -220,10 +223,17 @@ if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]] && command -v hyprctl >/dev/null 
     run_id="$(running_hypr_id)"
     if [[ -n "$disk_id" && -n "$run_id" && "$disk_id" != "$run_id" ]]; then
         log_load "skip load: disk Hyprland ($disk_id) != running ($run_id)"
+        if [[ "$REBUILT" == "true" && -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]] && command -v notify-send >/dev/null 2>&1; then
+            notify-send -u normal -a "Clarity WM" \
+                "Hyprland 已更新，clarity-wm 已就绪" \
+                "已为新版本重新编译插件，注销并重新登录后生效。" >/dev/null 2>&1 || true
+        fi
         exit 0
     fi
-    if [[ "$RELOAD" == "true" ]] && hyprctl plugin list 2>/dev/null | grep -q "clarity-wm"; then
-        hyprctl plugin unload "$SO_PATH" >/dev/null 2>&1 || true
+    if [[ "$RELOAD" == "true" || ( "$RELOAD_IF_REBUILT" == "true" && "$REBUILT" == "true" ) ]]; then
+        if hyprctl plugin list 2>/dev/null | grep -q "clarity-wm"; then
+            hyprctl plugin unload "$SO_PATH" >/dev/null 2>&1 || true
+        fi
     fi
     if ! hyprctl clarity ping 2>/dev/null | grep -q "clarity-wm"; then
         if ! try_load_plugin; then
@@ -246,6 +256,11 @@ if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]] && command -v hyprctl >/dev/null 
                     "Maximize/minimize/snap disabled. Check $LOAD_LOG" >/dev/null 2>&1 || true
             fi
             exit 1
+        fi
+        if [[ "$REBUILT" == "true" && "$RELOAD_IF_REBUILT" == "true" && -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]] && command -v notify-send >/dev/null 2>&1; then
+            notify-send -u normal -a "Clarity WM" \
+                "clarity-wm 已自动接管并重载" \
+                "已根据更新后的 Hyprland 环境完成重编与热加载。" >/dev/null 2>&1 || true
         fi
     fi
 fi
