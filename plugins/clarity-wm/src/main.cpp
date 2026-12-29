@@ -22,6 +22,7 @@
 #include <hyprland/src/debug/log/Logger.hpp>
 
 #include <cerrno>
+#include <charconv>
 #include <cmath>
 #include <cstdlib>
 #include <ctime>
@@ -31,6 +32,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <unordered_map>
@@ -83,17 +85,47 @@ namespace {
         return sig ? std::string(sig) : std::string{};
     }
 
-    bool isFreshRegularFile(const std::string& path) {
-        struct stat st{};
-        if (::lstat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode))
+    bool isFreshStat(const struct stat& st) {
+        if (!S_ISREG(st.st_mode))
             return false;
         if (st.st_uid != ::getuid())
+            return false;
+        if ((st.st_mode & 0022) != 0)
             return false;
         const time_t now = std::time(nullptr);
         if (now < 0)
             return false;
         const time_t age = now - st.st_mtime;
         return age >= -5 && age < kReloadSnapshotTtlSec;
+    }
+
+    bool isFreshRegularFile(const std::string& path) {
+        const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+        if (fd < 0)
+            return false;
+        struct stat st{};
+        const bool  ok = (::fstat(fd, &st) == 0) && isFreshStat(st);
+        ::close(fd);
+        return ok;
+    }
+
+    template <typename T>
+    bool parseIntExact(std::string_view sv, T& out) {
+        if (sv.empty())
+            return false;
+        const char* first    = sv.data();
+        const char* last     = first + sv.size();
+        const auto [ptr, ec] = std::from_chars(first, last, out);
+        return ec == std::errc{} && ptr == last;
+    }
+
+    bool parseDoubleExact(std::string_view sv, double& out) {
+        if (sv.empty())
+            return false;
+        const char* first    = sv.data();
+        const char* last     = first + sv.size();
+        const auto [ptr, ec] = std::from_chars(first, last, out);
+        return ec == std::errc{} && ptr == last && std::isfinite(out);
     }
 
     std::string tsvEscape(const std::string& s) {
@@ -219,36 +251,33 @@ namespace {
     std::optional<SReloadSnapshot> consumeReloadSnapshot() {
         const std::string markerPath = reloadMarkerPath();
         const std::string snapPath   = reloadSnapshotPath();
-        const bool        snapFresh  = isFreshRegularFile(snapPath);
 
         std::string rawContent;
         bool        readOk = false;
-        if (snapFresh) {
-            const int fd = ::open(snapPath.c_str(), O_RDONLY | O_NOFOLLOW);
-            if (fd >= 0) {
-                struct stat st{};
-                if (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == ::getuid() &&
-                    st.st_size >= 0 && static_cast<std::size_t>(st.st_size) <= kMaxReloadSnapshotBytes) {
-                    char buf[4096];
-                    readOk = true;
-                    for (;;) {
-                        const ssize_t n = ::read(fd, buf, sizeof(buf));
-                        if (n > 0) {
-                            rawContent.append(buf, static_cast<std::size_t>(n));
-                            if (rawContent.size() > kMaxReloadSnapshotBytes) {
-                                readOk = false;
-                                break;
-                            }
-                        } else if (n == 0) {
-                            break;
-                        } else if (errno != EINTR) {
+        const int   fd     = ::open(snapPath.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+        if (fd >= 0) {
+            struct stat st{};
+            if (::fstat(fd, &st) == 0 && isFreshStat(st) && st.st_size >= 0 &&
+                static_cast<std::size_t>(st.st_size) <= kMaxReloadSnapshotBytes) {
+                char buf[4096];
+                readOk = true;
+                for (;;) {
+                    const ssize_t n = ::read(fd, buf, sizeof(buf));
+                    if (n > 0) {
+                        rawContent.append(buf, static_cast<std::size_t>(n));
+                        if (rawContent.size() > kMaxReloadSnapshotBytes) {
                             readOk = false;
                             break;
                         }
+                    } else if (n == 0) {
+                        break;
+                    } else if (errno != EINTR) {
+                        readOk = false;
+                        break;
                     }
                 }
-                ::close(fd);
             }
+            ::close(fd);
         }
 
         ::unlink(snapPath.c_str());
@@ -278,52 +307,52 @@ namespace {
                 continue;
 
             const auto& key = cols[0];
-            try {
-                if (key == "version" && cols.size() == 2) {
-                    versionOk = (cols[1] == "1");
-                } else if (key == "signature" && cols.size() == 2) {
-                    sigMatch = (tsvUnescape(cols[1]) == expectedSig);
-                } else if (key == "pid" && cols.size() == 2) {
-                    pidMatch = (std::stoll(cols[1]) == expectedPid);
-                } else if (key == "theme" && cols.size() == 2) {
-                    const auto mode = tsvUnescape(cols[1]);
-                    if (mode == "dark" || mode == "light" || mode == "warm")
-                        snap.themeMode = mode;
-                } else if (key == "snapEnabled" && cols.size() == 2) {
-                    snap.snapEnabled = (cols[1] == "1");
-                } else if (key == "titlebarEnabled" && cols.size() == 2) {
-                    snap.titlebarEnabled = (cols[1] == "1");
-                } else if (key == "titlebarClassesPresent" && cols.size() == 2) {
-                    if (cols[1] == "1") {
-                        snap.hasTitlebarClasses = true;
-                        snap.titlebarClasses.clear();
-                    }
-                } else if (key == "titlebarClass" && cols.size() == 2) {
+            if (key == "version" && cols.size() == 2) {
+                versionOk = (cols[1] == "1");
+            } else if (key == "signature" && cols.size() == 2) {
+                sigMatch = (tsvUnescape(cols[1]) == expectedSig);
+            } else if (key == "pid" && cols.size() == 2) {
+                long long parsedPid = 0;
+                pidMatch = parseIntExact(cols[1], parsedPid) && (parsedPid == expectedPid);
+            } else if (key == "theme" && cols.size() == 2) {
+                const auto mode = tsvUnescape(cols[1]);
+                if (mode == "dark" || mode == "light" || mode == "warm")
+                    snap.themeMode = mode;
+            } else if (key == "snapEnabled" && cols.size() == 2) {
+                snap.snapEnabled = (cols[1] == "1");
+            } else if (key == "titlebarEnabled" && cols.size() == 2) {
+                snap.titlebarEnabled = (cols[1] == "1");
+            } else if (key == "titlebarClassesPresent" && cols.size() == 2) {
+                if (cols[1] == "1") {
                     snap.hasTitlebarClasses = true;
-                    const auto cls          = tsvUnescape(cols[1]);
-                    if (!cls.empty())
-                        snap.titlebarClasses.insert(cls);
-                } else if (key == "minimizeSeq" && cols.size() == 2) {
-                    snap.minimizeSeq = std::stoull(cols[1]);
-                } else if (key == "window" && cols.size() >= 11) {
-                    SReloadWindowRecord rec;
-                    rec.minimized    = (cols[2] == "1");
-                    rec.minimizedSeq = std::stoull(cols[3]);
-                    rec.maximized    = (cols[4] == "1");
-                    const auto zone  = std::stoul(cols[5]);
-                    if (zone <= static_cast<unsigned long>(eSnapZone::BOTTOM_RIGHT))
-                        rec.snappedZone = static_cast<eSnapZone>(zone);
-                    const double bx = std::stod(cols[6]);
-                    const double by = std::stod(cols[7]);
-                    const double bw = std::stod(cols[8]);
-                    const double bh = std::stod(cols[9]);
-                    if (std::isfinite(bx) && std::isfinite(by) && std::isfinite(bw) && std::isfinite(bh))
-                        rec.savedBox = CBox{bx, by, bw, bh};
-                    rec.savedMonitorName = tsvUnescape(cols[10]);
-                    snap.windows[cols[1]] = std::move(rec);
+                    snap.titlebarClasses.clear();
                 }
-            } catch (...) {
-                // Skip malformed record without aborting plugin initialization.
+            } else if (key == "titlebarClass" && cols.size() == 2) {
+                snap.hasTitlebarClasses = true;
+                const auto cls          = tsvUnescape(cols[1]);
+                if (!cls.empty())
+                    snap.titlebarClasses.insert(cls);
+            } else if (key == "minimizeSeq" && cols.size() == 2) {
+                uint64_t seq = 0;
+                if (parseIntExact(cols[1], seq))
+                    snap.minimizeSeq = seq;
+            } else if (key == "window" && cols.size() >= 11) {
+                uint64_t      mseq = 0;
+                unsigned long zone = 0;
+                double        bx = 0.0, by = 0.0, bw = 0.0, bh = 0.0;
+                if (!parseIntExact(cols[3], mseq) || !parseIntExact(cols[5], zone) ||
+                    !parseDoubleExact(cols[6], bx) || !parseDoubleExact(cols[7], by) ||
+                    !parseDoubleExact(cols[8], bw) || !parseDoubleExact(cols[9], bh))
+                    continue;
+                SReloadWindowRecord rec;
+                rec.minimized    = (cols[2] == "1");
+                rec.minimizedSeq = mseq;
+                rec.maximized    = (cols[4] == "1");
+                if (zone <= static_cast<unsigned long>(eSnapZone::BOTTOM_RIGHT))
+                    rec.snappedZone = static_cast<eSnapZone>(zone);
+                rec.savedBox         = CBox{bx, by, bw, bh};
+                rec.savedMonitorName = tsvUnescape(cols[10]);
+                snap.windows[cols[1]] = std::move(rec);
             }
         }
 
@@ -516,9 +545,11 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
             WM::ensureWindowFloating(win);
             GeomMemory::trackExisting(win);
 
+            bool restoredFromSnapshot = false;
             if (reloadSnap.has_value() && entry) {
                 const auto addrHex = Compat::windowAddrHex(win);
                 if (auto it = reloadSnap->windows.find(addrHex); it != reloadSnap->windows.end()) {
+                    restoredFromSnapshot    = true;
                     const auto& rec         = it->second;
                     entry->minimized        = rec.minimized || win->isHidden();
                     entry->minimizedSeq     = rec.minimizedSeq;
@@ -537,14 +568,31 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
                     Compat::syncClientMaximized(win, entry->maximized);
                 }
             }
+            if (entry && !restoredFromSnapshot && !entry->minimized && !win->isHidden() &&
+                Compat::windowFullscreenModeInt(win) == 0) {
+                const CBox goalBox = Compat::windowGoalBox(win);
+                const CBox maxBox  = WM::computeMaxBox(win);
+                if (maxBox.width > 0.0 && maxBox.height > 0.0 &&
+                    std::abs(goalBox.x - maxBox.x) <= 8.0 &&
+                    std::abs(goalBox.y - maxBox.y) <= 8.0 &&
+                    std::abs(goalBox.width - maxBox.width) <= 8.0 &&
+                    std::abs(goalBox.height - maxBox.height) <= 8.0) {
+                    entry->maximized = true;
+                    Compat::syncClientMaximized(win, true);
+                }
+            }
         }
     }
     Titlebar::syncAll();
 
     if (auto dw = g_state.activeDragWindow.lock(); dw && g_state.activeDragMode == MBIND_MOVE) {
-        if (auto it = g_state.windows.find(dw.get());
-            it != g_state.windows.end() && !it->second.maximized && it->second.snappedZone == eSnapZone::NONE) {
-            Snap::updatePreview(dw);
+        if (auto it = g_state.windows.find(dw.get()); it != g_state.windows.end()) {
+            if (!it->second.maximized && it->second.snappedZone == eSnapZone::NONE) {
+                Snap::updatePreview(dw);
+            } else {
+                g_state.dragTrackWindow = dw;
+                g_state.dragStartPos    = Compat::mousePos();
+            }
         }
     }
 

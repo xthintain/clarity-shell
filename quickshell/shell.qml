@@ -491,12 +491,12 @@ ShellRoot {
         function onVariantChanged() { root.syncBarTheme(); }
     }
 
-    property bool _lastClarityWmAvailable: false
+    property bool _lastClarityWmAvailable: DockState.clarityWmAvailable
 
     Connections {
         target: DockState
         function onClarityWmAvailableChanged() {
-            var avail = DockState._clarityWmAvailable;
+            var avail = DockState.clarityWmAvailable;
             if (avail && !root._lastClarityWmAvailable)
                 root.syncBarTheme();
             root._lastClarityWmAvailable = avail;

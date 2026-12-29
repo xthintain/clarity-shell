@@ -81,10 +81,18 @@ _QUICKSHELL_STALE_LIB_MARKERS = (
     "/libwayland-",
     "/libEGL",
     "/libGL",
+    "/libOpenGL",
     "/libgallium",
     "/libgbm",
+    "/gbm/",
+    "/libLLVM",
     "/libdrm",
     "/libxkbcommon",
+    "/libfontconfig",
+    "/libfreetype",
+    "/libcairo",
+    "/libpango",
+    "/libharfbuzz",
     "/libicu",
     "/libstdc++",
 )
@@ -97,10 +105,19 @@ _HYPRLAND_STALE_LIB_MARKERS = (
     "/libwayland-",
     "/libEGL",
     "/libGL",
+    "/libOpenGL",
     "/libgallium",
     "/libgbm",
+    "/gbm/",
+    "/libLLVM",
     "/libdrm",
     "/libxkbcommon",
+    "/libfontconfig",
+    "/libfreetype",
+    "/libcairo",
+    "/libpango",
+    "/libharfbuzz",
+    "/libicu",
     "/libinput",
     "/libpixman",
     "/libxcb",
@@ -114,11 +131,9 @@ _OFFLINE_ERROR_NEEDLES = (
     "no route to host",
     "could not resolve host",
     "failed to establish a new connection",
-    "errno -2",
-    "errno -3",
-    "errno 101",
-    "errno 113",
 )
+
+_OFFLINE_ERRNO_RE = re.compile(r"\berrno\s*(?:-2|-3|101|113)\b", re.IGNORECASE)
 
 
 # ---------------------------------------------------------------------------
@@ -1754,6 +1769,7 @@ def _hyprland_has_stale_libs() -> bool:
 
 def _parse_clarity_wm_status(stdout: str, returncode: int) -> str:
     """Parse the final CLARITY_WM_STATUS=<value> line emitted by clarity-wm-ensure.sh."""
+    benign_statuses = frozenset(("reloaded", "up-to-date", "relogin-required", "skipped"))
     last_status = ""
     for raw_line in (stdout or "").splitlines():
         line = raw_line.strip()
@@ -1761,6 +1777,10 @@ def _parse_clarity_wm_status(stdout: str, returncode: int) -> str:
             val = line.split("=", 1)[1].strip()
             if val:
                 last_status = val
+    if last_status not in _CLARITY_WM_STATUS_VALUES:
+        last_status = ""
+    if returncode != 0 and last_status in benign_statuses:
+        return "lock-timeout" if returncode == 75 else "failed"
     if last_status:
         return last_status
     if returncode == 75:
@@ -1803,25 +1823,43 @@ def _send_stale_lib_notification(
             return
         session_notified.add(kind)
     notified_path = get_notified_path()
-    prev_data = _read_json(notified_path, default={})
+    try:
+        prev_data = _read_json(notified_path, default={})
+    except (OSError, ValueError, TypeError):
+        prev_data = {}
     if not isinstance(prev_data, dict):
         prev_data = {}
     stale_alerts = prev_data.get("staleAlerts")
     if not isinstance(stale_alerts, dict):
         stale_alerts = {}
-    sig = ",".join(sorted(pids))
     now_ts = time.time()
+    pruned_alerts: dict[str, dict[str, Any]] = {}
+    for k, v in stale_alerts.items():
+        if not isinstance(v, dict):
+            continue
+        try:
+            entry_ts = float(v.get("ts") or 0)
+        except (TypeError, ValueError):
+            continue
+        if entry_ts > 0 and entry_ts != float("inf") and (now_ts - entry_ts) <= 86400.0:
+            pruned_alerts[k] = v
+    stale_alerts = pruned_alerts
+    sig = ",".join(sorted(pids))
     prev_entry = stale_alerts.get(kind)
-    if (
-        isinstance(prev_entry, dict)
-        and prev_entry.get("pids") == sig
-        and (now_ts - float(prev_entry.get("ts") or 0)) < 600.0
-    ):
-        return
+    if isinstance(prev_entry, dict) and prev_entry.get("pids") == sig:
+        try:
+            prev_ts = float(prev_entry.get("ts") or 0)
+        except (TypeError, ValueError):
+            prev_ts = 0.0
+        if (now_ts - prev_ts) < 600.0:
+            return
     _send_notification(summary, body)
     stale_alerts[kind] = {"pids": sig, "ts": now_ts}
     prev_data["staleAlerts"] = stale_alerts
-    _atomic_write_json(notified_path, prev_data)
+    try:
+        _atomic_write_json(notified_path, prev_data)
+    except (OSError, ValueError, TypeError):
+        pass
 
 
 def _post_system_upgrade_takeover(
@@ -1840,7 +1878,7 @@ def _post_system_upgrade_takeover(
         if ensure_bin.is_file() and os.access(ensure_bin, os.X_OK):
             try:
                 proc = subprocess.run(
-                    [str(ensure_bin), "--wait-pkg", "--reload-if-rebuilt"],
+                    [str(ensure_bin), "--wait-pkg", "--reload-if-rebuilt", "--no-notify"],
                     capture_output=True,
                     text=True,
                     timeout=240,
@@ -1972,7 +2010,9 @@ def _send_notification(summary: str, body: str) -> None:
 
 def _is_offline_error(msg: str) -> bool:
     low = (msg or "").lower()
-    return any(needle in low for needle in _OFFLINE_ERROR_NEEDLES)
+    if any(needle in low for needle in _OFFLINE_ERROR_NEEDLES):
+        return True
+    return bool(_OFFLINE_ERRNO_RE.search(low))
 
 
 def _update_fail_counter(failed_count: int, *, offline_only: bool = False) -> int:

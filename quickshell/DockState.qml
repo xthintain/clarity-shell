@@ -166,15 +166,58 @@ Item {
         stderr: StdioCollector { id: hyprQueueErr }
         onExited: function (code) {
             if (code !== 0) {
+                var cmd = root._lastHyprCmd || [];
+                var errText = String(hyprQueueErr.text || "").trim();
+                var errLow = errText.toLowerCase();
                 console.warn("DockState: hyprctl command failed (" + code + "):",
-                    JSON.stringify(root._lastHyprCmd),
-                    String(hyprQueueErr.text || "").trim());
-                root._pendingMinimizeUntil = ({});
-                minRefreshTimer.restart();
+                    JSON.stringify(cmd),
+                    errText);
+                var isClarityUnavailable = cmd.length >= 2
+                    && cmd[0] === "hyprctl" && cmd[1] === "clarity"
+                    && (code === 127
+                        || errLow.indexOf("unknown request") >= 0
+                        || errLow.indexOf("unknown command") >= 0
+                        || errLow.indexOf("invalid request") >= 0
+                        || errLow.indexOf("not loaded") >= 0
+                        || errLow.indexOf("no such command") >= 0
+                        || errLow.indexOf("unavailable") >= 0
+                        || errLow.indexOf("couldn't connect") >= 0);
+                if (isClarityUnavailable) {
+                    root._pendingMinimizeUntil = ({});
+                } else if (cmd.length >= 5 && cmd[0] === "hyprctl"
+                        && cmd[1] === "clarity" && cmd[2] === "minimize-ws") {
+                    var failedWs = Number(cmd[3] || 0);
+                    var failedAddrs = String(cmd[4] || "").split(",");
+                    var failedSet = {};
+                    for (var fa = 0; fa < failedAddrs.length; fa++) {
+                        var addrTok = root._normalizedAddress(failedAddrs[fa]);
+                        if (addrTok !== "")
+                            failedSet[addrTok] = true;
+                    }
+                    for (var pk in root._pendingMinimizeUntil) {
+                        var pe = root._pendingMinimizeUntil[pk];
+                        if (!pe) {
+                            delete root._pendingMinimizeUntil[pk];
+                            continue;
+                        }
+                        if (failedWs > 0 && pe.ws > 0 && pe.ws !== failedWs)
+                            continue;
+                        if (!pe.addrs || pe.addrs.length === 0) {
+                            delete root._pendingMinimizeUntil[pk];
+                            continue;
+                        }
+                        for (var ea = 0; ea < pe.addrs.length; ea++) {
+                            if (failedSet[root._normalizedAddress(pe.addrs[ea])]) {
+                                delete root._pendingMinimizeUntil[pk];
+                                break;
+                            }
+                        }
+                    }
+                }
             }
             if (root._hyprQueue.length > 0)
                 root._drainHyprQueue();
-            else if (code === 0)
+            else
                 minRefreshTimer.restart();
         }
     }
@@ -640,11 +683,10 @@ Item {
 
     function _enterFallbackMode() {
         root._clarityWmAvailable = false;
+        root._minRefreshQueued = false;
         if (!fallbackPoll.running) {
             root._pollStartSeq = root._mutationSeq;
             fallbackPoll.running = true;
-        } else {
-            root._minRefreshQueued = false;
         }
     }
 
@@ -1900,9 +1942,9 @@ Item {
             root._enqueueHypr(["hyprctl", "clarity", "focus", addr]);
             return true;
         }
-        var cmd = "hyprctl dispatch \"hl.dsp.focus({window = \\\"address:" + addr + "\\\"})\" >/dev/null; "
+        var cmd = "rc=0; hyprctl dispatch \"hl.dsp.focus({window = \\\"address:" + addr + "\\\"})\" >/dev/null || rc=1; "
             + "hyprctl dispatch \"hl.dsp.window.alter_zorder({window = \\\"address:" + addr + "\\\", "
-            + "mode = \\\"top\\\"})\" >/dev/null";
+            + "mode = \\\"top\\\"})\" >/dev/null || rc=1; exit $rc";
         root._enqueueHypr(["sh", "-c", cmd]);
         return true;
     }
@@ -2096,7 +2138,8 @@ Item {
         root._pendingMinimizeUntil[key] = {
             until: Date.now() + 500,
             ws: ws,
-            classes: classes
+            classes: classes,
+            addrs: addrs
         };
         root.bounce(key);
 
@@ -2161,11 +2204,12 @@ Item {
         if (root._clarityWmAvailable) {
             root._enqueueHypr(["hyprctl", "clarity", "close", addrs.join(",")]);
         } else {
-            var lines = [];
+            var lines = ["rc=0"];
             for (var j = 0; j < addrs.length; j++) {
                 lines.push("hyprctl dispatch \"hl.dsp.window.close({window = \\\"address:"
-                    + addrs[j] + "\\\"})\" >/dev/null");
+                    + addrs[j] + "\\\"})\" >/dev/null || rc=1");
             }
+            lines.push("exit $rc");
             root._enqueueHypr(["sh", "-c", lines.join("; ")]);
         }
         root._optimisticMarkClosed(addrs);
@@ -2192,11 +2236,12 @@ Item {
             if (root._clarityWmAvailable) {
                 root._enqueueHypr(["hyprctl", "clarity", "close", addrs.join(",")]);
             } else {
-                var lines = [];
+                var lines = ["rc=0"];
                 for (var j = 0; j < addrs.length; j++) {
                     lines.push("hyprctl dispatch \"hl.dsp.window.close({window = \\\"address:"
-                        + addrs[j] + "\\\"})\" >/dev/null");
+                        + addrs[j] + "\\\"})\" >/dev/null || rc=1");
                 }
+                lines.push("exit $rc");
                 root._enqueueHypr(["sh", "-c", lines.join("; ")]);
             }
             root._optimisticMarkClosed(addrs);

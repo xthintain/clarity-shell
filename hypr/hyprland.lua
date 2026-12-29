@@ -68,13 +68,13 @@ hl.on("hyprland.start", function()
         bg[#bg + 1] = "if [ -f " .. load_log .. " ]; then "
             .. "_log_sz=$(wc -c <" .. load_log .. " 2>/dev/null || echo 0); "
             .. "if [ \"${_log_sz:-0}\" -gt 262144 ]; then "
-            .. "tail -c 131072 " .. load_log .. " >" .. load_log .. ".tmp 2>/dev/null && mv -f " .. load_log .. ".tmp " .. load_log .. " || true; "
+            .. "tail -c 131072 " .. load_log .. " >" .. load_log .. ".tmp 2>/dev/null && mv -f " .. load_log .. ".tmp " .. load_log .. " || rm -f " .. load_log .. ".tmp 2>/dev/null || true; "
             .. "fi; fi"
         bg[#bg + 1] = "printf '%s [hyprland.start] clarity-wm bootstrap\\n' \"$(date -Is 2>/dev/null || date)\" >>" .. load_log .. " 2>/dev/null || true"
         bg[#bg + 1] = "if [ -x " .. ensure_bin .. " ]; then "
-            .. ensure_bin .. " --wait-pkg 2>&1 | while IFS= read -r _line; do printf '%s %s\\n' \"$(date -Is 2>/dev/null || date)\" \"$_line\"; done >>" .. load_log
+            .. ensure_bin .. " --wait-pkg 2>&1 | while IFS= read -r _line || [ -n \"$_line\" ]; do printf '%s %s\\n' \"$(date -Is 2>/dev/null || date)\" \"$_line\"; done >>" .. load_log
             .. " || true; else "
-            .. "hyprctl plugin load " .. plugin_so .. " 2>&1 | while IFS= read -r _line; do printf '%s %s\\n' \"$(date -Is 2>/dev/null || date)\" \"$_line\"; done >>" .. load_log
+            .. "hyprctl plugin load " .. plugin_so .. " 2>&1 | while IFS= read -r _line || [ -n \"$_line\" ]; do printf '%s %s\\n' \"$(date -Is 2>/dev/null || date)\" \"$_line\"; done >>" .. load_log
             .. " || true; fi"
     end
     bg[#bg + 1] = "(if command -v hyprpm >/dev/null 2>&1 && hyprpm list 2>/dev/null | grep -q 'enabled:.*true'; then hyprpm reload -n >/dev/null 2>&1 || true; fi) &"
@@ -356,6 +356,17 @@ safe_window_rule({
     rounding = 0,
 })
 
+-- Opaque Electron/Chromium CSD apps draw transparent shadow padding when
+-- unmaximized; disable compositor blur behind them so no grey blurred outer
+-- shell shows outside the window frame.
+safe_window_rule({
+    name = "clarity-csd-no-blur",
+    match = {
+        class = "^(antigravity-app|google-chrome|chromium|chromium-browser|brave-browser|microsoft-edge|[Cc]ode|winc)$",
+    },
+    no_blur = true,
+})
+
 -- 2. Dedicated Clarity Terminal (native GTK4+VTE4 Wayland CSD — zero flicker)
 safe_window_rule({
     name = "clarity-term-default",
@@ -558,12 +569,12 @@ bind_entry("minimize", cmd .. " + M", function()
     local win = hl.get_active_window()
     if not win then return end
     local cls = win.class or ""
-    local ok = false
+    local ok, did = false, false
     if hl.plugin and hl.plugin.clarity and hl.plugin.clarity.minimize then
-        ok = pcall(hl.plugin.clarity.minimize)
+        ok, did = pcall(hl.plugin.clarity.minimize)
     end
     if ok then
-        if cls ~= "" then
+        if did and cls ~= "" then
             hl.dispatch(hl.dsp.exec_cmd("qs -c clarity-shell ipc call dock bounceClass " .. shell_quote(cls)))
         end
     else

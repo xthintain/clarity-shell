@@ -13,6 +13,7 @@
 #   clarity-wm-ensure.sh --rebuild-only     # Rebuild if needed (for systemd/pacman hooks)
 #   clarity-wm-ensure.sh --wait-pkg         # Wait for active pkg transaction before checking/rebuilding
 #   clarity-wm-ensure.sh --force            # Force rebuild regardless of stamp
+#   clarity-wm-ensure.sh --no-notify        # Suppress desktop notifications (also CLARITY_NO_NOTIFY=1)
 set -euo pipefail
 
 REBUILD_ONLY=false
@@ -20,6 +21,10 @@ WAIT_PKG=false
 FORCE=false
 RELOAD=false
 RELOAD_IF_REBUILT=false
+NO_NOTIFY=false
+if [[ "${CLARITY_NO_NOTIFY:-0}" == "1" ]]; then
+    NO_NOTIFY=true
+fi
 for arg in "$@"; do
     case "$arg" in
         --rebuild-only)      REBUILD_ONLY=true ;;
@@ -27,6 +32,7 @@ for arg in "$@"; do
         --force)             FORCE=true ;;
         --reload)            RELOAD=true ;;
         --reload-if-rebuilt) RELOAD_IF_REBUILT=true ;;
+        --no-notify)         NO_NOTIFY=true ;;
     esac
 done
 
@@ -45,15 +51,21 @@ UID_NUM="$(id -u)"
 if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
     LOCK_FILE="${XDG_RUNTIME_DIR}/clarity-wm-build.lock"
     RELOAD_MARKER="${XDG_RUNTIME_DIR}/clarity-wm-reload.pending"
+    RELOAD_STATE="${XDG_RUNTIME_DIR}/clarity-wm-reload.state.tsv"
 else
     LOCK_FILE="/tmp/clarity-wm-build-${UID_NUM}.lock"
     RELOAD_MARKER="/tmp/clarity-wm-reload-${UID_NUM}.pending"
+    RELOAD_STATE="/tmp/clarity-wm-reload-${UID_NUM}.state.tsv"
 fi
 VERSION_H="/usr/include/hyprland/src/version.h"
 PLUGIN_API_H="/usr/include/hyprland/src/plugins/PluginAPI.hpp"
 
 STATUS_EMITTED=false
 RELOAD_MARKER_CREATED=false
+REMOVE_RELOAD_STATE_ON_EXIT=false
+ROLLBACK_OK=false
+SHA_DIFF_RELOAD=false
+BUILD_DIR=""
 ALERT_SENT=false
 
 log_load() {
@@ -71,8 +83,11 @@ emit_status() {
 
 notify_send_safe() {
     local urgency="$1" title="$2" body="$3"
+    if [[ "$NO_NOTIFY" == "true" ]]; then
+        return 0
+    fi
     if [[ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]] && command -v notify-send >/dev/null 2>&1; then
-        notify-send -u "$urgency" -a "Clarity WM" "$title" "$body" >/dev/null 2>&1 || true
+        notify-send -u "$urgency" -a "Clarity WM" "$title" "$body" >/dev/null 2>&1 9>&- || true
     fi
 }
 
@@ -100,14 +115,27 @@ remove_reload_marker() {
 }
 
 cleanup_on_exit() {
+    if [[ -n "${BUILD_DIR:-}" ]]; then
+        rm -rf -- "$BUILD_DIR"
+        BUILD_DIR=""
+    fi
     rm -f -- "$SO_STAGED"
+    if [[ "$REMOVE_RELOAD_STATE_ON_EXIT" == "true" || "$RELOAD_MARKER_CREATED" == "true" ]]; then
+        rm -f -- "$RELOAD_STATE"
+    fi
     remove_reload_marker
 }
+
+on_signal() {
+    exit "$1"
+}
+trap 'on_signal 143' TERM
+trap 'on_signal 130' INT
 trap cleanup_on_exit EXIT
 
 pkg_manager_busy() {
     if command -v pgrep >/dev/null 2>&1; then
-        if pgrep -x 'dnf|dnf5|rpm|pacman|yay|paru|apt|apt-get|dpkg|packagekitd|rpm-ostree|zypper' >/dev/null 2>&1; then
+        if pgrep -x 'dnf|dnf5|rpm|pacman|yay|paru|apt|apt-get|dpkg|rpm-ostree|zypper' >/dev/null 2>&1; then
             return 0
         fi
         if pgrep -f '[p]ython[^ ]* (/usr/bin/)?(dnf|dnf-3)( |$)' >/dev/null 2>&1; then
@@ -171,8 +199,10 @@ disk_hypr_id() {
 running_hypr_id() {
     local json=""
     if command -v hyprctl >/dev/null 2>&1 && [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
-        json="$(hyprctl version -j 2>/dev/null || true)"
-        [[ -n "$json" ]] && extract_json_id "$json"
+        json="$(hyprctl version -j 2>/dev/null 9>&- || true)"
+        if [[ -n "$json" ]]; then
+            extract_json_id "$json"
+        fi
     fi
 }
 
@@ -228,8 +258,7 @@ rebuild_plugin() {
     fi
 
     mkdir -p "$LIB_DIR" "$(dirname "$BUILD_LOG")"
-    local attempt stamp_before stamp_after build_dir=""
-    trap '[[ -n "${build_dir:-}" ]] && rm -rf -- "$build_dir"; build_dir=""; trap - RETURN' RETURN
+    local attempt stamp_before stamp_after
 
     for attempt in 1 2; do
         if [[ "$attempt" -eq 1 && -n "$want_stamp" ]]; then
@@ -237,15 +266,15 @@ rebuild_plugin() {
         else
             stamp_before="$(current_hypr_stamp)"
         fi
-        build_dir="$(mktemp -d "${TMPDIR:-/tmp}/clarity-wm-build.XXXXXX")"
+        BUILD_DIR="$(mktemp -d "${TMPDIR:-/tmp}/clarity-wm-build.XXXXXX")"
 
-        cp -r "$SRC_DIR"/. "$build_dir/"
-        if make -C "$build_dir" clean >"$BUILD_LOG" 2>&1 \
-            && make -C "$build_dir" all -j"$(nproc 2>/dev/null || echo 2)" >>"$BUILD_LOG" 2>&1; then
+        cp -r "$SRC_DIR"/. "$BUILD_DIR/"
+        if make -C "$BUILD_DIR" clean >"$BUILD_LOG" 2>&1 9>&- \
+            && make -C "$BUILD_DIR" all -j"$(nproc 2>/dev/null || echo 2)" >>"$BUILD_LOG" 2>&1 9>&-; then
             stamp_after="$(current_hypr_stamp)"
             if [[ "$stamp_after" != "$stamp_before" ]]; then
-                rm -rf -- "$build_dir"
-                build_dir=""
+                rm -rf -- "$BUILD_DIR"
+                BUILD_DIR=""
                 if [[ "$attempt" -eq 1 ]]; then
                     log_load "headers/binary changed during build (attempt 1); retrying"
                 else
@@ -255,14 +284,14 @@ rebuild_plugin() {
                 continue
             fi
             rm -f -- "$SO_STAGED"
-            install -Dm755 "$build_dir/clarity-wm.so" "$SO_STAGED"
+            install -Dm755 "$BUILD_DIR/clarity-wm.so" "$SO_STAGED"
             STAGED_STAMP="$stamp_after"
-            rm -rf -- "$build_dir"
-            build_dir=""
+            rm -rf -- "$BUILD_DIR"
+            BUILD_DIR=""
             return 0
         fi
-        rm -rf -- "$build_dir"
-        build_dir=""
+        rm -rf -- "$BUILD_DIR"
+        BUILD_DIR=""
         tail -n 25 "$BUILD_LOG" >&2 || true
         log_load "rebuild failed on attempt $attempt; see $BUILD_LOG"
         notify_failure_once \
@@ -280,7 +309,7 @@ rebuild_plugin() {
 commit_staged_so() {
     if [[ -f "$SO_STAGED" ]]; then
         mkdir -p "$LIB_DIR"
-        if [[ -f "$SO_PATH" && ! -f "$SO_BAK" ]]; then
+        if [[ "$SHA_DIFF_RELOAD" == "false" && -f "$SO_PATH" && ! -f "$SO_BAK" ]]; then
             cp -f -- "$SO_PATH" "$SO_BAK"
         fi
         mv -f -- "$SO_STAGED" "$SO_PATH"
@@ -318,17 +347,17 @@ loaded_sha_differs() {
 }
 
 plugin_is_loaded() {
-    hyprctl plugin list 2>/dev/null | grep -q "clarity-wm"
+    hyprctl plugin list 2>/dev/null 9>&- | grep -q "clarity-wm"
 }
 
 plugin_pings() {
-    hyprctl clarity ping 2>/dev/null | grep -q "clarity-wm"
+    hyprctl clarity ping 2>/dev/null 9>&- | grep -q "clarity-wm"
 }
 
 unload_plugin_checked() {
     create_reload_marker
     local unload_out=""
-    unload_out="$(hyprctl plugin unload "$SO_PATH" 2>&1 || true)"
+    unload_out="$(hyprctl plugin unload "$SO_PATH" 2>&1 9>&- || true)"
     if plugin_is_loaded; then
         log_load "plugin unload failed for $SO_PATH: ${unload_out:-still listed}"
         printf '%s\n' "${unload_out:-plugin unload failed}" >&2
@@ -339,7 +368,7 @@ unload_plugin_checked() {
 
 try_load_plugin() {
     local load_out=""
-    load_out="$(hyprctl plugin load "$SO_PATH" 2>&1 || true)"
+    load_out="$(hyprctl plugin load "$SO_PATH" 2>&1 9>&- || true)"
     if plugin_pings; then
         return 0
     fi
@@ -349,6 +378,7 @@ try_load_plugin() {
 }
 
 rollback_on_load_failure() {
+    ROLLBACK_OK=false
     if [[ -f "$SO_BAK" ]]; then
         log_load "rolling back $SO_PATH from $SO_BAK"
         mv -f -- "$SO_BAK" "$SO_PATH"
@@ -362,6 +392,7 @@ rollback_on_load_failure() {
         if try_load_plugin; then
             log_load "rollback load succeeded for restored $SO_PATH"
             write_loaded_sha
+            ROLLBACK_OK=true
         else
             log_load "rollback load also failed for $SO_PATH"
         fi
@@ -447,10 +478,16 @@ if [[ -n "$disk_id" && -n "$run_id" && "$disk_id" != "$run_id" ]]; then
 fi
 
 NEED_RELOAD=false
+SHA_DIFF_RELOAD=false
 if [[ "$RELOAD" == "true" ]]; then
     NEED_RELOAD=true
-elif [[ "$RELOAD_IF_REBUILT" == "true" ]] && { [[ "$REBUILT" == "true" ]] || loaded_sha_differs; }; then
-    NEED_RELOAD=true
+elif [[ "$RELOAD_IF_REBUILT" == "true" ]]; then
+    if [[ "$REBUILT" == "true" ]]; then
+        NEED_RELOAD=true
+    elif loaded_sha_differs; then
+        NEED_RELOAD=true
+        SHA_DIFF_RELOAD=true
+    fi
 fi
 
 DID_UNLOAD=false
@@ -473,6 +510,11 @@ fi
 
 if [[ "$NEED_RELOAD" == "false" ]] && plugin_pings; then
     rm -f -- "$SO_BAK"
+    if [[ "$REBUILT" == "true" ]]; then
+        log_load "rebuilt $SO_PATH on disk while older plugin remains loaded; not updating $LOADED_SHA_PATH"
+        emit_status "skipped"
+        exit 0
+    fi
     if [[ ! -f "$LOADED_SHA_PATH" ]]; then
         write_loaded_sha
     fi
@@ -480,7 +522,7 @@ if [[ "$NEED_RELOAD" == "false" ]] && plugin_pings; then
     exit 0
 fi
 
-if [[ "$REBUILT" == "false" && -f "$SO_PATH" && ! -f "$SO_BAK" ]]; then
+if [[ "$REBUILT" == "false" && "$SHA_DIFF_RELOAD" == "false" && -f "$SO_PATH" && ! -f "$SO_BAK" ]]; then
     cp -f -- "$SO_PATH" "$SO_BAK"
 fi
 
@@ -507,9 +549,16 @@ if ! try_load_plugin; then
         fi
     fi
     rollback_on_load_failure
-    notify_failure_once \
-        "clarity-wm failed to load" \
-        "Maximize/minimize/snap disabled. Check $LOAD_LOG"
+    if [[ "$ROLLBACK_OK" == "true" ]]; then
+        notify_failure_once \
+            "clarity-wm load failed (rolled back)" \
+            "New build failed to load; previous plugin restored. Check $LOAD_LOG"
+    else
+        REMOVE_RELOAD_STATE_ON_EXIT=true
+        notify_failure_once \
+            "clarity-wm failed to load" \
+            "Maximize/minimize/snap disabled. Check $LOAD_LOG"
+    fi
     emit_status "failed"
     exit 1
 fi
@@ -517,7 +566,7 @@ fi
 rm -f -- "$SO_BAK"
 remove_reload_marker
 write_loaded_sha
-if [[ ( "$REBUILT" == "true" || "$RETRY_REBUILT" == "true" ) && "$RELOAD_IF_REBUILT" == "true" ]]; then
+if [[ ( "$REBUILT" == "true" || "$RETRY_REBUILT" == "true" || "$SHA_DIFF_RELOAD" == "true" ) && "$RELOAD_IF_REBUILT" == "true" ]]; then
     notify_send_safe normal \
         "clarity-wm 已自动接管并重载" \
         "已根据更新后的 Hyprland 环境完成重编与热加载。"

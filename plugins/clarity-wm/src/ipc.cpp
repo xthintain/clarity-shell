@@ -7,6 +7,7 @@
 #include "xwayland_drag.hpp"
 
 #include <format>
+#include <lua.hpp>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -287,39 +288,39 @@ namespace Clarity::IPCBridge {
             return {};
         });
 
-        HyprlandAPI::addLuaFunction(g_state.handle, "clarity", "minimize", [](lua_State*) -> int {
-            WM::minimize(Compat::activeWindow());
-            return 0;
+        HyprlandAPI::addLuaFunction(g_state.handle, "clarity", "minimize", [](lua_State* L) -> int {
+            lua_pushboolean(L, WM::minimize(Compat::activeWindow()) ? 1 : 0);
+            return 1;
         });
 
-        HyprlandAPI::addLuaFunction(g_state.handle, "clarity", "restore_last", [](lua_State*) -> int {
-            WM::restoreLastOnWs(0);
-            return 0;
+        HyprlandAPI::addLuaFunction(g_state.handle, "clarity", "restore_last", [](lua_State* L) -> int {
+            lua_pushboolean(L, WM::restoreLastOnWs(0) ? 1 : 0);
+            return 1;
         });
 
-        HyprlandAPI::addLuaFunction(g_state.handle, "clarity", "maximize", [](lua_State*) -> int {
-            WM::toggleMaximize(Compat::activeWindow());
-            return 0;
+        HyprlandAPI::addLuaFunction(g_state.handle, "clarity", "maximize", [](lua_State* L) -> int {
+            lua_pushboolean(L, WM::toggleMaximize(Compat::activeWindow()) ? 1 : 0);
+            return 1;
         });
 
-        HyprlandAPI::addLuaFunction(g_state.handle, "clarity", "snap_left", [](lua_State*) -> int {
-            Snap::snapStep(Compat::activeWindow(), "left");
-            return 0;
+        HyprlandAPI::addLuaFunction(g_state.handle, "clarity", "snap_left", [](lua_State* L) -> int {
+            lua_pushboolean(L, Snap::snapStep(Compat::activeWindow(), "left") ? 1 : 0);
+            return 1;
         });
 
-        HyprlandAPI::addLuaFunction(g_state.handle, "clarity", "snap_right", [](lua_State*) -> int {
-            Snap::snapStep(Compat::activeWindow(), "right");
-            return 0;
+        HyprlandAPI::addLuaFunction(g_state.handle, "clarity", "snap_right", [](lua_State* L) -> int {
+            lua_pushboolean(L, Snap::snapStep(Compat::activeWindow(), "right") ? 1 : 0);
+            return 1;
         });
 
-        HyprlandAPI::addLuaFunction(g_state.handle, "clarity", "snap_up", [](lua_State*) -> int {
-            Snap::snapStep(Compat::activeWindow(), "up");
-            return 0;
+        HyprlandAPI::addLuaFunction(g_state.handle, "clarity", "snap_up", [](lua_State* L) -> int {
+            lua_pushboolean(L, Snap::snapStep(Compat::activeWindow(), "up") ? 1 : 0);
+            return 1;
         });
 
-        HyprlandAPI::addLuaFunction(g_state.handle, "clarity", "snap_down", [](lua_State*) -> int {
-            Snap::snapStep(Compat::activeWindow(), "down");
-            return 0;
+        HyprlandAPI::addLuaFunction(g_state.handle, "clarity", "snap_down", [](lua_State* L) -> int {
+            lua_pushboolean(L, Snap::snapStep(Compat::activeWindow(), "down") ? 1 : 0);
+            return 1;
         });
     }
 

@@ -1465,7 +1465,7 @@ Item {
             return JSON.stringify({
                 dynamic: names,
                 minimized: DockState.minimizedClients,
-                clarityWmAvailable: DockState._clarityWmAvailable,
+                clarityWmAvailable: DockState.clarityWmAvailable,
                 lastRestoreCmd: DockState.lastRestoreCmd,
                 pinnedMin: hasPinned ? (DockState.minimizedFor(DockState.pinnedApps[0]) !== null) : false
             });
