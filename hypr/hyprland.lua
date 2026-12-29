@@ -58,17 +58,26 @@ hl.monitor({
 hl.on("hyprland.start", function()
     local bg = {
         "gsettings set org.gnome.desktop.wm.preferences button-layout 'appmenu:minimize,maximize,close' >/dev/null 2>&1 || true",
-        "if command -v hyprpm >/dev/null 2>&1 && hyprpm list 2>/dev/null | grep -q 'enabled:.*true'; then hyprpm reload -n >/dev/null 2>&1 || true; fi",
     }
     if home ~= "" then
+        local state_dir = shell_quote(home .. "/.local/state/clarity")
         local load_log = shell_quote(home .. "/.local/state/clarity/clarity-wm-load.log")
-        bg[#bg + 1] = "mkdir -p " .. shell_quote(home .. "/.local/state/clarity") .. " >/dev/null 2>&1 || true"
-        bg[#bg + 1] = "if [ -x " .. shell_quote(home .. "/.local/bin/clarity-wm-ensure.sh") .. " ]; then "
-            .. shell_quote(home .. "/.local/bin/clarity-wm-ensure.sh")
-            .. " >>" .. load_log .. " 2>&1 || true; else hyprctl plugin load "
-            .. shell_quote(home .. "/.local/lib/clarity-wm.so")
-            .. " >>" .. load_log .. " 2>&1 || true; fi"
+        local ensure_bin = shell_quote(home .. "/.local/bin/clarity-wm-ensure.sh")
+        local plugin_so = shell_quote(home .. "/.local/lib/clarity-wm.so")
+        bg[#bg + 1] = "mkdir -p " .. state_dir .. " >/dev/null 2>&1 || true"
+        bg[#bg + 1] = "if [ -f " .. load_log .. " ]; then "
+            .. "_log_sz=$(wc -c <" .. load_log .. " 2>/dev/null || echo 0); "
+            .. "if [ \"${_log_sz:-0}\" -gt 262144 ]; then "
+            .. "tail -c 131072 " .. load_log .. " >" .. load_log .. ".tmp 2>/dev/null && mv -f " .. load_log .. ".tmp " .. load_log .. " || true; "
+            .. "fi; fi"
+        bg[#bg + 1] = "printf '%s [hyprland.start] clarity-wm bootstrap\\n' \"$(date -Is 2>/dev/null || date)\" >>" .. load_log .. " 2>/dev/null || true"
+        bg[#bg + 1] = "if [ -x " .. ensure_bin .. " ]; then "
+            .. ensure_bin .. " --wait-pkg 2>&1 | while IFS= read -r _line; do printf '%s %s\\n' \"$(date -Is 2>/dev/null || date)\" \"$_line\"; done >>" .. load_log
+            .. " || true; else "
+            .. "hyprctl plugin load " .. plugin_so .. " 2>&1 | while IFS= read -r _line; do printf '%s %s\\n' \"$(date -Is 2>/dev/null || date)\" \"$_line\"; done >>" .. load_log
+            .. " || true; fi"
     end
+    bg[#bg + 1] = "(if command -v hyprpm >/dev/null 2>&1 && hyprpm list 2>/dev/null | grep -q 'enabled:.*true'; then hyprpm reload -n >/dev/null 2>&1 || true; fi) &"
     bg[#bg + 1] = "fcitx5 -d --replace >/dev/null 2>&1 &"
     bg[#bg + 1] = "wl-paste --type text --watch cliphist store >/dev/null 2>&1 &"
     bg[#bg + 1] = "systemctl --user start --no-block snipaste-clipboard.service >/dev/null 2>&1 || true"
@@ -549,30 +558,44 @@ bind_entry("minimize", cmd .. " + M", function()
     local win = hl.get_active_window()
     if not win then return end
     local cls = win.class or ""
+    local ok = false
     if hl.plugin and hl.plugin.clarity and hl.plugin.clarity.minimize then
-        pcall(hl.plugin.clarity.minimize)
-    else
-        hl.dispatch(hl.dsp.exec_cmd("hyprctl clarity minimize"))
+        ok = pcall(hl.plugin.clarity.minimize)
     end
-    if cls ~= "" then
-        hl.dispatch(hl.dsp.exec_cmd("qs -c clarity-shell ipc call dock bounceClass " .. shell_quote(cls)))
+    if ok then
+        if cls ~= "" then
+            hl.dispatch(hl.dsp.exec_cmd("qs -c clarity-shell ipc call dock bounceClass " .. shell_quote(cls)))
+        end
+    else
+        local cmd_str = "hyprctl clarity minimize"
+        if cls ~= "" then
+            cmd_str = "sh -c " .. shell_quote(
+                "res=$(hyprctl clarity minimize 2>/dev/null) && [ \"$res\" = \"ok\" ] && qs -c clarity-shell ipc call dock bounceClass "
+                .. shell_quote(cls) .. " >/dev/null 2>&1 || true"
+            )
+        end
+        hl.dispatch(hl.dsp.exec_cmd(cmd_str))
     end
 end, { description = "Minimize active window to Dock" })
 
 -- ⌘ + Shift + M : Restore last minimized window on the active workspace
 bind_entry("restore_minimized", cmd .. " + SHIFT + M", function()
+    local ok = false
     if hl.plugin and hl.plugin.clarity and hl.plugin.clarity.restore_last then
-        pcall(hl.plugin.clarity.restore_last)
-    else
+        ok = pcall(hl.plugin.clarity.restore_last)
+    end
+    if not ok then
         hl.dispatch(hl.dsp.exec_cmd("hyprctl clarity restore-last"))
     end
 end, { description = "Restore last minimized window" })
 
 -- ⌃ + ⌘ + F : Resizable geometry maximize keeping bottom Dock visible (matches CSD □)
 bind_entry("maximize", "CTRL + " .. cmd .. " + F", function()
+    local ok = false
     if hl.plugin and hl.plugin.clarity and hl.plugin.clarity.maximize then
-        pcall(hl.plugin.clarity.maximize)
-    else
+        ok = pcall(hl.plugin.clarity.maximize)
+    end
+    if not ok then
         hl.dispatch(hl.dsp.exec_cmd("hyprctl clarity maximize"))
     end
 end, { description = "Maximize window (resizable, keep Dock)" })
@@ -586,9 +609,11 @@ bind_entry("fullscreen", "CTRL + " .. cmd .. " + SHIFT + F", hl.dsp.window.fulls
 -- quarter snap on left/right + up/down, maximize on up, restore/minimize on down)
 local function bind_snap_step(id, key, fn_name, dir, desc)
     bind_entry(id, cmd .. " + " .. key, function()
+        local ok = false
         if hl.plugin and hl.plugin.clarity and hl.plugin.clarity[fn_name] then
-            pcall(hl.plugin.clarity[fn_name])
-        else
+            ok = pcall(hl.plugin.clarity[fn_name])
+        end
+        if not ok then
             hl.dispatch(hl.dsp.exec_cmd("hyprctl clarity snap step " .. dir))
         end
     end, { description = desc })
@@ -599,10 +624,23 @@ bind_snap_step("snap_up",    "Up",    "snap_up",    "up",    "Maximize or quarte
 bind_snap_step("snap_down",  "Down",  "snap_down",  "down",  "Quarter-snap down, restore, or minimize")
 
 -- ⌘ + Option + Arrow : Direct Aero Snap (left / right / maximize / restore)
-bind_entry("snap_direct_left",  cmd .. " + ALT + Left",  hl.dsp.exec_cmd("hyprctl clarity snap left"),    { description = "Snap window left half" })
-bind_entry("snap_direct_right", cmd .. " + ALT + Right", hl.dsp.exec_cmd("hyprctl clarity snap right"),   { description = "Snap window right half" })
-bind_entry("snap_direct_up",    cmd .. " + ALT + Up",    hl.dsp.exec_cmd("hyprctl clarity snap top"),     { description = "Snap window maximized" })
-bind_entry("snap_direct_down",  cmd .. " + ALT + Down",  hl.dsp.exec_cmd("hyprctl clarity snap restore"), { description = "Restore snapped window" })
+-- Note: clarity-wm exposes step functions as Lua APIs; direct snap uses
+-- `hyprctl clarity snap <zone>` as fallback until dedicated Lua bindings exist.
+local function bind_snap_direct(id, key, zone, desc)
+    bind_entry(id, cmd .. " + ALT + " .. key, function()
+        local ok = false
+        if hl.plugin and hl.plugin.clarity and hl.plugin.clarity["snap_direct_" .. zone] then
+            ok = pcall(hl.plugin.clarity["snap_direct_" .. zone])
+        end
+        if not ok then
+            hl.dispatch(hl.dsp.exec_cmd("hyprctl clarity snap " .. zone))
+        end
+    end, { description = desc })
+end
+bind_snap_direct("snap_direct_left",  "Left",  "left",    "Snap window left half")
+bind_snap_direct("snap_direct_right", "Right", "right",   "Snap window right half")
+bind_snap_direct("snap_direct_up",    "Up",    "top",     "Snap window maximized")
+bind_snap_direct("snap_direct_down",  "Down",  "restore", "Restore snapped window")
 
 -- ⌘ + Tab : Clarity window switcher (thumbnail grid over toplevels).
 -- Hold ⌘ and tap Tab to advance; Return focuses; Esc cancels.

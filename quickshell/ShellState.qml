@@ -120,14 +120,18 @@ Item {
                 state.updatesCheckedAt = "";
                 return;
             }
-            var count = parseInt(data.pendingCount, 10);
-            if (isNaN(count) || count < 0)
-                count = 0;
+            var rawCount = data.pendingCount;
+            var count = 0;
+            if (typeof rawCount === "number" && isFinite(rawCount)
+                    && Math.floor(rawCount) === rawCount && rawCount >= 0) {
+                count = rawCount;
+            } else if (typeof rawCount === "string" && /^\d+$/.test(rawCount.trim())) {
+                count = parseInt(rawCount.trim(), 10);
+            }
             state.pendingUpdatesCount = count;
             state.updatesCheckedAt = data.checkedAt ? String(data.checkedAt) : "";
         } catch (e) {
-            state.pendingUpdatesCount = 0;
-            state.updatesCheckedAt = "";
+            console.warn("ShellState: failed to parse updates-status.json:", e);
         }
     }
 
@@ -139,10 +143,25 @@ Item {
         preload: true
         onLoaded: state._parseUpdatesStatus(updatesFile.text())
         onFileChanged: updatesFile.reload()
-        onLoadFailed: {
-            state.pendingUpdatesCount = 0;
-            state.updatesCheckedAt = "";
+        onLoadFailed: function (error) {
+            if (error === FileViewError.FileNotFound) {
+                state.pendingUpdatesCount = 0;
+                state.updatesCheckedAt = "";
+                return;
+            }
+            console.warn("ShellState: transient updates-status.json load error:",
+                FileViewError.toString(error), "— preserving prior status");
         }
+    }
+
+    // Recovery reload in case updates-status.json is created after boot or
+    // replaced via atomic rename.
+    Timer {
+        id: updatesReloadTimer
+        interval: 60000
+        running: state._updatesStatusPath !== ""
+        repeat: true
+        onTriggered: updatesFile.reload()
     }
 
     // Emitted before an explicit shell reload so shell.qml flushes any debounced
@@ -215,6 +234,12 @@ Item {
     }
 
     function toggleOnly(panelKey, screenObj) {
+        if (panelKey === "settings") {
+            // Native clarity-settings window manages its own lifecycle; always
+            // delegate to openOnly() so settingsOpen never acts as a fake toggle.
+            openOnly("settings", screenObj);
+            return;
+        }
         var wasOpen = false;
         if (panelKey === "controlCenter")      wasOpen = controlCenterOpen;
         else if (panelKey === "tray")          wasOpen = trayOpen;
@@ -224,7 +249,6 @@ Item {
         else if (panelKey === "power")         wasOpen = powerOpen;
         else if (panelKey === "clipboard")     wasOpen = clipboardOpen;
         else if (panelKey === "launcher")      wasOpen = launcherOpen;
-        else if (panelKey === "settings")      wasOpen = settingsOpen;
 
         if (wasOpen)
             closeAll();

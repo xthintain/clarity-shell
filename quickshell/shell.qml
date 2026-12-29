@@ -491,6 +491,18 @@ ShellRoot {
         function onVariantChanged() { root.syncBarTheme(); }
     }
 
+    property bool _lastClarityWmAvailable: false
+
+    Connections {
+        target: DockState
+        function onClarityWmAvailableChanged() {
+            var avail = DockState._clarityWmAvailable;
+            if (avail && !root._lastClarityWmAvailable)
+                root.syncBarTheme();
+            root._lastClarityWmAvailable = avail;
+        }
+    }
+
     // ---- Notification server -----------------------------------------------
     // Owns org.freedesktop.Notifications (replaces swaync). keepOnReload keeps
     // the tracked notification list alive across a soft reload.

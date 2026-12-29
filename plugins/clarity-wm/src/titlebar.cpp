@@ -353,6 +353,11 @@ namespace Clarity {
                 if (auto cur = entry.titlebarDeco.lock()) {
                     HyprlandAPI::removeWindowDecoration(g_state.handle, cur.get());
                     entry.titlebarDeco.reset();
+                    if (auto win = entry.window.lock(); Compat::validWindow(win)) {
+                        if (g_pDecorationPositioner)
+                            g_pDecorationPositioner->onWindowUpdate(win);
+                        Compat::damageWindowAndMonitor(win);
+                    }
                 }
             }
         }

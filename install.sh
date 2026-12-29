@@ -1410,11 +1410,6 @@ activate_autostart_session() {
         return 0
     fi
     try systemctl --user daemon-reload
-    local unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
-    if [[ -f "$unit_dir/clarity-update-check.timer" ]]; then
-        log "Enabling clarity-update-check.timer (daily background update check)"
-        try systemctl --user enable --now clarity-update-check.timer
-    fi
     if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" && -n "${WAYLAND_DISPLAY:-}" ]]; then
         export XDG_CURRENT_DESKTOP="Hyprland"
         export XDG_SESSION_TYPE="wayland"
@@ -1422,6 +1417,13 @@ activate_autostart_session() {
             try dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE HYPRLAND_INSTANCE_SIGNATURE DISPLAY PATH
         fi
         try systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE HYPRLAND_INSTANCE_SIGNATURE DISPLAY PATH
+    fi
+    local unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+    if [[ -f "$unit_dir/clarity-update-check.timer" ]]; then
+        log "Enabling clarity-update-check.timer (daily background update check)"
+        try systemctl --user enable --now clarity-update-check.timer
+    fi
+    if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" && -n "${WAYLAND_DISPLAY:-}" ]]; then
         log "Starting clarity-session.target (pulls graphical-session.target and xdg-desktop-autostart.target)"
         try systemctl --user start --no-block clarity-session.target
     fi
@@ -2249,13 +2251,14 @@ resolve_live_hyprland_env() {
 # on-disk binary ABI matches the running compositor.
 ensure_wm_plugin_loaded() {
     local out="$HOME/.local/lib/clarity-wm.so"
-    local stamp="$STATE_DIR/clarity-wm.loaded.sha256"
+    local stamp="${XDG_STATE_HOME:-$HOME/.local/state}/clarity/clarity-wm.loaded.sha256"
+    local ensure_bin="$HOME/.local/bin/clarity-wm-ensure.sh"
     [[ -f "$out" ]] || return 0
     [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]] || return 0
     command -v hyprctl >/dev/null 2>&1 || return 0
 
     if [[ "$DRY_RUN" == "true" ]]; then
-        log "Would load/reload clarity-wm from $out"
+        log "Would load/reload clarity-wm from $out via $ensure_bin --reload"
         return 0
     fi
     if ! hyprland_matches_running; then
@@ -2268,19 +2271,30 @@ ensure_wm_plugin_loaded() {
         cur_hash="$(sha256sum "$out" | awk '{print $1}')"
         [[ -f "$stamp" ]] && prev_hash="$(cat "$stamp" 2>/dev/null || true)"
     fi
-    if hyprctl plugin list 2>/dev/null | grep -q 'clarity-wm'; then
-        if [[ -n "$cur_hash" && "$cur_hash" == "$prev_hash" ]]; then
-            log "clarity-wm already loaded and unchanged; skipping plugin reload."
-            return 0
+    if [[ -n "$cur_hash" && "$cur_hash" == "$prev_hash" ]] \
+        && hyprctl clarity ping 2>/dev/null | grep -q 'clarity-wm'; then
+        log "clarity-wm already loaded and unchanged; skipping plugin reload."
+        return 0
+    fi
+    if [[ ! -x "$ensure_bin" && -x "$SCRIPT_DIR/scripts/clarity-wm-ensure.sh" ]]; then
+        ensure_bin="$SCRIPT_DIR/scripts/clarity-wm-ensure.sh"
+    fi
+    if [[ -x "$ensure_bin" ]]; then
+        log "Loading/reloading clarity-wm via $ensure_bin --reload"
+        if ! "$ensure_bin" --reload; then
+            warn "clarity-wm-ensure.sh --reload reported failure for $out"
         fi
+        return 0
+    fi
+    if hyprctl plugin list 2>/dev/null | grep -q 'clarity-wm'; then
         log "Reloading clarity-wm from $out"
         try hyprctl plugin unload "$out"
     else
         log "Loading clarity-wm from $out"
     fi
     try hyprctl plugin load "$out"
-    if [[ -n "$cur_hash" ]] && hyprctl plugin list 2>/dev/null | grep -q 'clarity-wm'; then
-        mkdir -p "$STATE_DIR"
+    if [[ -n "$cur_hash" ]] && hyprctl clarity ping 2>/dev/null | grep -q 'clarity-wm'; then
+        mkdir -p "$(dirname "$stamp")"
         printf '%s\n' "$cur_hash" > "$stamp"
     fi
 }

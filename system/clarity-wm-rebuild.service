@@ -3,4 +3,5 @@ Description=Rebuild and reload clarity-wm.so after Hyprland package upgrade
 
 [Service]
 Type=oneshot
+TimeoutStartSec=300
 ExecStart=%h/.local/bin/clarity-wm-ensure.sh --wait-pkg --reload-if-rebuilt

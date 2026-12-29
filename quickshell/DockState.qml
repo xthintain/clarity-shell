@@ -156,16 +156,25 @@ Item {
     // ---- serialized Hyprland dispatch queue ---------------------------------
     // Prevents rapid click-to-toggle commands from racing and reordering.
     property var _hyprQueue: []
+    property var _lastHyprCmd: []
     property int _mutationSeq: 0
     property int _pollStartSeq: 0
 
     Process {
         id: hyprQueueProc
         running: false
-        onExited: function () {
+        stderr: StdioCollector { id: hyprQueueErr }
+        onExited: function (code) {
+            if (code !== 0) {
+                console.warn("DockState: hyprctl command failed (" + code + "):",
+                    JSON.stringify(root._lastHyprCmd),
+                    String(hyprQueueErr.text || "").trim());
+                root._pendingMinimizeUntil = ({});
+                minRefreshTimer.restart();
+            }
             if (root._hyprQueue.length > 0)
                 root._drainHyprQueue();
-            else
+            else if (code === 0)
                 minRefreshTimer.restart();
         }
     }
@@ -181,6 +190,7 @@ Item {
         if (hyprQueueProc.running || root._hyprQueue.length === 0)
             return;
         var next = root._hyprQueue.shift();
+        root._lastHyprCmd = next;
         hyprQueueProc.command = next;
         hyprQueueProc.running = true;
     }
@@ -613,7 +623,9 @@ Item {
     property string _minimizedJson: ""
     property bool _clientsLoaded: false
     property bool _clarityWmAvailable: false
-    property var _minimizedAddrs: ({})
+    readonly property bool clarityWmAvailable: root._clarityWmAvailable
+    readonly property var _clarityProbeBackoffs: [1000, 2000, 5000]
+    property int _clarityProbeStep: 0
     property bool _minRefreshQueued: false
 
     function activeWorkspaceId() {
@@ -622,42 +634,49 @@ Item {
     }
 
     function _normalizedAddress(a) {
-        var s = String(a || "");
+        var s = String(a || "").trim().toLowerCase();
         return s.indexOf("0x") === 0 ? s.slice(2) : s;
     }
 
-    function _applyClarityWindows(code, text) {
-        if (code !== 0) {
-            root._clarityWmAvailable = false;
+    function _enterFallbackMode() {
+        root._clarityWmAvailable = false;
+        if (!fallbackPoll.running) {
+            root._pollStartSeq = root._mutationSeq;
             fallbackPoll.running = true;
-            return;
+        } else {
+            root._minRefreshQueued = false;
         }
+    }
+
+    function _applyClarityWindows(code, text) {
         if (root._pollStartSeq !== root._mutationSeq
                 || hyprQueueProc.running || root._hyprQueue.length > 0) {
+            root._minRefreshQueued = false;
             minRefreshTimer.restart();
+            return;
+        }
+        if (code !== 0) {
+            root._enterFallbackMode();
             return;
         }
         var raw = String(text || "").trim();
         if (raw.indexOf("[") !== 0) {
-            root._clarityWmAvailable = false;
-            fallbackPoll.running = true;
+            root._enterFallbackMode();
             return;
         }
         var all;
         try { all = JSON.parse(raw); } catch (e) {
-            root._clarityWmAvailable = false;
-            fallbackPoll.running = true;
+            root._enterFallbackMode();
             return;
         }
         if (!all || all.length === undefined) {
-            root._clarityWmAvailable = false;
-            fallbackPoll.running = true;
+            root._enterFallbackMode();
             return;
         }
+        root._clarityProbeStep = 0;
         root._clarityWmAvailable = true;
         var out = [];
         var allList = [];
-        var addrs = {};
         for (var i = 0; i < all.length; i++) {
             var c = all[i];
             if (!c || !root._isValidAddress(c.address))
@@ -690,9 +709,6 @@ Item {
                 origWs: wsId,
                 minimizedSeq: Number(c.minimizedSeq || 0)
             });
-            var a = root._normalizedAddress(c.address);
-            if (a !== "")
-                addrs[a] = true;
         }
         root._clientsLoaded = true;
         var allJson = JSON.stringify(allList);
@@ -705,7 +721,6 @@ Item {
             root._minimizedJson = s;
             root.minimizedClients = out;
         }
-        root._minimizedAddrs = addrs;
         if (root._minRefreshQueued) {
             root._minRefreshQueued = false;
             root.refreshMinimized();
@@ -713,17 +728,27 @@ Item {
     }
 
     function _applyFallbackClients(code, text) {
-        if (code !== 0)
-            return;
         if (root._pollStartSeq !== root._mutationSeq
                 || hyprQueueProc.running || root._hyprQueue.length > 0) {
+            root._minRefreshQueued = false;
             minRefreshTimer.restart();
             return;
         }
-        var all;
-        try { all = JSON.parse(String(text || "")); } catch (e) { return; }
-        if (!all || all.length === undefined)
+        if (code !== 0) {
+            root._minRefreshQueued = false;
             return;
+        }
+        var all;
+        try { all = JSON.parse(String(text || "")); } catch (e) {
+            root._minRefreshQueued = false;
+            return;
+        }
+        if (!all || all.length === undefined) {
+            root._minRefreshQueued = false;
+            return;
+        }
+        var activeAddr = (Hyprland.activeToplevel && Hyprland.activeToplevel.address)
+            ? root._normalizedAddress(Hyprland.activeToplevel.address) : "";
         var allList = [];
         for (var i = 0; i < all.length; i++) {
             var c = all[i];
@@ -735,6 +760,10 @@ Item {
                 continue;
             var atArr = (c.at && c.at.length >= 2) ? c.at : [0, 0];
             var szArr = (c.size && c.size.length >= 2) ? c.size : [0, 0];
+            var normAddr = root._normalizedAddress(c.address);
+            var isActive = (activeAddr !== "")
+                ? (normAddr !== "" && normAddr === activeAddr)
+                : (c.focusHistoryID === 0);
             allList.push({
                 address: c.address,
                 class: root._effectiveAppId(c.class, c.title),
@@ -747,7 +776,7 @@ Item {
                 height: Number(szArr[1] || 0),
                 minimized: false,
                 maximized: false,
-                active: false,
+                active: isActive,
                 origWs: wsId,
                 minimizedSeq: 0
             });
@@ -762,7 +791,6 @@ Item {
             root._minimizedJson = "[]";
             root.minimizedClients = [];
         }
-        root._minimizedAddrs = ({});
         if (root._minRefreshQueued) {
             root._minRefreshQueued = false;
             root.refreshMinimized();
@@ -795,6 +823,8 @@ Item {
                     || name === "destroywindow"
                     || name === "movewindow"
                     || name === "movewindowv2") {
+                if (name === "claritywm")
+                    root._clarityProbeStep = 0;
                 minRefreshTimer.restart();
             } else if (name === "activewindow"
                     || name === "activewindowv2"
@@ -824,6 +854,24 @@ Item {
         interval: 260
         repeat: false
         onTriggered: root.refreshMinimized()
+    }
+
+    // Bounded backoff probe while clarity-wm is unavailable (not gated on
+    // LockState.locked so recovery completes promptly even while locked).
+    Timer {
+        id: clarityProbeTimer
+        interval: root._clarityProbeBackoffs[Math.min(root._clarityProbeStep, root._clarityProbeBackoffs.length - 1)]
+        running: !root._clarityWmAvailable
+        repeat: true
+        onTriggered: {
+            if (root._clarityWmAvailable) {
+                root._clarityProbeStep = 0;
+                return;
+            }
+            if (root._clarityProbeStep < root._clarityProbeBackoffs.length - 1)
+                root._clarityProbeStep += 1;
+            root.refreshMinimized();
+        }
     }
 
     // Safety net poll in case a compositor event is missed (all structural
@@ -1620,25 +1668,15 @@ Item {
         root.allClients = nextAll;
 
         var nextMin = [];
-        var nextAddrs = {};
         for (var k = 0; k < root.minimizedClients.length; k++) {
             var mc = root.minimizedClients[k];
-            if (mc && !addrSet[mc.address]) {
+            if (mc && !addrSet[mc.address])
                 nextMin.push(mc);
-                var na = root._normalizedAddress(mc.address);
-                if (na !== "")
-                    nextAddrs[na] = true;
-            }
         }
-        for (var n = 0; n < newlyMin.length; n++) {
+        for (var n = 0; n < newlyMin.length; n++)
             nextMin.push(newlyMin[n]);
-            var na2 = root._normalizedAddress(newlyMin[n].address);
-            if (na2 !== "")
-                nextAddrs[na2] = true;
-        }
         root._minimizedJson = JSON.stringify(nextMin);
         root.minimizedClients = nextMin;
-        root._minimizedAddrs = nextAddrs;
     }
 
     function _optimisticMarkRestored(addrs, ws) {
@@ -1692,19 +1730,13 @@ Item {
         root.allClients = nextAll;
 
         var kept = [];
-        var keptAddrs = {};
         for (var k = 0; k < root.minimizedClients.length; k++) {
             var mc = root.minimizedClients[k];
-            if (mc && !addrSet[mc.address]) {
+            if (mc && !addrSet[mc.address])
                 kept.push(mc);
-                var na = root._normalizedAddress(mc.address);
-                if (na !== "")
-                    keptAddrs[na] = true;
-            }
         }
         root._minimizedJson = JSON.stringify(kept);
         root.minimizedClients = kept;
-        root._minimizedAddrs = keptAddrs;
     }
 
     function _optimisticMarkClosed(addrs) {
@@ -1723,25 +1755,21 @@ Item {
         root.allClients = nextAll;
 
         var kept = [];
-        var keptAddrs = {};
         for (var k = 0; k < root.minimizedClients.length; k++) {
             var mc = root.minimizedClients[k];
-            if (mc && !addrSet[mc.address]) {
+            if (mc && !addrSet[mc.address])
                 kept.push(mc);
-                var na = root._normalizedAddress(mc.address);
-                if (na !== "")
-                    keptAddrs[na] = true;
-            }
         }
         root._minimizedJson = JSON.stringify(kept);
         root.minimizedClients = kept;
-        root._minimizedAddrs = keptAddrs;
     }
 
     // Restore one minimized window in place via clarity-wm.
     property string lastRestoreCmd: ""
 
     function restoreMinimized(addr) {
+        if (!root._clarityWmAvailable)
+            return false;
         if (!root._isValidAddress(addr))
             return false;
         var targetWs = 0;
@@ -1764,6 +1792,8 @@ Item {
     // Restore ONLY the most recently minimized window belonging to the active
     // workspace (CMD+Shift+M / IPC dock.restoreLastOnActiveWs).
     function restoreLastOnActiveWs() {
+        if (!root._clarityWmAvailable)
+            return false;
         var curWs = root.activeWorkspaceId();
         if (curWs <= 0)
             return false;
@@ -1779,28 +1809,28 @@ Item {
                 bestSeq = seq;
             }
         }
+        if (best === null)
+            return false;
         var argv = ["hyprctl", "clarity", "restore-last", String(curWs)];
         root.lastRestoreCmd = argv.join(" ");
         root._enqueueHypr(argv);
-        if (best) {
-            var bestCls = String(best.class || "").toLowerCase();
-            if (bestCls !== "") {
-                for (var pk in root._pendingMinimizeUntil) {
-                    var pe = root._pendingMinimizeUntil[pk];
-                    if (!pe || !pe.classes)
-                        continue;
-                    for (var ci = 0; ci < pe.classes.length; ci++) {
-                        if (String(pe.classes[ci] || "").toLowerCase() === bestCls) {
-                            delete root._pendingMinimizeUntil[pk];
-                            break;
-                        }
+        var bestCls = String(best.class || "").toLowerCase();
+        if (bestCls !== "") {
+            for (var pk in root._pendingMinimizeUntil) {
+                var pe = root._pendingMinimizeUntil[pk];
+                if (!pe || !pe.classes)
+                    continue;
+                for (var ci = 0; ci < pe.classes.length; ci++) {
+                    if (String(pe.classes[ci] || "").toLowerCase() === bestCls) {
+                        delete root._pendingMinimizeUntil[pk];
+                        break;
                     }
                 }
             }
-            root._optimisticMarkRestored([best.address], curWs);
         }
+        root._optimisticMarkRestored([best.address], curWs);
         minRefreshTimer.restart();
-        return best !== null;
+        return true;
     }
 
     // Track recent minimizeAll() calls by app key + workspace so rapid
@@ -1825,6 +1855,8 @@ Item {
 
     // Restore minimized windows of `app` in place on `targetWs` via clarity-wm.
     function restoreAllMinimized(app, targetWs) {
+        if (!root._clarityWmAvailable)
+            return false;
         if (!app)
             return false;
         root._clearPendingMinimize(app);
@@ -1992,7 +2024,7 @@ Item {
         if (!app)
             return [];
         var running = root.isRunning(app);
-        var canMinimize = root.hasVisibleOnActiveWs(app);
+        var canMinimize = root._clarityWmAvailable && root.hasVisibleOnActiveWs(app);
         var pinnedNow = root.isAppPinned(app);
         return [
             { key: "new",       label: "New Window",    enabled: true },
@@ -2037,6 +2069,8 @@ Item {
     // Hides visible windows of `app` in place on workspace `ws` via clarity-wm
     // (CWindow::setHidden — never uses special:minimized) and bounces the icon.
     function minimizeAll(app, onlyWs) {
+        if (!root._clarityWmAvailable)
+            return false;
         if (!app)
             return false;
         var ws = (onlyWs && onlyWs > 0) ? Number(onlyWs) : root.activeWorkspaceId();

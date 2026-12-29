@@ -5,6 +5,17 @@ Description=Watch Hyprland binary and headers for updates and rebuild clarity-wm
 PathChanged=/usr/bin/Hyprland
 PathChanged=/usr/include/hyprland/src/version.h
 PathChanged=/usr/include/hyprland/src/plugins/PluginAPI.hpp
+PathChanged=/usr/share/pkgconfig/hyprland.pc
+PathChanged=/usr/lib64/pkgconfig/aquamarine.pc
+PathChanged=/usr/lib64/pkgconfig/hyprutils.pc
+PathChanged=/usr/lib64/pkgconfig/hyprgraphics.pc
+PathChanged=/usr/lib64/pkgconfig/hyprcursor.pc
+PathChanged=/usr/lib64/pkgconfig/hyprlang.pc
+PathChanged=/usr/lib/pkgconfig/aquamarine.pc
+PathChanged=/usr/lib/pkgconfig/hyprutils.pc
+PathChanged=/usr/lib/pkgconfig/hyprgraphics.pc
+PathChanged=/usr/lib/pkgconfig/hyprcursor.pc
+PathChanged=/usr/lib/pkgconfig/hyprlang.pc
 Unit=clarity-wm-rebuild.service
 
 [Install]

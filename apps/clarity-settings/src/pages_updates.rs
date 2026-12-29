@@ -14,7 +14,7 @@ use crate::window::SettingsWindow;
 
 const TIMEOUT_SHORT_MS: u64 = 30_000;
 const TIMEOUT_CHECK_MS: u64 = 90_000;
-const TIMEOUT_ACTION_MS: u64 = 600_000;
+const TIMEOUT_ACTION_MS: u64 = 1_800_000;
 
 const POLICY_LABELS: &[&str] = &["仅提醒", "自动暂存", "跳过"];
 const POLICY_KEYS: &[&str] = &["check-only", "auto-stage", "pin"];
@@ -118,6 +118,46 @@ fn build_subtitle(item: &Value, status: &str) -> String {
     }
 
     parts.join(" · ")
+}
+
+fn has_warning_text(text: &str) -> bool {
+    const NEEDLES: &[&str] = &[
+        "接管失败",
+        "接管超时",
+        "锁定中",
+        "未响应",
+        "已跳过",
+        "建议重启",
+        "重新登录",
+        "注销",
+        "警告",
+        "failed",
+        "timeout",
+    ];
+    let lower = text.to_lowercase();
+    NEEDLES.iter().any(|n| text.contains(n) || lower.contains(n))
+}
+
+fn extract_ok_entry_warning(entry: &Value) -> (bool, Option<String>) {
+    let warning = json_str(entry, "warning", "").trim().to_string();
+    let restart = json_bool(entry, "restartRecommended", false);
+    let detail = json_str(entry, "detail", "").trim().to_string();
+
+    if !warning.is_empty() {
+        return (true, Some(warning));
+    }
+    if restart {
+        let note = if !detail.is_empty() {
+            detail
+        } else {
+            "建议重启 Clarity Shell 或重新登录以生效".to_string()
+        };
+        return (true, Some(note));
+    }
+    if !detail.is_empty() && has_warning_text(&detail) {
+        return (true, Some(detail));
+    }
+    (false, None)
 }
 
 fn has_upgradeable_items(items: &[Value]) -> bool {
@@ -350,12 +390,23 @@ impl SettingsWindow {
                     let mut staged_count = 0usize;
                     let mut fail_count = 0usize;
                     let mut first_err = String::new();
+                    let mut ok_warnings: Vec<String> = Vec::new();
+                    let mut has_warning = false;
                     for entry in &results {
                         if json_bool(entry, "ok", false) {
                             if json_str(entry, "action", "") == "staged" {
                                 staged_count += 1;
                             } else {
                                 ok_count += 1;
+                            }
+                            let (warned, note) = extract_ok_entry_warning(entry);
+                            if warned {
+                                has_warning = true;
+                                if let Some(n) = note {
+                                    if !ok_warnings.contains(&n) {
+                                        ok_warnings.push(n);
+                                    }
+                                }
                             }
                         } else {
                             fail_count += 1;
@@ -377,10 +428,26 @@ impl SettingsWindow {
                         summary.push(format!("{fail_count} 项失败"));
                     }
                     let mut msg = format!("批量更新完成：{}", summary.join("，"));
+                    let mut notes: Vec<String> = Vec::new();
                     if !first_err.is_empty() {
-                        msg.push_str(&format!("（{first_err}）"));
+                        notes.push(first_err);
                     }
-                    st.upd_set_status(if ok && fail_count == 0 { "success" } else { "error" }, &msg);
+                    for w in ok_warnings {
+                        if !notes.contains(&w) {
+                            notes.push(w);
+                        }
+                    }
+                    if !notes.is_empty() {
+                        msg.push_str(&format!("（{}）", notes.join("；")));
+                    }
+                    let kind = if !ok || fail_count > 0 {
+                        "error"
+                    } else if has_warning {
+                        "info"
+                    } else {
+                        "success"
+                    };
+                    st.upd_set_status(kind, &msg);
                 }
                 st.upd_set_busy(false);
                 st.upd_refresh_status();
@@ -403,18 +470,32 @@ impl SettingsWindow {
                     .get("results")
                     .and_then(Value::as_array)
                     .and_then(|arr| arr.first());
+                let mut has_warning = false;
                 let msg = if let Some(entry) = first {
                     let detail = json_str(entry, "detail", "");
                     let err = json_str(entry, "error", "");
-                    if !detail.is_empty() {
+                    let entry_ok = json_bool(entry, "ok", false);
+                    let mut text = if !detail.is_empty() {
                         format!("{name}：{detail}")
                     } else if !err.is_empty() {
                         format!("{name}：{err}")
-                    } else if json_bool(entry, "ok", false) {
+                    } else if entry_ok {
                         format!("{name} 更新完成")
                     } else {
                         format!("{name} 更新失败")
+                    };
+                    if entry_ok {
+                        let (warned, note) = extract_ok_entry_warning(entry);
+                        if warned {
+                            has_warning = true;
+                            if let Some(n) = note {
+                                if !text.contains(&n) {
+                                    text.push_str(&format!("（{n}）"));
+                                }
+                            }
+                        }
                     }
+                    text
                 } else {
                     let err = json_str(&res, "error", "");
                     if !err.is_empty() {
@@ -425,7 +506,14 @@ impl SettingsWindow {
                         format!("{name} 更新失败")
                     }
                 };
-                st.upd_set_status(if ok { "success" } else { "error" }, &msg);
+                let kind = if !ok {
+                    "error"
+                } else if has_warning {
+                    "info"
+                } else {
+                    "success"
+                };
+                st.upd_set_status(kind, &msg);
                 st.upd_set_busy(false);
                 st.upd_refresh_status();
             },

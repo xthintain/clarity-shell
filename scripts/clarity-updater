@@ -4,6 +4,9 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import errno
+import fcntl
 import hashlib
 import html
 import json
@@ -14,6 +17,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -55,8 +59,65 @@ HIGHLIGHT_PACKAGES = (
 _RPM_RELEASE_RE = re.compile(r"-\d+(?:\.[a-z0-9_]+)*$", re.IGNORECASE)
 _PRE_TOKEN_RE = re.compile(r"[A-Za-z]+|\d+")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_SO_PATH_RE = re.compile(r"\.so(?:\.[0-9A-Za-z._-]+)?$")
 _VERSION_IN_NAME_RE = re.compile(
     r"(?:^|[-_vV])(\d+\.\d+(?:\.\d+)*(?:[-+][0-9A-Za-z._]+)?)"
+)
+
+_CLARITY_WM_STATUS_VALUES = (
+    "reloaded",
+    "up-to-date",
+    "relogin-required",
+    "skipped",
+    "lock-timeout",
+    "failed",
+)
+
+_QUICKSHELL_STALE_LIB_MARKERS = (
+    "/quickshell",
+    "/libQt6",
+    "/qt6/plugins/",
+    "/qt6/qml/",
+    "/libwayland-",
+    "/libEGL",
+    "/libGL",
+    "/libgallium",
+    "/libgbm",
+    "/libdrm",
+    "/libxkbcommon",
+    "/libicu",
+    "/libstdc++",
+)
+
+_HYPRLAND_STALE_LIB_MARKERS = (
+    "/hyprland",
+    "/Hyprland",
+    "/libaquamarine",
+    "/libhypr",
+    "/libwayland-",
+    "/libEGL",
+    "/libGL",
+    "/libgallium",
+    "/libgbm",
+    "/libdrm",
+    "/libxkbcommon",
+    "/libinput",
+    "/libpixman",
+    "/libxcb",
+    "/libstdc++",
+)
+
+_OFFLINE_ERROR_NEEDLES = (
+    "temporary failure in name resolution",
+    "name or service not known",
+    "network is unreachable",
+    "no route to host",
+    "could not resolve host",
+    "failed to establish a new connection",
+    "errno -2",
+    "errno -3",
+    "errno 101",
+    "errno 113",
 )
 
 
@@ -107,6 +168,55 @@ def get_fail_count_path() -> Path:
 
 def get_notified_path() -> Path:
     return get_state_dir() / "updater-notified.json"
+
+
+def get_lock_path() -> Path:
+    return get_state_dir() / "updater.lock"
+
+
+@contextlib.contextmanager
+def _updater_lock(*, nonblocking: bool = False, timeout: float = 5.0):
+    """Acquire an exclusive flock on updater.lock.
+
+    Yields True if the lock was acquired, False if contended (nonblocking or timed out).
+    Never unlinks the lock file so concurrent waiters share the same inode.
+    """
+    lock_path = get_lock_path()
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    acquired = False
+    try:
+        if nonblocking or timeout <= 0:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                    raise
+        else:
+            deadline = time.monotonic() + timeout
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    acquired = True
+                    break
+                except OSError as exc:
+                    if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                        raise
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.1)
+        yield acquired
+    finally:
+        if acquired:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 def find_desktop_helper() -> Path | None:
@@ -1577,63 +1687,272 @@ def _refresh_cached_status(config: dict[str, Any]) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _quickshell_has_stale_libs() -> bool:
-    if not shutil.which("pgrep"):
+def _maps_line_has_stale_lib(line: str, markers: tuple[str, ...]) -> bool:
+    if "(deleted)" not in line:
         return False
+    parts = line.split(None, 5)
+    if len(parts) < 6:
+        return False
+    raw_path = parts[5].strip()
+    if not raw_path.startswith("/") or not raw_path.endswith("(deleted)"):
+        return False
+    clean_path = raw_path[: -len("(deleted)")].rstrip()
+    if not clean_path or "/.cache/" in clean_path:
+        return False
+    if not _SO_PATH_RE.search(clean_path):
+        return False
+    return any(m in clean_path for m in markers)
+
+
+def _find_stale_proc_pids(proc_name: str, markers: tuple[str, ...]) -> list[str]:
+    if not shutil.which("pgrep"):
+        return []
     try:
         proc = subprocess.run(
-            ["pgrep", "-x", "quickshell"],
+            ["pgrep", "-u", str(os.getuid()), "-x", proc_name],
             capture_output=True,
             text=True,
             timeout=5,
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
-        return False
+        return []
     if proc.returncode != 0:
-        return False
-    markers = ("/quickshell", "/libQt6", "/libwayland-", "/libEGL", "/libGL")
+        return []
+    stale_pids: list[str] = []
     for raw_pid in proc.stdout.splitlines():
         pid = raw_pid.strip()
         if not pid.isdigit():
             continue
+        exe_path = Path(f"/proc/{pid}/exe")
+        try:
+            exe_target = os.readlink(exe_path)
+            if exe_target.endswith(" (deleted)"):
+                stale_pids.append(pid)
+                continue
+        except OSError:
+            pass
         maps_path = Path(f"/proc/{pid}/maps")
         try:
             content = maps_path.read_text(encoding="utf-8", errors="ignore")
         except OSError:
             continue
         for line in content.splitlines():
-            if "(deleted)" in line and any(m in line for m in markers):
-                return True
-    return False
+            if _maps_line_has_stale_lib(line, markers):
+                stale_pids.append(pid)
+                break
+    return stale_pids
 
 
-def _post_system_upgrade_takeover() -> list[str]:
-    notes: list[str] = []
-    ensure_bin = Path.home() / ".local" / "bin" / "clarity-wm-ensure.sh"
-    if ensure_bin.is_file() and os.access(ensure_bin, os.X_OK):
-        try:
-            proc = subprocess.run(
-                [str(ensure_bin), "--wait-pkg", "--reload-if-rebuilt"],
-                capture_output=True,
-                text=True,
-                timeout=240,
-                check=False,
-            )
-            if proc.returncode == 0:
-                notes.append("clarity-wm 已校验接管")
-            else:
-                notes.append("clarity-wm 接管失败，请查看 clarity-wm-load.log")
-        except (OSError, subprocess.TimeoutExpired):
-            notes.append("clarity-wm 接管超时")
+def _quickshell_has_stale_libs() -> bool:
+    return bool(_find_stale_proc_pids("quickshell", _QUICKSHELL_STALE_LIB_MARKERS))
 
-    if _quickshell_has_stale_libs():
-        notes.append("底层库已更新，建议重启 Clarity Shell")
-        _send_notification(
-            "Clarity Shell 建议重启",
-            "系统 Qt / 图形库已更新，重启 Clarity Shell 可加载新版本库。",
+
+def _hyprland_has_stale_libs() -> bool:
+    return bool(_find_stale_proc_pids("Hyprland", _HYPRLAND_STALE_LIB_MARKERS))
+
+
+def _parse_clarity_wm_status(stdout: str, returncode: int) -> str:
+    """Parse the final CLARITY_WM_STATUS=<value> line emitted by clarity-wm-ensure.sh."""
+    last_status = ""
+    for raw_line in (stdout or "").splitlines():
+        line = raw_line.strip()
+        if line.startswith("CLARITY_WM_STATUS="):
+            val = line.split("=", 1)[1].strip()
+            if val:
+                last_status = val
+    if last_status:
+        return last_status
+    if returncode == 75:
+        return "lock-timeout"
+    if returncode == 0:
+        return "unknown-ok"
+    return "failed"
+
+
+def _check_clarity_wm_ping() -> str:
+    """Read-only ping check for clarity-wm when install.sh --update already ran."""
+    if not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "").strip():
+        return "skipped"
+    if not shutil.which("hyprctl"):
+        return "skipped"
+    try:
+        proc = subprocess.run(
+            ["hyprctl", "clarity", "ping"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
         )
-    return notes
+    except (OSError, subprocess.TimeoutExpired):
+        return "failed"
+    if proc.returncode == 0 and "clarity-wm" in (proc.stdout or ""):
+        return "up-to-date"
+    return "failed"
+
+
+def _send_stale_lib_notification(
+    kind: str,
+    pids: list[str],
+    summary: str,
+    body: str,
+    session_notified: set[str] | None = None,
+) -> None:
+    if session_notified is not None:
+        if kind in session_notified:
+            return
+        session_notified.add(kind)
+    notified_path = get_notified_path()
+    prev_data = _read_json(notified_path, default={})
+    if not isinstance(prev_data, dict):
+        prev_data = {}
+    stale_alerts = prev_data.get("staleAlerts")
+    if not isinstance(stale_alerts, dict):
+        stale_alerts = {}
+    sig = ",".join(sorted(pids))
+    now_ts = time.time()
+    prev_entry = stale_alerts.get(kind)
+    if (
+        isinstance(prev_entry, dict)
+        and prev_entry.get("pids") == sig
+        and (now_ts - float(prev_entry.get("ts") or 0)) < 600.0
+    ):
+        return
+    _send_notification(summary, body)
+    stale_alerts[kind] = {"pids": sig, "ts": now_ts}
+    prev_data["staleAlerts"] = stale_alerts
+    _atomic_write_json(notified_path, prev_data)
+
+
+def _post_system_upgrade_takeover(
+    *,
+    run_ensure: bool = True,
+    notify_stale: bool = True,
+    session_notified: set[str] | None = None,
+) -> dict[str, Any]:
+    notes: list[str] = []
+    warnings: list[str] = []
+    restart_recommended = False
+    wm_status = "skipped-check"
+
+    if run_ensure:
+        ensure_bin = Path.home() / ".local" / "bin" / "clarity-wm-ensure.sh"
+        if ensure_bin.is_file() and os.access(ensure_bin, os.X_OK):
+            try:
+                proc = subprocess.run(
+                    [str(ensure_bin), "--wait-pkg", "--reload-if-rebuilt"],
+                    capture_output=True,
+                    text=True,
+                    timeout=240,
+                    check=False,
+                )
+                wm_status = _parse_clarity_wm_status(proc.stdout, proc.returncode)
+                if wm_status == "reloaded":
+                    notes.append("clarity-wm 已自动接管并热重载")
+                elif wm_status == "up-to-date":
+                    notes.append("clarity-wm 已校验运行正常")
+                elif wm_status == "relogin-required":
+                    msg = "Hyprland 已更新，clarity-wm 已重编，注销并重新登录后生效"
+                    notes.append(msg)
+                    warnings.append(msg)
+                    restart_recommended = True
+                elif wm_status == "skipped":
+                    notes.append("未检测到活动 Hyprland 会话，已跳过 clarity-wm 热重载")
+                elif wm_status == "lock-timeout":
+                    msg = "clarity-wm 正在编译锁定中（超时），请稍后重试或检查构建状态"
+                    notes.append(msg)
+                    warnings.append(msg)
+                elif wm_status == "unknown-ok":
+                    notes.append("clarity-wm 校验命令已退出（未返回 CLARITY_WM_STATUS）")
+                elif wm_status == "failed":
+                    msg = "clarity-wm 接管失败，请查看 clarity-wm-load.log"
+                    notes.append(msg)
+                    warnings.append(msg)
+                else:
+                    msg = f"clarity-wm 返回未知状态：{wm_status}"
+                    notes.append(msg)
+                    warnings.append(msg)
+            except subprocess.TimeoutExpired:
+                wm_status = "timeout"
+                msg = "clarity-wm 接管超时"
+                notes.append(msg)
+                warnings.append(msg)
+            except OSError as exc:
+                wm_status = "failed"
+                msg = f"clarity-wm 接管调用失败：{exc}"
+                notes.append(msg)
+                warnings.append(msg)
+    else:
+        wm_status = _check_clarity_wm_ping()
+        if wm_status == "up-to-date":
+            notes.append("clarity-wm 已校验运行正常")
+        elif wm_status == "skipped":
+            notes.append("未检测到活动 Hyprland 会话，已跳过 clarity-wm 在线校验")
+        else:
+            msg = "clarity-wm 未响应 ping，请查看 clarity-wm-load.log"
+            notes.append(msg)
+            warnings.append(msg)
+
+    qs_pids = _find_stale_proc_pids("quickshell", _QUICKSHELL_STALE_LIB_MARKERS)
+    qs_stale = bool(qs_pids)
+    if qs_stale:
+        msg = "底层库已更新，建议重启 Clarity Shell"
+        notes.append(msg)
+        warnings.append(msg)
+        restart_recommended = True
+        if notify_stale:
+            _send_stale_lib_notification(
+                "quickshell",
+                qs_pids,
+                "Clarity Shell 建议重启",
+                "系统 Qt / 图形库已更新，重启 Clarity Shell 可加载新版本库。",
+                session_notified=session_notified,
+            )
+
+    hypr_pids = _find_stale_proc_pids("Hyprland", _HYPRLAND_STALE_LIB_MARKERS)
+    hypr_stale = bool(hypr_pids)
+    if hypr_stale:
+        msg = "Hyprland 正在使用已更新的旧版库或可执行文件，建议注销并重新登录"
+        if not any("注销并重新登录" in n for n in notes):
+            notes.append(msg)
+        if not any("注销并重新登录" in w for w in warnings):
+            warnings.append(msg)
+        restart_recommended = True
+        if notify_stale:
+            _send_stale_lib_notification(
+                "hyprland",
+                hypr_pids,
+                "Hyprland 建议重新登录",
+                "合成器二进制或底层图形库已更新，注销并重新登录后生效。",
+                session_notified=session_notified,
+            )
+
+    return {
+        "wmStatus": wm_status,
+        "notes": notes,
+        "warnings": warnings,
+        "hasWarning": bool(warnings),
+        "restartRecommended": restart_recommended,
+        "quickshellStale": qs_stale,
+        "hyprlandStale": hypr_stale,
+    }
+
+
+def _apply_takeover_to_result(res: dict[str, Any], takeover: dict[str, Any]) -> dict[str, Any]:
+    notes = takeover.get("notes") or []
+    warnings = takeover.get("warnings") or []
+    if notes:
+        base_detail = str(res.get("detail") or "").strip()
+        joined = "；".join(notes)
+        res["detail"] = f"{base_detail}（{joined}）" if base_detail else joined
+    if warnings:
+        res["warning"] = "；".join(warnings)
+    if takeover.get("restartRecommended"):
+        res["restartRecommended"] = True
+    wm_status = takeover.get("wmStatus")
+    if wm_status and wm_status != "skipped-check":
+        res["wmStatus"] = wm_status
+    return res
 
 
 def _send_notification(summary: str, body: str) -> None:
@@ -1651,7 +1970,12 @@ def _send_notification(summary: str, body: str) -> None:
         pass
 
 
-def _update_fail_counter(failed_count: int) -> int:
+def _is_offline_error(msg: str) -> bool:
+    low = (msg or "").lower()
+    return any(needle in low for needle in _OFFLINE_ERROR_NEEDLES)
+
+
+def _update_fail_counter(failed_count: int, *, offline_only: bool = False) -> int:
     path = get_fail_count_path()
     if failed_count <= 0:
         _atomic_write_text(path, "0\n")
@@ -1662,15 +1986,24 @@ def _update_fail_counter(failed_count: int) -> int:
             prev = int(path.read_text(encoding="utf-8").strip() or "0")
         except (OSError, ValueError):
             prev = 0
+    if offline_only:
+        return prev
     cur = prev + 1
     _atomic_write_text(path, f"{cur}\n")
     return cur
 
 
 def _handle_notifications(items: list[dict[str, Any]], failed_count: int) -> None:
+    failed_items = [i for i in items if i.get("status") == "error"]
+    offline_only = bool(failed_items) and all(
+        _is_offline_error(str(i.get("error") or i.get("detail") or ""))
+        for i in failed_items
+    )
     # 1. Failure notification throttle: 3, 10, 17, ...
-    fail_count = _update_fail_counter(failed_count)
-    if fail_count == 3 or (fail_count > 3 and (fail_count - 3) % 7 == 0):
+    fail_count = _update_fail_counter(failed_count, offline_only=offline_only)
+    if not offline_only and (
+        fail_count == 3 or (fail_count > 3 and (fail_count - 3) % 7 == 0)
+    ):
         _send_notification(
             "应用更新检查连续失败",
             f"已连续 {fail_count} 次检查失败（本次 {failed_count} 项异常），请打开设置 → 软件更新查看。",
@@ -1684,7 +2017,9 @@ def _handle_notifications(items: list[dict[str, Any]], failed_count: int) -> Non
     )
     notified_path = get_notified_path()
     prev_data = _read_json(notified_path, default={})
-    prev_fp = prev_data.get("fingerprint", []) if isinstance(prev_data, dict) else []
+    if not isinstance(prev_data, dict):
+        prev_data = {}
+    prev_fp = prev_data.get("fingerprint", [])
     prev_set = {tuple(x) for x in prev_fp if isinstance(x, list) and len(x) == 2}
     cur_set = {tuple(x) for x in fp}
     new_updates = cur_set - prev_set
@@ -1704,10 +2039,10 @@ def _handle_notifications(items: list[dict[str, Any]], failed_count: int) -> Non
             body += f" 等 {len(names)} 项"
         _send_notification(summary, body)
 
-    _atomic_write_json(
-        notified_path,
-        {"updatedAt": _utc_now_iso(), "fingerprint": fp},
-    )
+    out_data = dict(prev_data)
+    out_data["updatedAt"] = _utc_now_iso()
+    out_data["fingerprint"] = fp
+    _atomic_write_json(notified_path, out_data)
 
 
 # ---------------------------------------------------------------------------
@@ -1815,6 +2150,7 @@ def _upgrade_one_app(
     config: dict[str, Any],
     cached_item: dict[str, Any] | None,
     assume_yes: bool,
+    session_notified: set[str] | None = None,
 ) -> dict[str, Any]:
     app_id = str(app.get("id") or "")
     group = str(app.get("group") or "")
@@ -1998,7 +2334,7 @@ def _upgrade_one_app(
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600, check=False)
             new_ver = detect_installed_version(app) or str(item.get("latestVersion") or "")
             if proc.returncode == 0:
-                return {
+                res: dict[str, Any] = {
                     "id": app_id,
                     "action": "upgraded",
                     "oldVersion": old_ver,
@@ -2006,6 +2342,11 @@ def _upgrade_one_app(
                     "ok": True,
                     "detail": f"已更新至 {new_ver}",
                 }
+                takeover = _post_system_upgrade_takeover(
+                    run_ensure=True,
+                    session_notified=session_notified,
+                )
+                return _apply_takeover_to_result(res, takeover)
             err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
             return {
                 "id": app_id,
@@ -2014,6 +2355,15 @@ def _upgrade_one_app(
                 "newVersion": str(item.get("latestVersion") or ""),
                 "ok": False,
                 "detail": err.splitlines()[-1][:240],
+            }
+        except subprocess.TimeoutExpired:
+            return {
+                "id": app_id,
+                "action": "error",
+                "oldVersion": old_ver,
+                "newVersion": str(item.get("latestVersion") or ""),
+                "ok": False,
+                "detail": "RPM 更新超时（超过 600 秒）",
             }
         except Exception as exc:
             return {
@@ -2047,20 +2397,40 @@ def _upgrade_one_app(
                 "ok": False,
                 "detail": "未检测到支持的系统包管理器",
             }
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1200, check=False)
-        if proc.returncode == 0:
-            takeover_notes = _post_system_upgrade_takeover()
-            detail = "系统软件包已完成更新"
-            if takeover_notes:
-                detail = f"{detail}（{'；'.join(takeover_notes)}）"
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1200, check=False)
+        except subprocess.TimeoutExpired:
             return {
+                "id": app_id,
+                "action": "error",
+                "oldVersion": "",
+                "newVersion": "",
+                "ok": False,
+                "detail": "系统软件包更新超时（超过 1200 秒）",
+            }
+        except OSError as exc:
+            return {
+                "id": app_id,
+                "action": "error",
+                "oldVersion": "",
+                "newVersion": "",
+                "ok": False,
+                "detail": str(exc),
+            }
+        if proc.returncode == 0:
+            res = {
                 "id": app_id,
                 "action": "upgraded",
                 "oldVersion": "",
                 "newVersion": "",
                 "ok": True,
-                "detail": detail,
+                "detail": "系统软件包已完成更新",
             }
+            takeover = _post_system_upgrade_takeover(
+                run_ensure=True,
+                session_notified=session_notified,
+            )
+            return _apply_takeover_to_result(res, takeover)
         err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
         return {
             "id": app_id,
@@ -2082,13 +2452,32 @@ def _upgrade_one_app(
                 "ok": False,
                 "detail": "未安装 Flatpak",
             }
-        proc = subprocess.run(
-            ["flatpak", "update", "-y"],
-            capture_output=True,
-            text=True,
-            timeout=900,
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                ["flatpak", "update", "-y"],
+                capture_output=True,
+                text=True,
+                timeout=900,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return {
+                "id": app_id,
+                "action": "error",
+                "oldVersion": "",
+                "newVersion": "",
+                "ok": False,
+                "detail": "Flatpak 更新超时（超过 900 秒）",
+            }
+        except OSError as exc:
+            return {
+                "id": app_id,
+                "action": "error",
+                "oldVersion": "",
+                "newVersion": "",
+                "ok": False,
+                "detail": str(exc),
+            }
         if proc.returncode == 0:
             return {
                 "id": app_id,
@@ -2143,15 +2532,34 @@ def _upgrade_one_app(
                     "ok": True,
                     "detail": "用户取消更新",
                 }
-        proc = subprocess.run(
-            [str(installer), "--update"],
-            capture_output=True,
-            text=True,
-            timeout=900,
-            check=False,
-        )
-        if proc.returncode == 0:
+        try:
+            proc = subprocess.run(
+                [str(installer), "--update"],
+                capture_output=True,
+                text=True,
+                timeout=900,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
             return {
+                "id": app_id,
+                "action": "error",
+                "oldVersion": "",
+                "newVersion": "",
+                "ok": False,
+                "detail": "Clarity Shell 更新超时（超过 900 秒）",
+            }
+        except OSError as exc:
+            return {
+                "id": app_id,
+                "action": "error",
+                "oldVersion": "",
+                "newVersion": "",
+                "ok": False,
+                "detail": str(exc),
+            }
+        if proc.returncode == 0:
+            res = {
                 "id": app_id,
                 "action": "upgraded",
                 "oldVersion": "",
@@ -2159,6 +2567,11 @@ def _upgrade_one_app(
                 "ok": True,
                 "detail": "Clarity Shell 已更新",
             }
+            takeover = _post_system_upgrade_takeover(
+                run_ensure=False,
+                session_notified=session_notified,
+            )
+            return _apply_takeover_to_result(res, takeover)
         err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
         return {
             "id": app_id,
@@ -2185,15 +2598,18 @@ def _upgrade_one_app(
 
 
 def cmd_init_config(args: argparse.Namespace) -> None:
-    cfg_path = get_config_path()
-    existing = _read_json(cfg_path, default=None)
-    detected = build_default_config(existing if isinstance(existing, dict) else None)
-    if isinstance(existing, dict) and isinstance(existing.get("apps"), list):
-        # Always preserve user policies/entries when file already exists or --merge is passed
-        cfg = merge_configs(existing, detected) if (args.merge or cfg_path.is_file()) else detected
-    else:
-        cfg = detected
-    save_config(cfg)
+    with _updater_lock(timeout=5.0) as locked:
+        if not locked:
+            _jprint({"ok": False, "error": "另一个 clarity-updater 任务正在运行，请稍后重试"}, 1)
+        cfg_path = get_config_path()
+        existing = _read_json(cfg_path, default=None)
+        detected = build_default_config(existing if isinstance(existing, dict) else None)
+        if isinstance(existing, dict) and isinstance(existing.get("apps"), list):
+            # Always preserve user policies/entries when file already exists or --merge is passed
+            cfg = merge_configs(existing, detected) if (args.merge or cfg_path.is_file()) else detected
+        else:
+            cfg = detected
+        save_config(cfg)
     _jprint({"ok": True, "path": str(cfg_path), "config": cfg})
 
 
@@ -2213,17 +2629,20 @@ def cmd_set_policy(args: argparse.Namespace) -> None:
             },
             2,
         )
-    cfg = load_config()
-    found = False
-    for app in cfg.get("apps") or []:
-        if isinstance(app, dict) and str(app.get("id")) == args.id:
-            app["policy"] = policy
-            found = True
-            break
-    if not found:
-        _jprint({"ok": False, "error": f"Unknown app id: {args.id}"}, 1)
-    save_config(cfg)
-    _refresh_cached_status(cfg)
+    with _updater_lock(timeout=5.0) as locked:
+        if not locked:
+            _jprint({"ok": False, "error": "另一个 clarity-updater 任务正在运行，请稍后重试"}, 1)
+        cfg = load_config()
+        found = False
+        for app in cfg.get("apps") or []:
+            if isinstance(app, dict) and str(app.get("id")) == args.id:
+                app["policy"] = policy
+                found = True
+                break
+        if not found:
+            _jprint({"ok": False, "error": f"Unknown app id: {args.id}"}, 1)
+        save_config(cfg)
+        _refresh_cached_status(cfg)
     _jprint({"ok": True, "id": args.id, "policy": policy})
 
 
@@ -2255,189 +2674,214 @@ def cmd_status(_args: argparse.Namespace) -> None:
 
 
 def cmd_check(args: argparse.Namespace) -> None:
-    cfg = load_config()
-    apps = [a for a in (cfg.get("apps") or []) if isinstance(a, dict)]
-    only_id = (args.only or "").strip()
+    with _updater_lock(nonblocking=bool(args.quiet), timeout=5.0) as locked:
+        if not locked:
+            if args.quiet:
+                _jprint({"ok": True, "skipped": True, "detail": "locked"}, 0)
+            _jprint({"ok": False, "error": "另一个 clarity-updater 任务正在运行，请稍后重试"}, 1)
 
-    if only_id:
-        targets = [a for a in apps if str(a.get("id")) == only_id]
-        if not targets:
-            _jprint({"ok": False, "error": f"Unknown app id: {only_id}"}, 1)
-    else:
-        targets = apps
+        cfg = load_config()
+        apps = [a for a in (cfg.get("apps") or []) if isinstance(a, dict)]
+        only_id = (args.only or "").strip()
 
-    new_results: dict[str, dict[str, Any]] = {}
-    for app in targets:
-        item = check_one_app(app, cfg)
-        if args.auto_stage:
-            item = _auto_stage_item(app, item, cfg)
-        new_results[str(app.get("id"))] = item
+        if only_id:
+            targets = [a for a in apps if str(a.get("id")) == only_id]
+            if not targets:
+                _jprint({"ok": False, "error": f"Unknown app id: {only_id}"}, 1)
+        else:
+            targets = apps
 
-    if only_id:
-        cached = _read_json(get_status_path(), default=None)
-        merged_items: list[dict[str, Any]] = []
-        existing_map: dict[str, dict[str, Any]] = {}
-        if isinstance(cached, dict) and isinstance(cached.get("items"), list):
-            for it in cached["items"]:
-                if isinstance(it, dict) and it.get("id"):
-                    existing_map[str(it["id"])] = it
-        for app in apps:
-            aid = str(app.get("id"))
-            if aid in new_results:
-                merged_items.append(new_results[aid])
-            elif aid in existing_map:
-                merged_items.append(existing_map[aid])
-            else:
-                merged_items.append(_base_item(app))
-        items = _refresh_items_from_disk(merged_items, cfg)
-    else:
-        items = [new_results[str(a.get("id"))] for a in apps if str(a.get("id")) in new_results]
+        new_results: dict[str, dict[str, Any]] = {}
+        for app in targets:
+            item = check_one_app(app, cfg)
+            if args.auto_stage:
+                item = _auto_stage_item(app, item, cfg)
+            new_results[str(app.get("id"))] = item
 
-    payload = _build_status_payload(items)
-    _atomic_write_json(get_status_path(), payload)
+        if only_id:
+            cached = _read_json(get_status_path(), default=None)
+            merged_items: list[dict[str, Any]] = []
+            existing_map: dict[str, dict[str, Any]] = {}
+            if isinstance(cached, dict) and isinstance(cached.get("items"), list):
+                for it in cached["items"]:
+                    if isinstance(it, dict) and it.get("id"):
+                        existing_map[str(it["id"])] = it
+            for app in apps:
+                aid = str(app.get("id"))
+                if aid in new_results:
+                    merged_items.append(new_results[aid])
+                elif aid in existing_map:
+                    merged_items.append(existing_map[aid])
+                else:
+                    merged_items.append(_base_item(app))
+            items = _refresh_items_from_disk(merged_items, cfg)
+        else:
+            items = [new_results[str(a.get("id"))] for a in apps if str(a.get("id")) in new_results]
 
-    if not only_id:
-        _handle_notifications(items, payload["failedCount"])
+        payload = _build_status_payload(items)
+        _atomic_write_json(get_status_path(), payload)
 
-    exit_code = 0 if (args.quiet or True) else 0
+        if not only_id:
+            _handle_notifications(items, payload["failedCount"])
+
+    exit_code = 0 if (args.quiet or payload["failedCount"] == 0) else 1
     _jprint(payload, exit_code)
 
 
 def cmd_upgrade(args: argparse.Namespace) -> None:
-    cfg = load_config()
-    apps = [a for a in (cfg.get("apps") or []) if isinstance(a, dict)]
-    cached = _read_json(get_status_path(), default={})
-    cached_map = {
-        str(it.get("id")): it
-        for it in (cached.get("items") or [])
-        if isinstance(it, dict)
-    }
+    with _updater_lock(timeout=5.0) as locked:
+        if not locked:
+            _jprint({"ok": False, "error": "另一个 clarity-updater 任务正在运行，请稍后重试"}, 1)
 
-    if args.all:
-        targets = [
-            a
-            for a in apps
-            if str(a.get("policy") or "check-only") != "pin"
-            and cached_map.get(str(a.get("id")), {}).get("status")
-            in ("update-available", "staged", None)
-        ]
-        if not cached_map:
-            targets = [a for a in apps if str(a.get("policy") or "check-only") != "pin"]
-    else:
-        if not args.target:
-            _jprint({"ok": False, "error": "Specify an app id or --all"}, 2)
-        targets = [a for a in apps if str(a.get("id")) == args.target]
-        if not targets:
-            _jprint({"ok": False, "error": f"Unknown app id: {args.target}"}, 1)
+        cfg = load_config()
+        apps = [a for a in (cfg.get("apps") or []) if isinstance(a, dict)]
+        cached = _read_json(get_status_path(), default={})
+        cached_map = {
+            str(it.get("id")): it
+            for it in (cached.get("items") or [])
+            if isinstance(it, dict)
+        }
 
-    results: list[dict[str, Any]] = []
-    all_ok = True
-    for app in targets:
-        aid = str(app.get("id"))
-        if str(app.get("policy") or "check-only") == "pin" and not args.all:
-            results.append(
-                {
-                    "id": aid,
-                    "action": "pinned",
-                    "oldVersion": detect_installed_version(app),
-                    "newVersion": "",
-                    "ok": False,
-                    "detail": "应用已固定（pin），请先调整更新策略",
-                }
+        if args.all:
+            targets = [
+                a
+                for a in apps
+                if str(a.get("policy") or "check-only") != "pin"
+                and cached_map.get(str(a.get("id")), {}).get("status")
+                in ("update-available", "staged", None)
+            ]
+            if not cached_map:
+                targets = [a for a in apps if str(a.get("policy") or "check-only") != "pin"]
+        else:
+            if not args.target:
+                _jprint({"ok": False, "error": "Specify an app id or --all"}, 2)
+            targets = [a for a in apps if str(a.get("id")) == args.target]
+            if not targets:
+                _jprint({"ok": False, "error": f"Unknown app id: {args.target}"}, 1)
+
+        results: list[dict[str, Any]] = []
+        all_ok = True
+        session_notified: set[str] = set()
+        for app in targets:
+            aid = str(app.get("id"))
+            if str(app.get("policy") or "check-only") == "pin" and not args.all:
+                results.append(
+                    {
+                        "id": aid,
+                        "action": "pinned",
+                        "oldVersion": detect_installed_version(app),
+                        "newVersion": "",
+                        "ok": False,
+                        "detail": "应用已固定（pin），请先调整更新策略",
+                    }
+                )
+                all_ok = False
+                continue
+            res = _upgrade_one_app(
+                app,
+                cfg,
+                cached_map.get(aid),
+                bool(args.yes),
+                session_notified=session_notified,
             )
-            all_ok = False
-            continue
-        res = _upgrade_one_app(app, cfg, cached_map.get(aid), bool(args.yes))
-        results.append(res)
-        if not res.get("ok"):
-            all_ok = False
+            results.append(res)
+            if not res.get("ok"):
+                all_ok = False
 
-    _refresh_cached_status(cfg)
+        _refresh_cached_status(cfg)
     _jprint({"ok": all_ok, "results": results}, 0 if all_ok else 1)
 
 
 def cmd_apply_staged(args: argparse.Namespace) -> None:
-    cfg = load_config()
-    apps = [a for a in (cfg.get("apps") or []) if isinstance(a, dict)]
-    if args.all:
-        results: list[dict[str, Any]] = []
-        any_error = False
-        for app in apps:
-            if app.get("group") != "user-app":
-                continue
-            staging = inspect_local_staging(app)
-            if not staging["hasStaged"]:
-                continue
-            slug = str(app.get("slug") or app.get("id") or "")
-            rc, res = _call_apply_staged(slug)
-            if rc not in (0, 2):
-                any_error = True
-            results.append(res)
-        _refresh_cached_status(cfg)
-        _jprint({"ok": not any_error, "results": results}, 0)
+    with _updater_lock(timeout=5.0) as locked:
+        if not locked:
+            _jprint({"ok": False, "error": "另一个 clarity-updater 任务正在运行，请稍后重试"}, 1)
 
-    slug = (args.target or "").strip()
-    if not slug:
-        _jprint({"ok": False, "error": "Specify a slug or --all"}, 2)
-    # Map id -> slug if user passed config id
-    for app in apps:
-        if str(app.get("id")) == slug and app.get("slug"):
-            slug = str(app["slug"])
-            break
-    rc, res = _call_apply_staged(slug)
-    if rc == 0 and res.get("ok"):
-        _refresh_cached_status(cfg)
-        _jprint(res, 0)
-    if rc == 2 or res.get("busy"):
+        cfg = load_config()
+        apps = [a for a in (cfg.get("apps") or []) if isinstance(a, dict)]
+        if args.all:
+            results: list[dict[str, Any]] = []
+            any_error = False
+            for app in apps:
+                if app.get("group") != "user-app":
+                    continue
+                staging = inspect_local_staging(app)
+                if not staging["hasStaged"]:
+                    continue
+                slug = str(app.get("slug") or app.get("id") or "")
+                rc, res = _call_apply_staged(slug)
+                if rc not in (0, 2):
+                    any_error = True
+                results.append(res)
+            _refresh_cached_status(cfg)
+            _jprint({"ok": not any_error, "results": results}, 0)
+
+        slug = (args.target or "").strip()
+        if not slug:
+            _jprint({"ok": False, "error": "Specify a slug or --all"}, 2)
+        # Map id -> slug if user passed config id
+        for app in apps:
+            if str(app.get("id")) == slug and app.get("slug"):
+                slug = str(app["slug"])
+                break
+        rc, res = _call_apply_staged(slug)
+        if rc == 0 and res.get("ok"):
+            _refresh_cached_status(cfg)
+            _jprint(res, 0)
+        if rc == 2 or res.get("busy"):
+            res.setdefault("ok", False)
+            res.setdefault("busy", True)
+            _jprint(res, 2)
         res.setdefault("ok", False)
-        res.setdefault("busy", True)
-        _jprint(res, 2)
-    res.setdefault("ok", False)
-    _jprint(res, 1)
+        _jprint(res, 1)
 
 
 def cmd_rollback(args: argparse.Namespace) -> None:
-    cfg = load_config()
-    app_id = args.id.strip()
-    slug = app_id
-    for app in cfg.get("apps") or []:
-        if isinstance(app, dict) and str(app.get("id")) == app_id and app.get("slug"):
-            slug = str(app["slug"])
-            break
+    with _updater_lock(timeout=5.0) as locked:
+        if not locked:
+            _jprint({"ok": False, "error": "另一个 clarity-updater 任务正在运行，请稍后重试"}, 1)
 
-    rc, out, err = _run_desktop_helper(["rollback", "--slug", slug], timeout=60.0)
-    try:
-        data = json.loads(out) if out.strip() else {}
-    except ValueError:
-        data = {}
+        cfg = load_config()
+        app_id = args.id.strip()
+        slug = app_id
+        for app in cfg.get("apps") or []:
+            if isinstance(app, dict) and str(app.get("id")) == app_id and app.get("slug"):
+                slug = str(app["slug"])
+                break
 
-    if rc == 0 and data.get("ok"):
-        _refresh_cached_status(cfg)
-        payload = {
-            "ok": True,
-            "id": app_id,
-            "restoredFrom": str(data.get("restoredFrom") or ""),
-            "version": str(data.get("version") or ""),
-        }
-        _jprint(payload, 0)
-    if rc == 2 or data.get("busy"):
+        rc, out, err = _run_desktop_helper(["rollback", "--slug", slug], timeout=60.0)
+        try:
+            data = json.loads(out) if out.strip() else {}
+        except ValueError:
+            data = {}
+
+        if rc == 0 and data.get("ok"):
+            _refresh_cached_status(cfg)
+            payload = {
+                "ok": True,
+                "id": app_id,
+                "restoredFrom": str(data.get("restoredFrom") or ""),
+                "version": str(data.get("version") or ""),
+            }
+            _jprint(payload, 0)
+        if rc == 2 or data.get("busy"):
+            _jprint(
+                {
+                    "ok": False,
+                    "busy": True,
+                    "id": app_id,
+                    "error": str(data.get("error") or err.strip() or "Application is currently running"),
+                },
+                2,
+            )
         _jprint(
             {
                 "ok": False,
-                "busy": True,
                 "id": app_id,
-                "error": str(data.get("error") or err.strip() or "Application is currently running"),
+                "error": str(data.get("error") or err.strip() or f"rollback failed (exit {rc})"),
             },
-            2,
+            1,
         )
-    _jprint(
-        {
-            "ok": False,
-            "id": app_id,
-            "error": str(data.get("error") or err.strip() or f"rollback failed (exit {rc})"),
-        },
-        1,
-    )
 
 
 # ---------------------------------------------------------------------------

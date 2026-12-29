@@ -463,7 +463,10 @@ namespace Clarity::WM {
 
         auto* key = win.get();
         if (auto it = g_state.windows.find(key); it != g_state.windows.end()) {
-            Titlebar::syncForWindow(win);
+            const bool wantTitlebar = Titlebar::shouldAttach(win);
+            const bool hasTitlebar  = !it->second.titlebarDeco.expired();
+            if (wantTitlebar != hasTitlebar)
+                Titlebar::syncForWindow(win);
             return &it->second;
         }
 

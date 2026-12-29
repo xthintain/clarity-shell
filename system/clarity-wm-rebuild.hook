@@ -8,4 +8,4 @@ Target = hyprland-git
 [Action]
 Description = Rebuilding clarity-wm.so for updated Hyprland...
 When = PostTransaction
-Exec = /bin/sh -c 'for d in /home/*/.local/share/clarity-wm/src; do [ -d "$d" ] || continue; u=$(stat -c "%U" "$d"); bin="/home/$u/.local/bin/clarity-wm-ensure.sh"; [ -x "$bin" ] && su -s /bin/sh "$u" -c "\"$bin\" --rebuild-only --force" || true; done'
+Exec = /bin/sh -c 'for d in /home/*/.local/share/clarity-wm/src; do [ -d "$d" ] || continue; u=$(stat -c "%U" "$d"); uid=$(id -u "$u" 2>/dev/null) || continue; bin="/home/$u/.local/bin/clarity-wm-ensure.sh"; [ -x "$bin" ] || continue; rt=""; [ -d "/run/user/$uid" ] && rt="XDG_RUNTIME_DIR=/run/user/$uid "; su -s /bin/sh "$u" -c "${rt}\"$bin\" --rebuild-only" || true; done'
