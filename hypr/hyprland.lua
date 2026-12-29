@@ -61,11 +61,13 @@ hl.on("hyprland.start", function()
         "if command -v hyprpm >/dev/null 2>&1 && hyprpm list 2>/dev/null | grep -q 'enabled:.*true'; then hyprpm reload -n >/dev/null 2>&1 || true; fi",
     }
     if home ~= "" then
+        local load_log = shell_quote(home .. "/.local/state/clarity/clarity-wm-load.log")
+        bg[#bg + 1] = "mkdir -p " .. shell_quote(home .. "/.local/state/clarity") .. " >/dev/null 2>&1 || true"
         bg[#bg + 1] = "if [ -x " .. shell_quote(home .. "/.local/bin/clarity-wm-ensure.sh") .. " ]; then "
             .. shell_quote(home .. "/.local/bin/clarity-wm-ensure.sh")
-            .. " >/dev/null 2>&1 || true; else hyprctl plugin load "
+            .. " >>" .. load_log .. " 2>&1 || true; else hyprctl plugin load "
             .. shell_quote(home .. "/.local/lib/clarity-wm.so")
-            .. " >/dev/null 2>&1 || true; fi"
+            .. " >>" .. load_log .. " 2>&1 || true; fi"
     end
     bg[#bg + 1] = "fcitx5 -d --replace >/dev/null 2>&1 &"
     bg[#bg + 1] = "wl-paste --type text --watch cliphist store >/dev/null 2>&1 &"

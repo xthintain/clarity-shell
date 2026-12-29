@@ -1,8 +1,10 @@
 [Unit]
-Description=Watch Hyprland binary for updates and rebuild clarity-wm.so
+Description=Watch Hyprland binary and headers for updates and rebuild clarity-wm.so
 
 [Path]
 PathChanged=/usr/bin/Hyprland
+PathChanged=/usr/include/hyprland/src/version.h
+PathChanged=/usr/include/hyprland/src/plugins/PluginAPI.hpp
 Unit=clarity-wm-rebuild.service
 
 [Install]
