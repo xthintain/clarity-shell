@@ -406,6 +406,14 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         WM::raiseActiveWindow(window);
     });
 
+    g_state.evWindowOpenLate = Event::bus()->m_events.window.openLate.listen([](PHLWINDOW window) {
+        if (!Compat::validMappedWindow(window) || !WM::isManagedWindow(window))
+            return;
+        if (!g_state.windows.contains(window.get()))
+            WM::ensureEntry(window);
+        WM::ensureWindowFloating(window);
+    });
+
     g_state.evWindowClose = Event::bus()->m_events.window.close.listen([](PHLWINDOW window) {
         GeomMemory::capture(window, true);
     });
@@ -444,7 +452,21 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     });
 
     g_state.evWindowTitle = Event::bus()->m_events.window.title.listen([](PHLWINDOW window) {
+        if (Compat::validMappedWindow(window) && WM::isManagedWindow(window)) {
+            if (!g_state.windows.contains(window.get()))
+                WM::ensureEntry(window);
+            WM::ensureWindowFloating(window);
+        }
         Titlebar::onWindowTitleChanged(window);
+    });
+
+    g_state.evWindowClass = Event::bus()->m_events.window.class_.listen([](PHLWINDOW window) {
+        if (Compat::validMappedWindow(window) && WM::isManagedWindow(window)) {
+            if (!g_state.windows.contains(window.get()))
+                WM::ensureEntry(window);
+            WM::ensureWindowFloating(window);
+        }
+        Titlebar::syncForWindow(window);
     });
 
     if (g_layoutManager && g_layoutManager->dragController()) {
@@ -624,11 +646,13 @@ APICALL EXPORT void PLUGIN_EXIT() {
     g_state.evRenderStage.reset();
     g_state.evDragEnded.reset();
     g_state.evDragMotion.reset();
+    g_state.evWindowClass.reset();
     g_state.evWindowTitle.reset();
     g_state.evWindowFullscreen.reset();
     g_state.evWindowActive.reset();
     g_state.evWindowDestroy.reset();
     g_state.evWindowClose.reset();
+    g_state.evWindowOpenLate.reset();
     g_state.evWindowOpen.reset();
 
     GeomMemory::saveAllOpen();

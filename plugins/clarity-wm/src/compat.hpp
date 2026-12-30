@@ -409,4 +409,41 @@ namespace Clarity::Compat {
         return m;
     }
 
+    inline bool isX11PopupOrSystemType(const PHLWINDOW& win) {
+#ifndef NO_XWAYLAND
+        if (!validWindow(win))
+            return false;
+        const auto& backend = win->backend();
+        if (!backend.isX11())
+            return false;
+        const auto* x11 = static_cast<const Desktop::View::CX11Backend*>(&backend);
+        auto        xsurf = x11 ? x11->m_xwaylandSurface.lock() : nullptr;
+        if (!xsurf)
+            return false;
+
+        static const char* const kPopupOrSystemTypeAtoms[] = {
+            "_NET_WM_WINDOW_TYPE_SPLASH",
+            "_NET_WM_WINDOW_TYPE_MENU",
+            "_NET_WM_WINDOW_TYPE_DROPDOWN_MENU",
+            "_NET_WM_WINDOW_TYPE_POPUP_MENU",
+            "_NET_WM_WINDOW_TYPE_TOOLTIP",
+            "_NET_WM_WINDOW_TYPE_NOTIFICATION",
+            "_NET_WM_WINDOW_TYPE_COMBO",
+            "_NET_WM_WINDOW_TYPE_DND",
+            "_NET_WM_WINDOW_TYPE_DOCK",
+            "_NET_WM_WINDOW_TYPE_DESKTOP",
+        };
+        for (const char* name : kPopupOrSystemTypeAtoms) {
+            auto ait = HYPRATOMS.find(name);
+            if (ait == HYPRATOMS.end() || ait->second == 0)
+                continue;
+            if (std::find(xsurf->m_atoms.begin(), xsurf->m_atoms.end(), ait->second) != xsurf->m_atoms.end())
+                return true;
+        }
+#else
+        (void)win;
+#endif
+        return false;
+    }
+
 } // namespace Clarity::Compat

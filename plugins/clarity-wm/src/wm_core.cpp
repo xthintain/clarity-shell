@@ -63,10 +63,14 @@ namespace Clarity::WM {
         const auto cls = Compat::windowClass(win);
         if (isIgnoredClass(cls))
             return false;
-        // Ignore anonymous popups (empty class AND either XWayland or empty title);
-        // keep real Wayland application windows that omit xdg_toplevel.set_app_id.
+        // Ignore anonymous popups (empty class AND either empty title or a
+        // popup/system X11 window type). Keep real Wayland and XWayland
+        // application windows that omit app_id/WM_CLASS (e.g. WeChatAppEx
+        // mini programs).
         if (cls.empty()) {
-            if (win->backend().isX11() || Compat::windowTitle(win).empty())
+            if (Compat::windowTitle(win).empty())
+                return false;
+            if (win->backend().isX11() && Compat::isX11PopupOrSystemType(win))
                 return false;
         }
         return true;

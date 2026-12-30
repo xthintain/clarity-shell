@@ -327,6 +327,25 @@ safe_window_rule({
     persistent_size = false,
 })
 
+-- XWayland apps that omit WM_CLASS (empty class, non-empty title — e.g.
+-- WeChatAppEx mini programs) must float instead of tiling in dwindle, while
+-- preserving their natural requested size and leaving anonymous empty-title
+-- popups (clarity-xwayland-popup) untouched.
+safe_window_rule({
+    name = "clarity-floating-empty-class-xwayland",
+    match = {
+        class = "^$",
+        title = "negative:^(|Picture-in-Picture|Picture in picture)$",
+        xwayland = true,
+        modal = false,
+        float = false,
+    },
+    float = true,
+    max_size = { "monitor_w - 24", "monitor_h - 72" },
+    center = true,
+    persistent_size = false,
+})
+
 -- Empty class/title XWayland popups (e.g. WeChat/Steam/Electron menus & tooltips):
 -- preserve natural size, disable blur/shadow/animation, and never steal focus.
 safe_window_rule({

@@ -101,11 +101,13 @@ namespace Clarity {
 
         // Global event listeners & registrations
         CHyprSignalListener                                                evWindowOpen;
+        CHyprSignalListener                                                evWindowOpenLate;
         CHyprSignalListener                                                evWindowClose;
         CHyprSignalListener                                                evWindowDestroy;
         CHyprSignalListener                                                evWindowActive;
         CHyprSignalListener                                                evWindowFullscreen;
         CHyprSignalListener                                                evWindowTitle;
+        CHyprSignalListener                                                evWindowClass;
         CHyprSignalListener                                                evDragMotion;
         CHyprSignalListener                                                evDragEnded;
         CHyprSignalListener                                                evRenderStage;
