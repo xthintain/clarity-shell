@@ -2191,6 +2191,802 @@ else
     fail "install.sh deploy_updater: installs updater + systemd units cleanly and respects DRY_RUN=true"
 fi
 
+# 6za. clarity-desktop-helper: AppImage ELF32/ELF64 decoy-hsqs/superblock & boundary scans, .desktop Icon= variants, carving non-inversion, symlinked/XML-comment/corrupt .DirIcon, WebP/JPEG dims, app.asar fallback & traversal guard, ISO listing/conflict/wildcard guards, multi-frame/corrupt .ico, and temp/cache cleanup
+if PYTHONDONTWRITEBYTECODE=1 python3 - "$ROOT/scripts/clarity-desktop-helper" "$UT_DIR/appimage-ico-ut" <<'PYEOF'
+import contextlib, importlib.machinery, importlib.util, io, json, os, shutil, struct, subprocess, sys, tarfile, tempfile, zlib
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+helper, base = Path(sys.argv[1]), Path(sys.argv[2])
+fake_home = base / "home"
+dl_dir = fake_home / "Downloads"
+target_dir = fake_home / "Applications"
+scoped_tmp = base / "tmp"
+preview_cache_root = fake_home / ".cache" / "clarity" / "desktop-icon-preview"
+dl_dir.mkdir(parents=True, exist_ok=True)
+target_dir.mkdir(parents=True, exist_ok=True)
+scoped_tmp.mkdir(parents=True, exist_ok=True)
+preview_cache_root.mkdir(parents=True, exist_ok=True)
+
+loader = importlib.machinery.SourceFileLoader("clarity_desktop_helper_ai_ut", str(helper))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+
+env = {
+    **os.environ,
+    "HOME": str(fake_home),
+    "XDG_DATA_HOME": str(fake_home / ".local" / "share"),
+    "XDG_CACHE_HOME": str(fake_home / ".cache"),
+    "TMPDIR": str(scoped_tmp),
+    "PYTHONDONTWRITEBYTECODE": "1",
+}
+
+@contextlib.contextmanager
+def scoped_tmpdir(tmp_path: Path):
+    prev_env = os.environ.get("TMPDIR")
+    prev_tempdir = tempfile.tempdir
+    os.environ["TMPDIR"] = str(tmp_path)
+    tempfile.tempdir = None
+    try:
+        yield
+    finally:
+        if prev_env is None:
+            os.environ.pop("TMPDIR", None)
+        else:
+            os.environ["TMPDIR"] = prev_env
+        tempfile.tempdir = prev_tempdir
+
+def assert_no_leftover_tmp(tmp_path: Path) -> None:
+    prefixes = (
+        "clarity-appimage-*",
+        "clarity-img-conv-*",
+        "clarity-icon-conv-*",
+        "clarity-adj-conv-*",
+        "clarity-asar-conv-*",
+        "clarity-tar-inspect-*",
+    )
+    leftovers = [p for pat in prefixes for p in tmp_path.glob(pat)]
+    assert not leftovers, f"leftover temp dirs: {leftovers}"
+
+def assert_no_preview_orphans(cache_root: Path) -> None:
+    if not cache_root.exists():
+        return
+    patterns = ("adj-*", "asar-raw-*", "asar-conv-*", "tar-conv-*")
+    orphans = [p for pat in patterns for p in cache_root.rglob(pat)]
+    assert not orphans, f"orphaned preview cache files: {orphans}"
+
+def make_png(w: int, h: int, rgb: bytes) -> bytes:
+    def chunk(ctype: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", zlib.crc32(ctype + data) & 0xFFFFFFFF)
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    raw = b"".join(b"\x00" + rgb * w for _ in range(h))
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+
+def make_asar(files_dict: dict[str, bytes]) -> bytes:
+    payload = bytearray()
+    tree: dict[str, dict] = {}
+    for fname, data in files_dict.items():
+        tree[fname] = {"size": len(data), "offset": str(len(payload))}
+        payload.extend(data)
+    hdr_json = json.dumps({"files": tree}).encode("utf-8")
+    pad = (4 - (len(hdr_json) % 4)) % 4
+    hdr_padded = hdr_json + b"\x00" * pad
+    string_pickle = struct.pack("<I", len(hdr_json)) + hdr_padded
+    outer_pickle = struct.pack("<I", len(string_pickle)) + string_pickle
+    return struct.pack("<II", 4, len(outer_pickle)) + outer_pickle + bytes(payload)
+
+def make_asar_raw_tree(tree: dict, payload: bytes = b"") -> bytes:
+    hdr_json = json.dumps({"files": tree}).encode("utf-8")
+    pad = (4 - (len(hdr_json) % 4)) % 4
+    hdr_padded = hdr_json + b"\x00" * pad
+    string_pickle = struct.pack("<I", len(hdr_json)) + hdr_padded
+    outer_pickle = struct.pack("<I", len(string_pickle)) + string_pickle
+    return struct.pack("<II", 4, len(outer_pickle)) + outer_pickle + payload
+
+def make_elf64_stub(stub_size: int = 4096, decoy_offset: int | None = None, decoy_bytes: bytes = b"") -> bytes:
+    assert stub_size >= 64 + 56 + 64
+    e_phentsize = 56
+    e_shentsize = 64
+    e_phoff = 64
+    e_shoff = stub_size - e_shentsize
+    ehdr = bytearray(64)
+    ehdr[0:4] = b"\x7fELF"
+    ehdr[4] = 2  # ELFCLASS64
+    ehdr[5] = 1  # ELFDATA2LSB
+    ehdr[6] = 1  # EV_CURRENT
+    ehdr[8:11] = b"AI\x02"
+    struct.pack_into("<H", ehdr, 16, 2)        # ET_EXEC
+    struct.pack_into("<H", ehdr, 18, 62)       # EM_X86_64
+    struct.pack_into("<I", ehdr, 20, 1)        # EV_CURRENT
+    struct.pack_into("<Q", ehdr, 32, e_phoff)
+    struct.pack_into("<Q", ehdr, 40, e_shoff)
+    struct.pack_into("<H", ehdr, 52, 64)       # e_ehsize
+    struct.pack_into("<H", ehdr, 54, e_phentsize)
+    struct.pack_into("<H", ehdr, 56, 1)        # e_phnum
+    struct.pack_into("<H", ehdr, 58, e_shentsize)
+    struct.pack_into("<H", ehdr, 60, 1)        # e_shnum
+    buf = bytearray(stub_size)
+    buf[0:64] = ehdr
+    struct.pack_into("<I", buf, e_phoff + 0, 1)        # PT_LOAD
+    struct.pack_into("<I", buf, e_phoff + 4, 5)        # PF_R | PF_X
+    struct.pack_into("<Q", buf, e_phoff + 8, 0)        # p_offset
+    struct.pack_into("<Q", buf, e_phoff + 32, e_shoff) # p_filesz
+    if decoy_offset is not None and decoy_bytes:
+        buf[decoy_offset : decoy_offset + len(decoy_bytes)] = decoy_bytes
+    return bytes(buf)
+
+def make_elf32_stub(stub_size: int = 4096, decoy_offset: int | None = None, decoy_bytes: bytes = b"") -> bytes:
+    assert stub_size >= 52 + 32 + 40
+    e_phentsize = 32
+    e_shentsize = 40
+    e_phoff = 52
+    e_shoff = stub_size - e_shentsize
+    ehdr = bytearray(52)
+    ehdr[0:4] = b"\x7fELF"
+    ehdr[4] = 1  # ELFCLASS32
+    ehdr[5] = 1  # ELFDATA2LSB
+    ehdr[6] = 1  # EV_CURRENT
+    ehdr[8:11] = b"AI\x02"
+    struct.pack_into("<H", ehdr, 16, 2)        # ET_EXEC
+    struct.pack_into("<H", ehdr, 18, 3)        # EM_386
+    struct.pack_into("<I", ehdr, 20, 1)        # EV_CURRENT
+    struct.pack_into("<I", ehdr, 28, e_phoff)
+    struct.pack_into("<I", ehdr, 32, e_shoff)
+    struct.pack_into("<H", ehdr, 40, 52)       # e_ehsize
+    struct.pack_into("<H", ehdr, 42, e_phentsize)
+    struct.pack_into("<H", ehdr, 44, 1)        # e_phnum
+    struct.pack_into("<H", ehdr, 46, e_shentsize)
+    struct.pack_into("<H", ehdr, 48, 1)        # e_shnum
+    buf = bytearray(stub_size)
+    buf[0:52] = ehdr
+    struct.pack_into("<I", buf, e_phoff + 0, 1)        # PT_LOAD
+    struct.pack_into("<I", buf, e_phoff + 4, 0)        # p_offset
+    struct.pack_into("<I", buf, e_phoff + 16, e_shoff) # p_filesz
+    if decoy_offset is not None and decoy_bytes:
+        buf[decoy_offset : decoy_offset + len(decoy_bytes)] = decoy_bytes
+    return bytes(buf)
+
+def make_sqfs_sb(
+    magic: bytes = b"hsqs",
+    inodes: int = 2,
+    block_size: int = 131072,
+    block_log: int | None = None,
+    comp: int = 1,
+    no_ids: int = 1,
+    major: int = 4,
+    minor: int = 0,
+    bytes_used: int = 256,
+) -> bytes:
+    endian = "<" if magic == b"hsqs" else ">"
+    sb = bytearray(96)
+    sb[0:4] = magic
+    struct.pack_into(endian + "I", sb, 4, inodes)
+    struct.pack_into(endian + "I", sb, 12, block_size)
+    struct.pack_into(endian + "H", sb, 20, comp)
+    struct.pack_into(endian + "H", sb, 22, (block_size.bit_length() - 1) if block_log is None else block_log)
+    struct.pack_into(endian + "H", sb, 26, no_ids)
+    struct.pack_into(endian + "HH", sb, 28, major, minor)
+    struct.pack_into(endian + "Q", sb, 40, bytes_used)
+    return bytes(sb)
+
+def make_dib_32(w: int, h: int, bgra: bytes) -> bytes:
+    hdr = struct.pack("<IIIHHIIIIII", 40, w, h * 2, 1, 32, 0, w * h * 4, 0, 0, 0, 0)
+    xor_mask = bgra * (w * h)
+    and_row = ((w + 31) // 32) * 4
+    return hdr + xor_mask + (b"\x00" * (and_row * h))
+
+def make_ico(frames: list[tuple[int, int, int, bytes]]) -> bytes:
+    count = len(frames)
+    header = struct.pack("<HHH", 0, 1, count)
+    offset = 6 + count * 16
+    entries = bytearray()
+    payload = bytearray()
+    for w, h, bpp, data in frames:
+        bw = 0 if w >= 256 else w
+        bh = 0 if h >= 256 else h
+        entries.extend(struct.pack("<BBBBHHII", bw, bh, 0, 0, 1, bpp, len(data), offset))
+        payload.extend(data)
+        offset += len(data)
+    return header + bytes(entries) + bytes(payload)
+
+def run_json(*args: str) -> dict:
+    p = subprocess.run([sys.executable, str(helper), *args], env=env, capture_output=True, text=True, check=True)
+    return json.loads(p.stdout)
+
+# --- Case 1: ELF64/ELF32 decoy `hsqs`, overlapping `hsqsh`, boundary-straddling & SquashFS 4.0 validation (R1-10) ---
+decoy_bad_ver = make_sqfs_sb(major=3, minor=0, bytes_used=128)
+decoy_bad_bs = make_sqfs_sb(block_size=12345, block_log=13, bytes_used=128)
+decoy_bad_used = make_sqfs_sb(bytes_used=999999)
+valid_sqfs_le = make_sqfs_sb(magic=b"hsqs", bytes_used=256)
+valid_sqfs_be = make_sqfs_sb(magic=b"sqsh", bytes_used=256)
+
+assert not mod._is_valid_squashfs_superblock(decoy_bad_ver, 512, 8192)
+assert not mod._is_valid_squashfs_superblock(decoy_bad_bs, 512, 8192)
+assert not mod._is_valid_squashfs_superblock(decoy_bad_used, 512, 8192)
+assert mod._is_valid_squashfs_superblock(valid_sqfs_le, 4096, 4352)
+assert mod._is_valid_squashfs_superblock(valid_sqfs_be, 4096, 4352)
+
+stub_decoy = make_elf64_stub(stub_size=4096, decoy_offset=512, decoy_bytes=decoy_bad_ver)
+decoy_img = base / "decoy.AppImage"
+decoy_img.write_bytes(stub_decoy + valid_sqfs_le + b"\x00" * 160)
+assert mod._elf_candidate_offsets(decoy_img)[0] == 4096
+assert mod.find_squashfs_offset(decoy_img) == 4096
+
+# Padded offset (not equal to sh_end/ph_end) must skip earlier decoy during chunk scan
+padded_img = base / "decoy-padded.AppImage"
+padded_img.write_bytes(stub_decoy + b"\x00" * 128 + decoy_bad_bs + b"\x00" * 32 + valid_sqfs_le + b"\x00" * 160)
+assert mod.find_squashfs_offset(padded_img) == 4096 + 256
+
+# ELF32 stub (EI_CLASS = 1) exact end offset & find_squashfs_offset()
+stub_elf32 = make_elf32_stub(stub_size=4096, decoy_offset=512, decoy_bytes=decoy_bad_ver)
+elf32_img = base / "elf32.AppImage"
+elf32_img.write_bytes(stub_elf32 + valid_sqfs_le + b"\x00" * 160)
+assert mod._elf_candidate_offsets(elf32_img)[0] == 4096, mod._elf_candidate_offsets(elf32_img)
+assert mod.find_squashfs_offset(elf32_img) == 4096
+
+# Overlapping `b"hsqsh"` where `b"hsqs"` at pos is a decoy and `b"sqsh"` at pos+1 is valid BE superblock
+overlap_img = base / "overlap-hsqsh.bin"
+overlap_buf = b"\x00" * 16 + b"h" + valid_sqfs_be + b"\x00" * 160
+overlap_img.write_bytes(overlap_buf)
+assert overlap_buf[16:21] == b"hsqsh"
+assert not mod._is_valid_squashfs_superblock(overlap_buf[16:112], 16, len(overlap_buf))
+with overlap_img.open("rb") as f:
+    assert mod._scan_squashfs_range(f, 0, len(overlap_buf), len(overlap_buf)) == 17
+
+# Boundary-straddling superblock starting at end - 40 inside a file larger than end
+straddle_img = base / "straddle.bin"
+straddle_end = 512
+straddle_off = straddle_end - 40
+straddle_buf = b"\x00" * straddle_off + valid_sqfs_le + b"\x00" * 200
+straddle_img.write_bytes(straddle_buf)
+with straddle_img.open("rb") as f:
+    assert mod._scan_squashfs_range(f, 0, straddle_end, len(straddle_buf)) == straddle_off
+
+# --- Case 2: .desktop Icon= variants unit test (R1-04) ---
+reg_variants = {
+    "usr/share/icons/hicolor/256x256/apps/com.example.App.png": 2048,
+    "usr/share/icons/hicolor/256x256/apps/com.example.png": 2048,
+    "my-app.png": 1024,
+    "resources/custom-icon.png": 1536,
+    "resources/other.png": 1536,
+}
+rdns_targets = mod._collect_appimage_icon_targets(reg_variants, {}, {"Icon": "com.example.App"}, "other")
+assert rdns_targets and rdns_targets[0][0] == "usr/share/icons/hicolor/256x256/apps/com.example.App.png", rdns_targets
+assert rdns_targets[0][1] >= 480, rdns_targets
+dot_targets = mod._collect_appimage_icon_targets(reg_variants, {}, {"Icon": "./my-app"}, "other")
+assert dot_targets and dot_targets[0][0] == "my-app.png", dot_targets
+rel_targets = mod._collect_appimage_icon_targets(reg_variants, {}, {"Icon": "resources/custom-icon.png"}, "other")
+assert rel_targets and rel_targets[0][0] == "resources/custom-icon.png", rel_targets
+rel_ext_targets = mod._collect_appimage_icon_targets(reg_variants, {}, {"Icon": "./resources/custom-icon"}, "other")
+assert rel_ext_targets and rel_ext_targets[0][0] == "resources/custom-icon.png", rel_ext_targets
+
+# --- Case 3: AppImage symlinked .DirIcon, .desktop variants, carving non-inversion, corrupt .DirIcon -> app.asar fallback (R1-02, R1-03, R1-04) ---
+mksquashfs = shutil.which("mksquashfs")
+unsquashfs = shutil.which("unsquashfs")
+if mksquashfs and unsquashfs:
+    # 3a. AppImage with symlinked .DirIcon + .desktop + bracketed icon + runtime noise
+    appdir1 = base / "appdir1"
+    (appdir1 / "usr" / "share" / "icons" / "hicolor" / "512x512" / "apps").mkdir(parents=True)
+    (appdir1 / "resources" / "runtime").mkdir(parents=True)
+    demo_png_512 = make_png(512, 512, b"\x11\x77\xdd")
+    noise_png_32 = make_png(32, 32, b"\xaa\x22\x22")
+    bracket_png_128 = make_png(128, 128, b"\x22\xcc\x66")
+    (appdir1 / "demo.desktop").write_text(
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=Demo App\n"
+        "Icon=demo-app\n"
+        "StartupWMClass=demo-app\n"
+        "Categories=Development;\n"
+        "Exec=demo-app\n",
+        encoding="utf-8",
+    )
+    (appdir1 / "usr" / "share" / "icons" / "hicolor" / "512x512" / "apps" / "demo-app.png").write_bytes(demo_png_512)
+    os.symlink("usr/share/icons/hicolor/512x512/apps/demo-app.png", appdir1 / ".DirIcon")
+    (appdir1 / "resources" / "runtime" / "noise_32.png").write_bytes(noise_png_32)
+    (appdir1 / "weird[1].png").write_bytes(bracket_png_128)
+
+    sqfs1 = base / "app1.sqfs"
+    subprocess.run([mksquashfs, str(appdir1), str(sqfs1), "-noappend", "-quiet", "-no-progress"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+    appimage1 = dl_dir / "DemoApp-1.0-x86_64.AppImage"
+    appimage1.write_bytes(make_elf64_stub(4096, decoy_offset=512, decoy_bytes=decoy_bad_ver) + sqfs1.read_bytes())
+
+    ins1 = run_json("inspect", str(appimage1))
+    assert ins1["ok"] is True and ins1["binaryKind"] == "appimage", ins1
+    assert ins1["name"] == "Demo App", ins1
+    assert ins1["wmClass"] == "demo-app", ins1
+    assert ins1["category"] == "Development", ins1
+    assert Path(ins1["selectedIcon"]).read_bytes() == demo_png_512, ins1
+    sel1 = next(c for c in ins1["candidates"] if c["path"] == ins1["selectedIcon"])
+    assert sel1["source"] == "appimage" and sel1["width"] == 512 and sel1["height"] == 512, sel1
+    assert any(Path(c["path"]).read_bytes() == bracket_png_128 for c in ins1["candidates"]), ins1["candidates"]
+    assert not any(c["width"] == 32 and c["height"] == 32 and c["source"] == "appimage" for c in ins1["candidates"]), ins1["candidates"]
+
+    # 3b. AppImage with no .DirIcon/root/usr/share/icons -> falls back to resources/app.asar
+    appdir2 = base / "appdir2"
+    (appdir2 / "resources").mkdir(parents=True)
+    asar_png = make_png(256, 256, b"\x55\x33\xee")
+    pkg_json = json.dumps({
+        "name": "asar-fallback-app",
+        "productName": "Asar Fallback App",
+        "description": "AppImage asar fallback test",
+    }).encode("utf-8")
+    (appdir2 / "resources" / "app.asar").write_bytes(make_asar({"icon.png": asar_png, "package.json": pkg_json}))
+
+    sqfs2 = base / "app2.sqfs"
+    subprocess.run([mksquashfs, str(appdir2), str(sqfs2), "-noappend", "-quiet", "-no-progress"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+    appimage2 = dl_dir / "AsarFallback-1.0-x86_64.AppImage"
+    appimage2.write_bytes(make_elf64_stub(4096, decoy_offset=512, decoy_bytes=decoy_bad_bs) + sqfs2.read_bytes())
+
+    ins2 = run_json("inspect", str(appimage2))
+    assert ins2["ok"] is True and ins2["binaryKind"] == "appimage", ins2
+    assert ins2["name"] == "Asar Fallback App", ins2
+    assert Path(ins2["selectedIcon"]).read_bytes() == asar_png, ins2
+    sel2 = next(c for c in ins2["candidates"] if c["path"] == ins2["selectedIcon"])
+    assert sel2["source"] != "generated", sel2
+
+    # 3c. End-to-end .desktop Icon= variants: reverse-DNS, leading ./, and relative path outside usr/share/{icons,pixmaps}
+    icon_variant_cases = [
+        ("rdns", "com.example.App", "usr/share/icons/hicolor/256x256/apps/com.example.App.png", make_png(256, 256, b"\x12\x34\x56")),
+        ("dotslash", "./my-app", "my-app.png", make_png(128, 128, b"\x65\x43\x21")),
+        ("relpath", "resources/custom-icon.png", "resources/custom-icon.png", make_png(192, 192, b"\x22\x88\x44")),
+    ]
+    for tag, icon_val, icon_rel, icon_bytes in icon_variant_cases:
+        ad = base / f"appdir-var-{tag}"
+        ip = ad / icon_rel
+        ip.parent.mkdir(parents=True, exist_ok=True)
+        ip.write_bytes(icon_bytes)
+        (ad / f"{tag}.desktop").write_text(
+            f"[Desktop Entry]\nType=Application\nName=Var {tag}\nIcon={icon_val}\nExec=var-{tag}\n",
+            encoding="utf-8",
+        )
+        sq = base / f"var-{tag}.sqfs"
+        subprocess.run([mksquashfs, str(ad), str(sq), "-noappend", "-quiet", "-no-progress"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        ai = dl_dir / f"Var{tag}-1.0-x86_64.AppImage"
+        ai.write_bytes(make_elf64_stub(4096) + sq.read_bytes())
+        ins_v = run_json("inspect", str(ai))
+        assert ins_v["ok"] is True and Path(ins_v["selectedIcon"]).read_bytes() == icon_bytes, (tag, ins_v)
+
+    # 3d. Compact AppImage (<= 160 MiB) with valid .DirIcon + embedded <svg> must NOT invert score via Step 3 carving (R1-03)
+    appdir_compact = base / "appdir-compact"
+    appdir_compact.mkdir(parents=True)
+    diricon_compact = make_png(128, 128, b"\x00\xaa\x55")
+    (appdir_compact / ".DirIcon").write_bytes(diricon_compact)
+    embedded_svg = b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><rect width="128" height="128" fill="#f00"/></svg>'
+    sqfs_compact = base / "compact.sqfs"
+    subprocess.run([mksquashfs, str(appdir_compact), str(sqfs_compact), "-noappend", "-quiet", "-no-progress"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+    appimage_compact = dl_dir / "CompactNoInvert-1.0-x86_64.AppImage"
+    appimage_compact.write_bytes(make_elf64_stub(4096, decoy_offset=512, decoy_bytes=embedded_svg) + sqfs_compact.read_bytes())
+    ins_compact = run_json("inspect", str(appimage_compact))
+    assert ins_compact["ok"] is True and Path(ins_compact["selectedIcon"]).read_bytes() == diricon_compact, ins_compact
+    assert not any(c["source"] == "embedded-svg" for c in ins_compact["candidates"]), ins_compact["candidates"]
+
+    # 3e. Corrupt .DirIcon (garbage bytes >= 32B) must be rejected and fall back to resources/app.asar (R1-02)
+    appdir_corrupt = base / "appdir-corrupt-diricon"
+    (appdir_corrupt / "resources").mkdir(parents=True)
+    (appdir_corrupt / ".DirIcon").write_bytes(b"NOT_AN_IMAGE_GARBAGE_BYTES_1234567890" * 3)
+    corrupt_fallback_png = make_png(256, 256, b"\xee\x77\x11")
+    corrupt_pkg = json.dumps({"name": "corrupt-diricon-app", "productName": "Corrupt DirIcon App"}).encode("utf-8")
+    (appdir_corrupt / "resources" / "app.asar").write_bytes(make_asar({"icon.png": corrupt_fallback_png, "package.json": corrupt_pkg}))
+    sqfs_corrupt = base / "corrupt-diricon.sqfs"
+    subprocess.run([mksquashfs, str(appdir_corrupt), str(sqfs_corrupt), "-noappend", "-quiet", "-no-progress"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+    appimage_corrupt = dl_dir / "CorruptDirIcon-1.0-x86_64.AppImage"
+    appimage_corrupt.write_bytes(make_elf64_stub(4096) + sqfs_corrupt.read_bytes())
+    ins_corrupt = run_json("inspect", str(appimage_corrupt))
+    assert ins_corrupt["ok"] is True and ins_corrupt["name"] == "Corrupt DirIcon App", ins_corrupt
+    assert Path(ins_corrupt["selectedIcon"]).read_bytes() == corrupt_fallback_png, ins_corrupt
+    sel_corrupt = next(c for c in ins_corrupt["candidates"] if c["path"] == ins_corrupt["selectedIcon"])
+    assert sel_corrupt["source"] == "electron-asar", sel_corrupt
+else:
+    missing_sq = [t for t in ("mksquashfs", "unsquashfs") if not shutil.which(t)]
+    print(f"INFO: skipping SquashFS AppImage end-to-end subtests (missing: {', '.join(missing_sq)})")
+
+# --- Case 4: Symlink escape, loop & duplicate-conflict guards across listing parsers (R1-14) ---
+lls_sample = "\n".join([
+    "-rw-r--r-- root/root 2048 2026-01-01 12:00 /usr/share/icons/app.png",
+    "-rw-r--r-- root/root 1024 2026-01-01 12:00 /weird[1].png",
+    "-rw-r--r-- root/root 512 2026-01-01 12:00 /../evil.png",
+    "-rw-r--r-- root/root 256 2026-01-01 12:00 /dup.png",
+    "lrwxrwxrwx root/root 16 2026-01-01 12:00 /dup.png -> /etc/passwd",
+    "lrwxrwxrwx root/root 16 2026-01-01 12:00 /esc -> ../../etc/passwd",
+    "lrwxrwxrwx root/root 16 2026-01-01 12:00 /sub/esc -> ../../etc/passwd",
+    "lrwxrwxrwx root/root 1 2026-01-01 12:00 /a -> b",
+    "lrwxrwxrwx root/root 1 2026-01-01 12:00 /b -> a",
+    "lrwxrwxrwx root/root 20 2026-01-01 12:00 /dir/link1 -> ../usr/share/icons/app.png",
+    "lrwxrwxrwx root/root 24 2026-01-01 12:00 /rootlink -> /usr/share/icons/app.png",
+    "lrwxrwxrwx root/root 8 2026-01-01 12:00 /chain -> dir/link1",
+])
+reg_files, symlinks = mod._parse_squashfs_lls(lls_sample)
+assert "usr/share/icons/app.png" in reg_files and "weird[1].png" in reg_files
+assert "dup.png" not in reg_files and "dup.png" not in symlinks
+assert not any(".." in p for p in reg_files)
+assert mod._resolve_appimage_target("a/../../etc/passwd", reg_files, symlinks) is None
+assert mod._resolve_appimage_target("esc", reg_files, symlinks) is None
+assert mod._resolve_appimage_target("sub/esc", reg_files, symlinks) is None
+assert mod._resolve_appimage_target("a", reg_files, symlinks) is None
+assert mod._resolve_appimage_target("b", reg_files, symlinks) is None
+assert mod._resolve_appimage_target("dir/link1", reg_files, symlinks) == "usr/share/icons/app.png"
+assert mod._resolve_appimage_target("chain", reg_files, symlinks) == "usr/share/icons/app.png"
+assert mod._resolve_appimage_target("rootlink", reg_files, symlinks) == "usr/share/icons/app.png"
+
+bsdtar_sample = "\n".join([
+    "-rw-r--r--  1 root root 1024 Jan  1 12:00 usr/share/icons/ok.png",
+    "-rw-r--r--  1 root root 1024 Jan  1 12:00 usr/share/icons/conflict.png",
+    "lrwxrwxrwx  1 root root   11 Jan  1 12:00 usr/share/icons/conflict.png -> /etc/passwd",
+])
+bt_reg, bt_sym = mod._parse_bsdtar_listing(bsdtar_sample)
+assert "usr/share/icons/ok.png" in bt_reg
+assert "usr/share/icons/conflict.png" not in bt_reg and "usr/share/icons/conflict.png" not in bt_sym
+
+sevenz_sample = (
+    "Path = usr/share/icons/ok.png\nFolder = -\nSize = 1024\n\n"
+    "Path = usr/share/icons/conflict.png\nFolder = -\nSize = 1024\n\n"
+    "Path = usr/share/icons/conflict.png\nFolder = -\nSize = 11\nSymbolic Link = /etc/passwd\n"
+)
+sz_reg, sz_sym = mod._parse_7z_slt_listing(sevenz_sample)
+assert "usr/share/icons/ok.png" in sz_reg
+assert "usr/share/icons/conflict.png" not in sz_reg and "usr/share/icons/conflict.png" not in sz_sym
+
+# --- Case 5: Type 1 ISO9660 AppImage extraction wildcard guard & UTF-8 filenames (R1-01, R1-12, R2-01, R2-06) ---
+assert mod._escape_bsdtar_glob("weird[1].png") == r"weird\[1\].png"
+mkiso = shutil.which("genisoimage") or shutil.which("mkisofs")
+bsdtar_bin = shutil.which("bsdtar")
+sevenz_bin = shutil.which("7z")
+if mkiso and (bsdtar_bin or sevenz_bin):
+    iso_src = base / "iso-appdir"
+    (iso_src / "resources").mkdir(parents=True)
+    iso_diricon_png = make_png(128, 128, b"\x44\x66\xee")
+    iso_bracket_png = make_png(128, 128, b"\x33\xaa\x99")
+    iso_decoy_png = make_png(128, 128, b"\xdd\x22\x11")
+    (iso_src / "resources" / "weird[1].png").write_bytes(iso_bracket_png)
+    (iso_src / "resources" / "weird1.png").write_bytes(iso_decoy_png)
+    (iso_src / ".DirIcon").write_bytes(iso_diricon_png)
+    (iso_src / "iso-app.desktop").write_text(
+        "[Desktop Entry]\nType=Application\nName=ISO App\nIcon=resources/weird[1].png\nExec=iso-app\n",
+        encoding="utf-8",
+    )
+    iso_path = base / "type1.AppImage"
+    subprocess.run(
+        [mkiso, "-quiet", "-R", "-J", "-o", str(iso_path), str(iso_src)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=True,
+    )
+    assert mod._is_type1_iso_appimage(iso_path)
+    with scoped_tmpdir(scoped_tmp):
+        iso_out = base / "iso-out"
+        iso_out.mkdir(parents=True)
+        iso_tmp = Path(tempfile.mkdtemp(prefix="clarity-appimage-"))
+        try:
+            iso_cands, iso_meta = mod._extract_appimage_iso(iso_path, iso_out, iso_tmp)
+            assert not (iso_tmp / "iso-root" / "resources" / "weird1.png").exists(), "weird1.png decoy was extracted via bsdtar"
+        finally:
+            shutil.rmtree(iso_tmp, ignore_errors=True)
+        assert iso_meta.get("Name") == "ISO App", iso_meta
+        iso_cand_bytes = [Path(c["path"]).read_bytes() for c in iso_cands]
+        assert iso_bracket_png in iso_cand_bytes, iso_cands
+        assert iso_diricon_png in iso_cand_bytes, iso_cands
+        assert iso_decoy_png not in iso_cand_bytes, iso_cands
+        assert_no_leftover_tmp(scoped_tmp)
+
+    iso_utf8_src = base / "iso-utf8-appdir"
+    iso_utf8_src.mkdir(parents=True)
+    iso_utf8_png = make_png(128, 128, b"\x77\x44\xcc")
+    (iso_utf8_src / "应用.png").write_bytes(iso_utf8_png)
+    (iso_utf8_src / "应用.desktop").write_text(
+        "[Desktop Entry]\nType=Application\nName=应用测试\nIcon=应用.png\nExec=utf8-app\n",
+        encoding="utf-8",
+    )
+    iso_utf8_path = base / "type1-utf8.AppImage"
+    subprocess.run(
+        [mkiso, "-quiet", "-R", "-J", "-input-charset", "utf-8", "-o", str(iso_utf8_path), str(iso_utf8_src)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=True,
+    )
+    assert mod._is_type1_iso_appimage(iso_utf8_path)
+    with scoped_tmpdir(scoped_tmp):
+        iso_utf8_out = base / "iso-utf8-out"
+        iso_utf8_out.mkdir(parents=True)
+        iso_utf8_tmp = Path(tempfile.mkdtemp(prefix="clarity-appimage-"))
+        try:
+            iso_utf8_cands, iso_utf8_meta = mod._extract_appimage_iso(iso_utf8_path, iso_utf8_out, iso_utf8_tmp)
+        finally:
+            shutil.rmtree(iso_utf8_tmp, ignore_errors=True)
+        assert iso_utf8_meta.get("Name") == "应用测试", iso_utf8_meta
+        assert any(Path(c["path"]).read_bytes() == iso_utf8_png for c in iso_utf8_cands), iso_utf8_cands
+        assert_no_leftover_tmp(scoped_tmp)
+
+    # Also exercise 7z branch explicitly when both bsdtar and 7z are available
+    if bsdtar_bin and sevenz_bin:
+        orig_which = mod.shutil.which
+        mod.shutil.which = lambda cmd, *a, **kw: None if cmd == "bsdtar" else orig_which(cmd, *a, **kw)
+        try:
+            with scoped_tmpdir(scoped_tmp):
+                iso_out7 = base / "iso-out-7z"
+                iso_out7.mkdir(parents=True)
+                iso_tmp7 = Path(tempfile.mkdtemp(prefix="clarity-appimage-"))
+                try:
+                    iso_cands7, iso_meta7 = mod._extract_appimage_iso(iso_path, iso_out7, iso_tmp7)
+                    assert not (iso_tmp7 / "iso-root" / "resources" / "weird1.png").exists(), "weird1.png decoy was extracted via 7z"
+                finally:
+                    shutil.rmtree(iso_tmp7, ignore_errors=True)
+                assert iso_meta7.get("Name") == "ISO App", iso_meta7
+                iso_cand7_bytes = [Path(c["path"]).read_bytes() for c in iso_cands7]
+                assert iso_bracket_png in iso_cand7_bytes, iso_cands7
+                assert iso_diricon_png in iso_cand7_bytes, iso_cands7
+                assert iso_decoy_png not in iso_cand7_bytes, iso_cands7
+                assert_no_leftover_tmp(scoped_tmp)
+
+            with scoped_tmpdir(scoped_tmp):
+                iso_utf8_out7 = base / "iso-utf8-out-7z"
+                iso_utf8_out7.mkdir(parents=True)
+                iso_utf8_tmp7 = Path(tempfile.mkdtemp(prefix="clarity-appimage-"))
+                try:
+                    iso_utf8_cands7, iso_utf8_meta7 = mod._extract_appimage_iso(iso_utf8_path, iso_utf8_out7, iso_utf8_tmp7)
+                finally:
+                    shutil.rmtree(iso_utf8_tmp7, ignore_errors=True)
+                assert iso_utf8_meta7.get("Name") == "应用测试", iso_utf8_meta7
+                assert any(Path(c["path"]).read_bytes() == iso_utf8_png for c in iso_utf8_cands7), iso_utf8_cands7
+                assert_no_leftover_tmp(scoped_tmp)
+        finally:
+            mod.shutil.which = orig_which
+else:
+    print(f"INFO: skipping Type 1 ISO extraction subtest (mkiso={bool(mkiso)}, bsdtar={bool(bsdtar_bin)}, 7z={bool(sevenz_bin)})")
+
+# --- Case 6: Extensionless .DirIcon (BOM + XML comment SVG, corrupt, ICO), WebP/JPEG dims (R1-02, R1-05) ---
+svg_diricon = base / "svg-dir" / ".DirIcon"
+svg_diricon.parent.mkdir(parents=True, exist_ok=True)
+svg_diricon.write_text(
+    '<?xml version="1.0" encoding="UTF-8"?>\n'
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><circle cx="32" cy="32" r="28"/></svg>\n',
+    encoding="utf-8",
+)
+assert mod.image_dims(svg_diricon) == (64, 64, "svg"), mod.image_dims(svg_diricon)
+
+svg_comment_diricon = base / "svg-comment-dir" / ".DirIcon"
+svg_comment_diricon.parent.mkdir(parents=True, exist_ok=True)
+svg_comment_diricon.write_bytes(
+    b"\xef\xbb\xbf<!-- license header -->\n"
+    b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><circle cx="32" cy="32" r="28"/></svg>\n'
+)
+assert mod.image_dims(svg_comment_diricon) == (64, 64, "svg"), mod.image_dims(svg_comment_diricon)
+
+svg_doctype_diricon = base / "svg-doctype-dir" / ".DirIcon"
+svg_doctype_diricon.parent.mkdir(parents=True, exist_ok=True)
+svg_doctype_diricon.write_text(
+    '<!DOCTYPE svg [ <!-- [note] --> <!ENTITY rb "]"> <!ENTITY gt \'>\'> ]><svg width="48" height="64"></svg>',
+    encoding="utf-8",
+)
+assert mod.image_dims(svg_doctype_diricon) == (48, 64, "svg"), mod.image_dims(svg_doctype_diricon)
+
+corrupt_diricon = base / "corrupt-dir" / ".DirIcon"
+corrupt_diricon.parent.mkdir(parents=True, exist_ok=True)
+corrupt_diricon.write_bytes(b"definitely not an image file payload")
+assert mod.image_dims(corrupt_diricon) == (0, 0, "unknown"), mod.image_dims(corrupt_diricon)
+
+corrupt_svg = base / "corrupt.svg"
+corrupt_svg.write_text("not really an svg <!-- unterminated", encoding="utf-8")
+assert mod.image_dims(corrupt_svg) == (0, 0, "unknown"), mod.image_dims(corrupt_svg)
+
+corrupt_png = base / "corrupt.png"
+corrupt_png.write_bytes(b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"NOPE" + struct.pack(">II", 64, 64) + b"\x00" * 16)
+assert mod.image_dims(corrupt_png) == (0, 0, "unknown"), mod.image_dims(corrupt_png)
+
+webp_vp8x = base / "sample-vp8x.webp"
+webp_vp8x.write_bytes(
+    b"RIFF" + struct.pack("<I", 22) + b"WEBP"
+    + b"VP8X" + struct.pack("<I", 10) + b"\x00\x00\x00\x00"
+    + (80 - 1).to_bytes(3, "little") + (60 - 1).to_bytes(3, "little")
+)
+assert mod.image_dims(webp_vp8x) == (80, 60, "webp"), mod.image_dims(webp_vp8x)
+
+webp_vp8l = base / "sample-vp8l.webp"
+vp8l_bits = (48 - 1) | ((32 - 1) << 14)
+vp8l_bytes = (
+    b"RIFF" + struct.pack("<I", 17) + b"WEBP"
+    + b"VP8L" + struct.pack("<I", 5) + b"\x2f" + struct.pack("<I", vp8l_bits)
+)
+assert len(vp8l_bytes) == 25, len(vp8l_bytes)
+webp_vp8l.write_bytes(vp8l_bytes)
+assert mod.image_dims(webp_vp8l) == (48, 32, "webp"), mod.image_dims(webp_vp8l)
+
+webp_vp8l_trunc = base / "sample-vp8l-trunc.webp"
+webp_vp8l_trunc.write_bytes(vp8l_bytes[:24])
+assert mod.image_dims(webp_vp8l_trunc) == (0, 0, "unknown"), mod.image_dims(webp_vp8l_trunc)
+
+jpeg_sof0 = base / "sample-sof0.jpg"
+jpeg_sof0.write_bytes(
+    b"\xff\xd8\xff\xc0\x00\x11\x08" + struct.pack(">HH", 72, 96)
+    + b"\x03\x01\x11\x00\x02\x11\x01\x03\x11\x01\xff\xd9"
+)
+assert mod.image_dims(jpeg_sof0) == (96, 72, "jpg"), mod.image_dims(jpeg_sof0)
+
+jpeg_corrupt = base / "corrupt-header.jpg"
+jpeg_corrupt.write_bytes(b"\xff\xd8\xffGARBAGE")
+assert mod.image_dims(jpeg_corrupt) == (0, 0, "unknown"), mod.image_dims(jpeg_corrupt)
+
+jpeg_app1_padded = base / "app1-padded.jpg"
+jpeg_app1_padded.write_bytes(
+    b"\xff\xd8"
+    + b"\xff\xe1" + struct.pack(">H", 65534) + (b"\x00" * 65532)
+    + b"\xff\xc0\x00\x11\x08" + struct.pack(">HH", 72, 96)
+    + b"\x03\x01\x11\x00\x02\x11\x01\x03\x11\x01\xff\xd9"
+)
+assert mod.image_dims(jpeg_app1_padded) == (128, 128, "jpg"), mod.image_dims(jpeg_app1_padded)
+
+# --- Case 7: Multi-frame .ico, corrupt ICO rejection & DIB-after-corrupt-frame conversion (R1-11, R1-07) ---
+png_16 = make_png(16, 16, b"\xff\x00\x00")
+png_256 = make_png(256, 256, b"\x00\x88\xff")
+multi_png_ico = make_ico([(16, 16, 32, png_16), (256, 256, 32, png_256)])
+ico_path = base / "multi.ico"
+ico_path.write_bytes(multi_png_ico)
+ico_diricon = base / "ico-dir" / ".DirIcon"
+ico_diricon.parent.mkdir(parents=True, exist_ok=True)
+ico_diricon.write_bytes(multi_png_ico)
+
+conv_out = base / "conv-out"
+assert mod.image_dims(ico_path) == (256, 256, "ico"), mod.image_dims(ico_path)
+assert mod.image_dims(ico_diricon) == (256, 256, "ico"), mod.image_dims(ico_diricon)
+out_ico = mod.convert_to_png_if_needed(ico_path, conv_out, "from-ico")
+assert out_ico is not None and mod.image_dims(out_ico) == (256, 256, "png") and out_ico.read_bytes() == png_256
+out_diricon = mod.convert_to_png_if_needed(ico_diricon, conv_out, "from-diricon")
+assert out_diricon is not None and mod.image_dims(out_diricon) == (256, 256, "png") and out_diricon.read_bytes() == png_256
+
+# Corrupt non-DIB/non-PNG ICO payload must be rejected
+bad_ico_payload = b"GARBAGE_NOT_DIB_OR_PNG" * 4
+bad_ico_path = base / "corrupt.ico"
+bad_ico_bytes = struct.pack("<HHH", 0, 1, 1) + struct.pack("<BBBBHHII", 64, 64, 0, 0, 1, 32, len(bad_ico_payload), 22) + bad_ico_payload
+bad_ico_path.write_bytes(bad_ico_bytes)
+assert mod._select_best_ico_frame(bad_ico_bytes) is None
+assert mod.image_dims(bad_ico_path) == (0, 0, "unknown")
+with scoped_tmpdir(scoped_tmp):
+    assert mod.convert_to_png_if_needed(bad_ico_path, conv_out, "from-corrupt") is None
+    assert_no_leftover_tmp(scoped_tmp)
+
+if shutil.which("magick") or shutil.which("convert"):
+    dib_16 = make_dib_32(16, 16, b"\x00\x00\xff\xff")
+    dib_64 = make_dib_32(64, 64, b"\xff\x88\x00\xff")
+    dib_ico_bytes = make_ico([(16, 16, 32, dib_16), (64, 64, 32, dib_64)])
+    bracket_dib = base / "bad[name]"
+    bracket_dib.write_bytes(dib_ico_bytes)
+    assert mod.image_dims(bracket_dib) == (64, 64, "ico"), mod.image_dims(bracket_dib)
+    with scoped_tmpdir(scoped_tmp):
+        out_dib = mod.convert_to_png_if_needed(bracket_dib, conv_out, "from-dib")
+        assert_no_leftover_tmp(scoped_tmp)
+    assert out_dib is not None and mod.image_dims(out_dib) == (64, 64, "png"), out_dib
+
+    # 2-entry ICO where entry 0 is corrupt/truncated and entry 1 is a valid 64x64 DIB (repackaged as 1-frame .ico)
+    corrupt_entry0 = struct.pack("<BBBBHHII", 32, 32, 0, 0, 1, 32, 8, 38)
+    valid_entry1 = struct.pack("<BBBBHHII", 64, 64, 0, 0, 1, 32, len(dib_64), 38)
+    corrupt_then_dib = struct.pack("<HHH", 0, 1, 2) + corrupt_entry0 + valid_entry1 + dib_64
+    best_dib = mod._select_best_ico_frame(corrupt_then_dib)
+    assert best_dib is not None and best_dib[0] == 1 and best_dib[1:4] == (64, 64, False), best_dib
+    assert struct.unpack("<HHH", best_dib[4][:6]) == (0, 1, 1)
+    corrupt_then_dib_path = base / "corrupt-then-dib.ico"
+    corrupt_then_dib_path.write_bytes(corrupt_then_dib)
+    with scoped_tmpdir(scoped_tmp):
+        out_cdib = mod.convert_to_png_if_needed(corrupt_then_dib_path, conv_out, "from-corrupt-dib")
+        assert_no_leftover_tmp(scoped_tmp)
+    assert out_cdib is not None and mod.image_dims(out_cdib) == (64, 64, "png"), out_cdib
+
+    # Non-truncated corrupt non-DIB/non-PNG entry 0 followed by valid 64x64 DIB (no scene-index drift)
+    garbage_frame = b"X" * 64
+    bad_full_entry0 = struct.pack("<BBBBHHII", 32, 32, 0, 0, 1, 32, len(garbage_frame), 38)
+    good_after_entry1 = struct.pack("<BBBBHHII", 64, 64, 0, 0, 1, 32, len(dib_64), 38 + len(garbage_frame))
+    garbage_then_dib = struct.pack("<HHH", 0, 1, 2) + bad_full_entry0 + good_after_entry1 + garbage_frame + dib_64
+    garbage_then_dib_path = base / "garbage-then-dib.ico"
+    garbage_then_dib_path.write_bytes(garbage_then_dib)
+    with scoped_tmpdir(scoped_tmp):
+        out_gdib = mod.convert_to_png_if_needed(garbage_then_dib_path, conv_out, "from-garbage-dib")
+        assert_no_leftover_tmp(scoped_tmp)
+    assert out_gdib is not None and mod.image_dims(out_gdib) == (64, 64, "png"), out_gdib
+else:
+    print("INFO: skipping DIB ICO ImageMagick conversion subtests (missing: magick/convert)")
+
+# --- Case 8: app.asar unpacked traversal & symlink escape guard (R1-08) ---
+asar_guard_dir = base / "asar-guard"
+(asar_guard_dir / "resources").mkdir(parents=True)
+outside_png = make_png(128, 128, b"\xff\x00\xaa")
+(asar_guard_dir / "outside.png").write_bytes(outside_png)
+unpacked_dir = asar_guard_dir / "resources" / "app.asar.unpacked"
+unpacked_dir.mkdir(parents=True)
+os.symlink(str(asar_guard_dir / "outside.png"), unpacked_dir / "escape.png")
+asar_trav_path = asar_guard_dir / "resources" / "app.asar"
+asar_trav_path.write_bytes(make_asar_raw_tree({
+    "../outside.png": {"size": len(outside_png), "unpacked": True},
+    "escape.png": {"size": len(outside_png), "unpacked": True},
+}))
+with scoped_tmpdir(scoped_tmp):
+    trav_cands, _trav_meta = mod.extract_from_asar(asar_trav_path, "trav-app", preview_cache_root / "asar-guard")
+    assert_no_leftover_tmp(scoped_tmp)
+assert not trav_cands, trav_cands
+
+# Also reject symlinked app.asar.unpacked directory itself
+asar_symdir = base / "asar-symdir"
+(asar_symdir / "resources").mkdir(parents=True)
+real_secret_dir = asar_symdir / "real-secret"
+real_secret_dir.mkdir(parents=True)
+(real_secret_dir / "icon.png").write_bytes(outside_png)
+os.symlink(str(real_secret_dir), asar_symdir / "resources" / "app.asar.unpacked")
+asar_symdir_path = asar_symdir / "resources" / "app.asar"
+asar_symdir_path.write_bytes(make_asar_raw_tree({"icon.png": {"size": len(outside_png), "unpacked": True}}))
+with scoped_tmpdir(scoped_tmp):
+    symdir_cands, _symdir_meta = mod.extract_from_asar(asar_symdir_path, "symdir-app", preview_cache_root / "asar-symdir")
+    assert_no_leftover_tmp(scoped_tmp)
+assert not symdir_cands, symdir_cands
+
+# --- Case 9: Preview cache orphan check (adj-*, asar-raw-*, asar-conv-*, tar-conv-*) & failure-path cleanup (R1-13) ---
+direct_cache = preview_cache_root / "orphan-check"
+direct_cache.mkdir(parents=True, exist_ok=True)
+adj_app_dir = base / "adj-app"
+adj_app_dir.mkdir(parents=True)
+adj_bin = adj_app_dir / "adjapp"
+adj_bin.write_bytes(b"\x7fELF" + b"\x00" * 32)
+(adj_app_dir / "adjapp.ico").write_bytes(multi_png_ico)
+asar_ico_path = base / "orphan-test.asar"
+asar_ico_path.write_bytes(make_asar({"icon.ico": multi_png_ico}))
+tar_ico_path = base / "orphan-test.tar.gz"
+with tarfile.open(tar_ico_path, "w:gz") as tf:
+    ti = tarfile.TarInfo("orphan-app/icon.ico")
+    ti.size = len(multi_png_ico)
+    tf.addfile(ti, io.BytesIO(multi_png_ico))
+with scoped_tmpdir(scoped_tmp):
+    adj_cands = mod.extract_adjacent_icons(adj_bin, "adjapp", direct_cache)
+    asar_cands, _ = mod.extract_from_asar(asar_ico_path, "orphan", direct_cache)
+    tar_ins = mod.inspect_archive(tar_ico_path, "Tar 压缩包 (.tar.gz)", direct_cache)
+    # Failure-path inspect (nonexistent/corrupt AppImage)
+    corrupt_ai = base / "broken.AppImage"
+    corrupt_ai.write_bytes(b"\x7fELF" + b"\x00" * 100)
+    mod.extract_from_appimage(corrupt_ai, direct_cache)
+    assert_no_leftover_tmp(scoped_tmp)
+assert adj_cands and asar_cands and tar_ins["ok"] is True
+assert_no_preview_orphans(preview_cache_root)
+
+# --- Case 10: cmd_install() .ico conversion, corrupt JPEG rejection & temp-dir/cache cleanup ---
+fake_bin = dl_dir / "IcoInstallApp-1.0-x86_64"
+fake_bin.write_bytes(b"\x7fELF" + b"\x00" * 64)
+inst = run_json(
+    "install",
+    "--source", str(fake_bin),
+    "--target-dir", str(target_dir),
+    "--name", "Ico Install App",
+    "--slug", "ico-install-app",
+    "--icon-path", str(ico_path),
+)
+assert inst["ok"] is True, inst
+icon_dst = fake_home / ".local" / "share" / "icons" / "hicolor" / "256x256" / "apps" / "clarity-app-ico-install-app.png"
+assert icon_dst.is_file() and mod.image_dims(icon_dst) == (256, 256, "png") and icon_dst.read_bytes() == png_256
+assert_no_leftover_tmp(scoped_tmp)
+assert_no_preview_orphans(preview_cache_root)
+
+fake_bad_jpg_bin = dl_dir / "BadJpgApp-1.0-x86_64"
+fake_bad_jpg_bin.write_bytes(b"\x7fELF" + b"\x00" * 64)
+inst_bad_jpg = run_json(
+    "install",
+    "--source", str(fake_bad_jpg_bin),
+    "--target-dir", str(target_dir),
+    "--name", "Bad Jpg App",
+    "--slug", "bad-jpg-app",
+    "--icon-path", str(jpeg_corrupt),
+)
+assert inst_bad_jpg["ok"] is True, inst_bad_jpg
+bad_jpg_icon_dst = fake_home / ".local" / "share" / "icons" / "hicolor" / "256x256" / "apps" / "clarity-app-bad-jpg-app.png"
+assert not bad_jpg_icon_dst.exists(), f"corrupt JPEG unexpectedly installed as {bad_jpg_icon_dst}"
+bad_jpg_desktop = fake_home / ".local" / "share" / "applications" / "clarity-app-bad-jpg-app.desktop"
+bad_jpg_meta = mod.parse_desktop_file(bad_jpg_desktop)
+assert bad_jpg_meta.get("X-Clarity-Installed-Icon", "") == "", bad_jpg_meta
+assert bad_jpg_meta.get("Icon", "") != str(jpeg_corrupt.resolve()), bad_jpg_meta
+assert_no_leftover_tmp(scoped_tmp)
+assert_no_preview_orphans(preview_cache_root)
+PYEOF
+then
+    pass "clarity-desktop-helper: AppImage ELF32/ELF64/boundary scans, .desktop variants, carving non-inversion, XML-comment/corrupt .DirIcon, WebP/JPEG dims, ISO/asar guards, .ico fixes, and temp/cache cleanup"
+else
+    fail "clarity-desktop-helper: AppImage ELF32/ELF64/boundary scans, .desktop variants, carving non-inversion, XML-comment/corrupt .DirIcon, WebP/JPEG dims, ISO/asar guards, .ico fixes, and temp/cache cleanup"
+fi
+
 echo
 if (( FAIL )); then
     echo "Some checks failed."

@@ -1,0 +1,1522 @@
+=== git status --short (excluding runs/) ===
+ M scripts/clarity-desktop-helper
+ M tests/check.sh
+?? docx/appimage-icon-extraction/
+
+=== git diff --stat ===
+ scripts/clarity-desktop-helper | 1069 +++++++++++++++++++++++++++++++++++-----
+ tests/check.sh                 |  312 ++++++++++++
+ 2 files changed, 1260 insertions(+), 121 deletions(-)
+
+=== cumulative diff ===
+diff --git a/scripts/clarity-desktop-helper b/scripts/clarity-desktop-helper
+index b0b6db9..50aa9ea 100644
+--- a/scripts/clarity-desktop-helper
++++ b/scripts/clarity-desktop-helper
+@@ -189,7 +189,13 @@ def score_icon(width: int, height: int, kind: str, source_bonus: int = 0) -> int
+     return score
+ 
+ 
+-def parse_png_at(buf: bytes, start: int) -> tuple[bytes, int, int] | None:
++def parse_png_at(
++    buf: bytes,
++    start: int,
++    min_dim: int = 24,
++    max_dim: int = 2048,
++    max_ratio: float | None = 1.5,
++) -> tuple[bytes, int, int] | None:
+     """Validate and slice a complete PNG image starting at `start`."""
+     n = len(buf)
+     if start + 33 > n or buf[start : start + 8] != PNG_SIG:
+@@ -198,11 +204,12 @@ def parse_png_at(buf: bytes, start: int) -> tuple[bytes, int, int] | None:
+     if ihdr_len != 13 or buf[start + 12 : start + 16] != b"IHDR":
+         return None
+     width, height = struct.unpack(">II", buf[start + 16 : start + 24])
+-    if width < 24 or height < 24 or width > 2048 or height > 2048:
+-        return None
+-    ratio = max(width, height) / max(1, min(width, height))
+-    if ratio > 1.5:
++    if width < min_dim or height < min_dim or width > max_dim or height > max_dim:
+         return None
++    if max_ratio is not None:
++        ratio = max(width, height) / max(1, min(width, height))
++        if ratio > max_ratio:
++            return None
+ 
+     pos = start + 8
+     max_end = min(n, start + 4 * 1024 * 1024)  # single icon <= 4 MiB
+@@ -407,50 +414,213 @@ def carve_icos(buf: bytes, out_dir: Path, limit: int = 4) -> list[dict[str, Any]
+     return found
+ 
+ 
++_ICON_EXTS = (".svg", ".png", ".ico", ".webp", ".jpg", ".jpeg")
++_SQUASHFS_MAX_SCAN = 16 * 1024 * 1024
++_SQUASHFS_CHUNK_SIZE = 1024 * 1024
++_SQUASHFS_LLS_RE = re.compile(
++    r"^([bcdlps\-][rwxstST\-]{9})\s+\S+\s+(\d+|\d+,\s*\d+)\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?\s+(.*)$"
++)
++_BSDTAR_LIST_RE = re.compile(
++    r"^([bcdlps\-][rwxstST\-]{9})\s+\d+\s+\S+\s+\S+\s+(\d+)\s+\S+\s+\d+\s+[\d:]+\s+(.*)$"
++)
++_SKIP_DIR_PARTS = {"node_modules", ".git", "locales"}
++
++
++def _select_best_ico_frame(data: bytes) -> tuple[int, int, int, bool, bytes] | None:
++    """Select the highest-quality frame from an ICO file.
++
++    Returns (frame_index, width, height, is_png, frame_bytes) or None.
++    When `is_png` is True, `frame_bytes` is the exact validated PNG stream up to IEND.
++    """
++    if len(data) < 22 or data[:4] != b"\x00\x00\x01\x00":
++        return None
++    count = struct.unpack("<H", data[4:6])[0]
++    if count < 1 or count > 64 or len(data) < 6 + count * 16:
++        return None
++    best_rank: tuple[int, int, int, int] | None = None
++    best: tuple[int, int, int, bool, bytes] | None = None
++    min_offset = 6 + count * 16
++    for i in range(count):
++        entry = data[6 + i * 16 : 6 + (i + 1) * 16]
++        bw, bh, _cc, _res, _planes, bpp, size, offset = struct.unpack("<BBBBHHII", entry)
++        if size < 16 or offset < min_offset or offset + size > len(data):
++            continue
++        w = 256 if bw == 0 else bw
++        h = 256 if bh == 0 else bh
++        frame = data[offset : offset + size]
++        is_png = False
++        payload = frame
++        if frame.startswith(PNG_SIG):
++            parsed = parse_png_at(frame, 0, min_dim=1, max_dim=2048, max_ratio=None)
++            if parsed is None:
++                continue
++            payload, w, h = parsed
++            is_png = True
++        rank = (min(w, h), max(w, h), bpp, len(payload))
++        if best_rank is None or rank > best_rank:
++            best_rank = rank
++            best = (i, w, h, is_png, payload)
++    return best
++
++
++def _parse_webp_dims(head: bytes) -> tuple[int, int] | None:
++    if len(head) < 30 or head[:4] != b"RIFF" or head[8:12] != b"WEBP":
++        return None
++    ctype = head[12:16]
++    if ctype == b"VP8X" and len(head) >= 30:
++        w = 1 + int.from_bytes(head[24:27], "little")
++        h = 1 + int.from_bytes(head[27:30], "little")
++        if w > 0 and h > 0:
++            return (w, h)
++    elif ctype == b"VP8L" and len(head) >= 25 and head[20] == 0x2F:
++        bits = struct.unpack("<I", head[21:25])[0]
++        w = (bits & 0x3FFF) + 1
++        h = ((bits >> 14) & 0x3FFF) + 1
++        if w > 0 and h > 0:
++            return (w, h)
++    elif ctype == b"VP8 " and len(head) >= 30 and head[23:26] == b"\x9d\x01\x2a":
++        w = struct.unpack("<H", head[26:28])[0] & 0x3FFF
++        h = struct.unpack("<H", head[28:30])[0] & 0x3FFF
++        if w > 0 and h > 0:
++            return (w, h)
++    return None
++
++
++def _parse_jpeg_dims(data: bytes) -> tuple[int, int] | None:
++    n = len(data)
++    if n < 4 or data[:3] != b"\xff\xd8\xff":
++        return None
++    pos = 2
++    while pos < n - 1:
++        if data[pos] != 0xFF:
++            pos += 1
++            continue
++        while pos < n and data[pos] == 0xFF:
++            pos += 1
++        if pos >= n:
++            break
++        marker = data[pos]
++        pos += 1
++        if marker in (0xD8, 0xD9, 0x01) or (0xD0 <= marker <= 0xD7):
++            continue
++        if marker == 0xDA:
++            break
++        if pos + 2 > n:
++            break
++        seg_len = struct.unpack(">H", data[pos : pos + 2])[0]
++        if seg_len < 2 or pos + seg_len > n:
++            break
++        if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
++            if seg_len >= 7:
++                h, w = struct.unpack(">HH", data[pos + 3 : pos + 7])
++                if w > 0 and h > 0:
++                    return (w, h)
++            break
++        pos += seg_len
++    return None
++
++
+ def image_dims(path: Path) -> tuple[int, int, str]:
+     ext = path.suffix.lower().lstrip(".")
+-    if ext == "svg":
+-        try:
+-            w, h = parse_svg_dims(path.read_text("utf-8", errors="ignore"))
+-            return (w, h, "svg")
+-        except OSError:
+-            return (128, 128, "svg")
+     try:
+-        head = path.read_bytes()[:64]
++        with path.open("rb") as f:
++            head = f.read(65536)
+     except OSError:
+         return (0, 0, ext or "png")
+     if head.startswith(PNG_SIG) and len(head) >= 24:
+         w, h = struct.unpack(">II", head[16:24])
+         return (w, h, "png")
+-    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+-        return (128, 128, "webp")
+-    if head[:3] == b"\xff\xd8\xff":
+-        return (128, 128, "jpg")
+     if head[:4] == b"\x00\x00\x01\x00":
++        try:
++            with path.open("rb") as f:
++                ico_data = f.read(8 * 1024 * 1024)
++            best = _select_best_ico_frame(ico_data)
++            if best is not None:
++                return (best[1], best[2], "ico")
++        except OSError:
++            pass
+         return (128, 128, "ico")
++    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
++        dims = _parse_webp_dims(head)
++        return (dims[0], dims[1], "webp") if dims else (128, 128, "webp")
++    if head[:3] == b"\xff\xd8\xff":
++        dims = _parse_jpeg_dims(head)
++        return (dims[0], dims[1], "jpg") if dims else (128, 128, "jpg")
++    trimmed = head.lstrip(b"\xef\xbb\xbf \t\r\n")
++    low = trimmed[:4096].lower()
++    is_svg = bool(re.match(rb"^<svg[\s>]", low)) or (
++        (low.startswith(b"<?xml") or low.startswith(b"<!doctype svg"))
++        and bool(re.search(rb"<svg[\s>]", low))
++    )
++    if is_svg:
++        try:
++            with path.open("rb") as f:
++                raw_svg = f.read(512 * 1024)
++            w, h = parse_svg_dims(raw_svg.decode("utf-8", errors="ignore"))
++            return (w, h, "svg")
++        except OSError:
++            return (128, 128, "svg")
++    if ext == "svg":
++        try:
++            with path.open("rb") as f:
++                raw_svg = f.read(512 * 1024)
++            w, h = parse_svg_dims(raw_svg.decode("utf-8", errors="ignore"))
++            return (w, h, "svg")
++        except OSError:
++            return (128, 128, "svg")
+     return (0, 0, ext or "png")
+ 
+ 
+ def convert_to_png_if_needed(src: Path, out_dir: Path, stem: str) -> Path | None:
+-    ext = src.suffix.lower()
+-    if ext in (".png", ".svg"):
++    if not src.is_file():
++        return None
++    _, _, kind = image_dims(src)
++    if kind in ("png", "svg"):
+         return src
++    if kind not in ("ico", "webp", "jpg"):
++        return None
++    out_dir.mkdir(parents=True, exist_ok=True)
++    dst = out_dir / f"{stem}.png"
++    frame_idx = 0
++    if kind == "ico":
++        try:
++            with src.open("rb") as f:
++                ico_data = f.read(8 * 1024 * 1024)
++        except OSError:
++            return None
++        best = _select_best_ico_frame(ico_data)
++        if best is not None:
++            best_idx, _w, _h, is_png, frame_bytes = best
++            if is_png and frame_bytes:
++                try:
++                    dst.write_bytes(frame_bytes)
++                    if dst.is_file() and dst.stat().st_size > 0:
++                        return dst
++                except OSError:
++                    return None
++            frame_idx = best_idx
+     magick = shutil.which("magick") or shutil.which("convert")
+     if not magick:
+         return None
+-    dst = out_dir / f"{stem}.png"
++    tmp_conv = Path(tempfile.mkdtemp(prefix="clarity-img-conv-"))
+     try:
++        clean_in = tmp_conv / f"input.{kind}"
++        clean_out = tmp_conv / "output.png"
++        shutil.copy2(src, clean_in)
+         proc = subprocess.run(
+-            [magick, f"{src}[0]", "-resize", "256x256>", str(dst)],
++            [magick, f"{clean_in}[{frame_idx}]", "-resize", "256x256>", str(clean_out)],
+             stdout=subprocess.DEVNULL,
+             stderr=subprocess.DEVNULL,
+             timeout=10,
+             check=False,
+         )
+-        if proc.returncode == 0 and dst.is_file() and dst.stat().st_size > 0:
++        if proc.returncode == 0 and clean_out.is_file() and clean_out.stat().st_size > 0:
++            shutil.copy2(clean_out, dst)
+             return dst
+     except (OSError, subprocess.SubprocessError):
+         return None
++    finally:
++        shutil.rmtree(tmp_conv, ignore_errors=True)
+     return None
+ 
+ 
+@@ -477,85 +647,735 @@ def parse_desktop_file(path: Path) -> dict[str, str]:
+     return meta
+ 
+ 
+-def extract_from_appimage(path: Path, out_dir: Path) -> tuple[list[dict[str, Any]], dict[str, str]]:
+-    candidates: list[dict[str, Any]] = []
+-    meta: dict[str, str] = {}
++def _elf_candidate_offsets(path: Path) -> list[int]:
++    """Return candidate end-of-ELF offsets for Type 2 AppImages."""
++    try:
++        file_size = path.stat().st_size
++        with path.open("rb") as f:
++            head = f.read(64)
++            if len(head) < 52 or head[:4] != b"\x7fELF":
++                return []
++            ei_class = head[4]
++            ei_data = head[5]
++            if ei_data == 1:
++                endian = "<"
++            elif ei_data == 2:
++                endian = ">"
++            else:
++                return []
++
++            if ei_class == 2:
++                if len(head) < 64:
++                    return []
++                e_phoff, e_shoff = struct.unpack(endian + "QQ", head[32:48])
++                e_phentsize, e_phnum, e_shentsize, e_shnum = struct.unpack(endian + "HHHH", head[54:62])
++            elif ei_class == 1:
++                e_phoff, e_shoff = struct.unpack(endian + "II", head[28:36])
++                e_phentsize, e_phnum, e_shentsize, e_shnum = struct.unpack(endian + "HHHH", head[42:50])
++            else:
++                return []
++
++            sh_end = 0
++            if e_shoff > 0 and e_shentsize > 0 and e_shnum > 0:
++                sh_end = e_shoff + e_shentsize * e_shnum
++
++            ph_end = 0
++            if e_phoff > 0 and e_phentsize > 0 and e_phnum > 0:
++                ph_count = min(e_phnum, 128)
++                for idx in range(ph_count):
++                    ph_pos = e_phoff + idx * e_phentsize
++                    if ph_pos + e_phentsize > file_size:
++                        break
++                    f.seek(ph_pos)
++                    ph = f.read(e_phentsize)
++                    if ei_class == 2 and len(ph) >= 40:
++                        p_offset = struct.unpack(endian + "Q", ph[8:16])[0]
++                        p_filesz = struct.unpack(endian + "Q", ph[32:40])[0]
++                    elif ei_class == 1 and len(ph) >= 20:
++                        p_offset = struct.unpack(endian + "I", ph[4:8])[0]
++                        p_filesz = struct.unpack(endian + "I", ph[16:20])[0]
++                    else:
++                        continue
++                    end = p_offset + p_filesz
++                    if end > ph_end:
++                        ph_end = end
++    except OSError:
++        return []
+ 
+-    tmp_dir = Path(tempfile.mkdtemp(prefix="clarity-appimage-"))
++    raw_candidates: list[int] = []
++    if sh_end > 0:
++        raw_candidates.append(sh_end)
++    if ph_end > 0:
++        raw_candidates.append(ph_end)
++    if sh_end > 0 and ph_end > 0:
++        raw_candidates.append(max(sh_end, ph_end))
++
++    seen: set[int] = set()
++    result: list[int] = []
++    for off in raw_candidates:
++        if 0 < off < file_size and off not in seen:
++            seen.add(off)
++            result.append(off)
++    return result
++
++
++def _is_valid_squashfs_superblock(sb: bytes, offset: int, file_size: int) -> bool:
++    """Validate a 96-byte SquashFS 4.0 superblock."""
++    if len(sb) < 96 or offset < 0 or offset >= file_size:
++        return False
++    magic = sb[0:4]
++    if magic == b"hsqs":
++        endian = "<"
++    elif magic == b"sqsh":
++        endian = ">"
++    else:
++        return False
++    inodes = struct.unpack(endian + "I", sb[4:8])[0]
++    if inodes == 0:
++        return False
++    block_size = struct.unpack(endian + "I", sb[12:16])[0]
++    if block_size < 4096 or block_size > 1048576 or (block_size & (block_size - 1)) != 0:
++        return False
++    compression = struct.unpack(endian + "H", sb[20:22])[0]
++    if compression not in (1, 2, 3, 4, 5, 6):
++        return False
++    block_log = struct.unpack(endian + "H", sb[22:24])[0]
++    if block_log > 31 or (1 << block_log) != block_size:
++        return False
++    no_ids = struct.unpack(endian + "H", sb[26:28])[0]
++    if no_ids == 0:
++        return False
++    s_major, s_minor = struct.unpack(endian + "HH", sb[28:32])
++    if s_major != 4 or s_minor != 0:
++        return False
++    bytes_used = struct.unpack(endian + "Q", sb[40:48])[0]
++    if bytes_used < 96 or bytes_used > file_size - offset:
++        return False
++    return True
++
++
++def _scan_squashfs_range(f: Any, start: int, end: int, file_size: int) -> int | None:
++    if start >= end:
++        return None
++    pos = start
++    while pos < end:
++        read_len = min(_SQUASHFS_CHUNK_SIZE + 96, end - pos)
++        f.seek(pos)
++        chunk = f.read(read_len)
++        if len(chunk) < 96:
++            break
++        search_limit = len(chunk) - 96
++        scan = 0
++        while scan <= search_limit:
++            idx_le = chunk.find(b"hsqs", scan)
++            idx_be = chunk.find(b"sqsh", scan)
++            if idx_le < 0 and idx_be < 0:
++                break
++            if idx_le >= 0 and (idx_be < 0 or idx_le < idx_be):
++                idx = idx_le
++            else:
++                idx = idx_be
++            if idx > search_limit:
++                break
++            cand_off = pos + idx
++            if _is_valid_squashfs_superblock(chunk[idx : idx + 96], cand_off, file_size):
++                return cand_off
++            scan = idx + 4
++        if pos + _SQUASHFS_CHUNK_SIZE >= end:
++            break
++        pos += _SQUASHFS_CHUNK_SIZE
++    return None
++
++
++def find_squashfs_offset(path: Path) -> int | None:
++    """Locate a validated SquashFS 4.0 superblock offset inside an AppImage."""
+     try:
+-        extracted_root: Path | None = None
+-        unsquashfs = shutil.which("unsquashfs")
+-        if unsquashfs:
+-            # Find SquashFS superblock offset inside ELF (Type 2 AppImage)
+-            offset = -1
++        file_size = path.stat().st_size
++        if file_size < 96:
++            return None
++        candidates = _elf_candidate_offsets(path)
++        with path.open("rb") as f:
++            for off in candidates:
++                if off + 96 > file_size:
++                    continue
++                f.seek(off)
++                sb = f.read(96)
++                if _is_valid_squashfs_superblock(sb, off, file_size):
++                    return off
++            scan_cap = min(file_size, _SQUASHFS_MAX_SCAN)
++            elf_start = max(candidates) if candidates else 0
++            if elf_start > 0 and elf_start < scan_cap:
++                hit = _scan_squashfs_range(f, elf_start, scan_cap, file_size)
++                if hit is not None:
++                    return hit
++            return _scan_squashfs_range(f, 0, scan_cap, file_size)
++    except OSError:
++        return None
++
++
++def _sanitize_appimage_rel_path(raw: str) -> str | None:
++    if not raw or any(c in raw for c in ("\0", "\r", "\n")):
++        return None
++    parts: list[str] = []
++    for seg in raw.lstrip("/").split("/"):
++        if seg in ("", "."):
++            continue
++        if seg == "..":
++            return None
++        parts.append(seg)
++    return "/".join(parts) if parts else None
++
++
++def _is_skipped_appimage_path(rel_path: str) -> bool:
++    low = rel_path.lower()
++    if low == "resources/runtime" or low.startswith("resources/runtime/"):
++        return True
++    parts = low.split("/")[:-1]
++    return any(p in _SKIP_DIR_PARTS for p in parts)
++
++
++def _parse_squashfs_lls(output: str) -> tuple[dict[str, int], dict[str, str]]:
++    """Parse `unsquashfs -d "" -lls` output into (regular_files, symlinks)."""
++    regular_files: dict[str, int] = {}
++    symlinks: dict[str, str] = {}
++    for line in output.splitlines():
++        m = _SQUASHFS_LLS_RE.match(line)
++        if not m:
++            continue
++        mode, size_str, remainder = m.group(1), m.group(2), m.group(3)
++        if any(c in remainder for c in ("\0", "\r", "\n")):
++            continue
++        ftype = mode[0]
++        if ftype == "l":
++            if " -> " not in remainder:
++                continue
++            raw_path, link_target = remainder.split(" -> ", 1)
++            rel = _sanitize_appimage_rel_path(raw_path)
++            if not rel or not link_target or any(c in link_target for c in ("\0", "\r", "\n")):
++                continue
++            symlinks[rel] = link_target
++        elif ftype == "-":
++            rel = _sanitize_appimage_rel_path(remainder)
++            if not rel:
++                continue
+             try:
+-                with path.open("rb") as f:
+-                    chunk = f.read(2 * 1024 * 1024)
+-                    offset = chunk.find(b"hsqs")
+-            except OSError:
+-                offset = -1
+-            if offset > 0:
+-                target = tmp_dir / "squashfs-root"
+-                for pattern in (".DirIcon", "*.desktop", "*.svg", "*.png"):
+-                    subprocess.run(
+-                        [unsquashfs, "-f", "-o", str(offset), "-d", str(target), str(path), pattern],
+-                        stdout=subprocess.DEVNULL,
+-                        stderr=subprocess.DEVNULL,
+-                        timeout=15,
+-                        check=False,
+-                    )
+-                if target.is_dir():
+-                    extracted_root = target
++                size = int(size_str.strip()) if "," not in size_str else 0
++            except ValueError:
++                size = 0
++            regular_files[rel] = size
++    return regular_files, symlinks
++
++
++def _resolve_appimage_target(
++    rel_path: str,
++    regular_files: dict[str, int],
++    symlinks: dict[str, str],
++    max_links: int = 40,
++) -> str | None:
++    """Resolve an AppDir path strictly in-memory against regular_files and symlinks."""
++    if not rel_path or any(c in rel_path for c in ("\0", "\r", "\n")):
++        return None
++    resolved: list[str] = []
++    queue = [p for p in rel_path.lstrip("/").split("/") if p]
++    expansions = 0
++    while queue:
++        part = queue.pop(0)
++        if part in ("", "."):
++            continue
++        if part == "..":
++            if not resolved:
++                return None
++            resolved.pop()
++            continue
++        cur = "/".join(resolved + [part])
++        if cur in symlinks:
++            expansions += 1
++            if expansions > max_links:
++                return None
++            target = symlinks[cur]
++            if not target or any(c in target for c in ("\0", "\r", "\n")):
++                return None
++            if target.startswith("/"):
++                resolved = []
++                target_parts = [p for p in target.lstrip("/").split("/") if p]
++            else:
++                target_parts = [p for p in target.split("/") if p]
++            queue = target_parts + queue
++        else:
++            resolved.append(part)
++    target_rel = "/".join(resolved)
++    if not target_rel or target_rel not in regular_files:
++        return None
++    return target_rel
++
++
++def _path_size_hint_bonus(rel_path: str) -> int:
++    low = rel_path.lower()
++    if "scalable" in low:
++        return 40
++    if "1024x1024" in low or "/1024/" in low:
++        return 35
++    if "512x512" in low or "/512/" in low:
++        return 30
++    if "256x256" in low or "/256/" in low:
++        return 25
++    if "128x128" in low or "/128/" in low:
++        return 20
++    if "96x96" in low or "64x64" in low:
++        return 10
++    if any(tok in low for tok in ("16x16", "24x24", "32x32", "22x22", "48x48")):
++        return -15
++    return 0
++
++
++def _collect_appimage_desktop_targets(
++    regular_files: dict[str, int],
++    symlinks: dict[str, str],
++) -> list[str]:
++    depth0: list[str] = []
++    apps_dir: list[str] = []
++    all_entries = sorted(set(regular_files.keys()) | set(symlinks.keys()))
++    for rel in all_entries:
++        if not rel.lower().endswith(".desktop"):
++            continue
++        is_root = "/" not in rel
++        is_apps = rel.startswith("usr/share/applications/") and "/" not in rel[len("usr/share/applications/") :]
++        if not (is_root or is_apps):
++            continue
++        target = _resolve_appimage_target(rel, regular_files, symlinks)
++        if not target:
++            continue
++        if regular_files.get(target, 0) > 256 * 1024:
++            continue
++        if is_root:
++            depth0.append(target)
++        else:
++            apps_dir.append(target)
++    seen: set[str] = set()
++    ordered: list[str] = []
++    for t in depth0 + apps_dir:
++        if t not in seen:
++            seen.add(t)
++            ordered.append(t)
++    return ordered[:6]
++
++
++def _collect_appimage_icon_targets(
++    regular_files: dict[str, int],
++    symlinks: dict[str, str],
++    meta: dict[str, str],
++    app_slug: str,
++) -> list[tuple[str, int, str]]:
++    """Return deduplicated top (regular_target_rel, bonus, label) tuples."""
++    desktop_icon = meta.get("Icon", "").strip()
++    desktop_icon_norm = desktop_icon.lstrip("/") if desktop_icon else ""
++    desktop_icon_low = desktop_icon_norm.lower()
++    desktop_icon_stem = Path(desktop_icon_norm).stem.lower() if desktop_icon_norm else ""
++    desktop_icon_has_slash = "/" in desktop_icon_norm
++
++    best_by_target: dict[str, tuple[int, str]] = {}
++
++    def _consider(entry_rel: str, bonus: int, label: str, allow_skip: bool = False) -> None:
++        if not allow_skip and _is_skipped_appimage_path(entry_rel):
++            return
++        target = _resolve_appimage_target(entry_rel, regular_files, symlinks)
++        if not target:
++            return
++        if not allow_skip and _is_skipped_appimage_path(target):
++            return
++        sz = regular_files.get(target, 0)
++        if sz < 32 or sz > 8 * 1024 * 1024:
++            return
++        prev = best_by_target.get(target)
++        if prev is None or bonus > prev[0]:
++            best_by_target[target] = (bonus, label)
++
++    # 1. .DirIcon (highest priority)
++    if ".DirIcon" in regular_files or ".DirIcon" in symlinks:
++        _consider(".DirIcon", 520, "AppImage 内置图标 (.DirIcon)", allow_skip=True)
++
++    all_entries = set(regular_files.keys()) | set(symlinks.keys())
++    for rel in sorted(all_entries):
++        if rel == ".DirIcon":
++            continue
++        low = rel.lower()
++        name = rel.rsplit("/", 1)[-1]
++        name_low = name.lower()
++        stem_low = Path(name).stem.lower()
++        ext_low = Path(name).suffix.lower()
++        is_root = "/" not in rel
++        in_xdg_icons = low.startswith("usr/share/icons/") or low.startswith("usr/share/pixmaps/")
++        if not (is_root or in_xdg_icons):
++            continue
++        if ext_low not in _ICON_EXTS:
++            continue
++
++        penalty = 0
++        if any(tok in low for tok in ("tray", "symbolic", "spinner", "loading", "splash")):
++            penalty = -300
++
++        # 2. .desktop Icon=<name> matches
++        matched_desktop = False
++        if desktop_icon_low:
++            if desktop_icon_has_slash and low == desktop_icon_low:
++                matched_desktop = True
++            elif not desktop_icon_has_slash and (name_low == desktop_icon_low or stem_low == desktop_icon_stem):
++                matched_desktop = True
++        if matched_desktop:
++            _consider(rel, 480 + _path_size_hint_bonus(rel) + penalty, "AppImage 内置图标")
++            continue
++
++        # 3. Root-level icons
++        if is_root:
++            _consider(rel, 420 + penalty, "AppImage 内置图标")
++            continue
++
++        # 4. usr/share/icons/** and usr/share/pixmaps/**
++        stem_bonus = 25 if (app_slug and app_slug in stem_low) else 0
++        _consider(rel, 360 + _path_size_hint_bonus(rel) + stem_bonus + penalty, "AppImage 内置图标")
++
++    ranked = sorted(
++        ((target, bonus, label) for target, (bonus, label) in best_by_target.items()),
++        key=lambda item: (item[1], regular_files.get(item[0], 0)),
++        reverse=True,
++    )
++    return ranked[:16]
++
++
++def _run_unsquashfs_extract(
++    unsquashfs: str,
++    offset: int,
++    archive_path: Path,
++    target_dir: Path,
++    rel_paths: list[str],
++    tmp_dir: Path,
++    tag: str,
++) -> bool:
++    clean_paths = [p for p in rel_paths if _sanitize_appimage_rel_path(p) == p]
++    if not clean_paths:
++        return False
++    target_dir.mkdir(parents=True, exist_ok=True)
++    ef_file = tmp_dir / f"ef-{tag}.txt"
++    ef_file.write_text("\n".join(clean_paths) + "\n", encoding="utf-8")
++    try:
++        proc = subprocess.run(
++            [
++                unsquashfs,
++                "-o", str(offset),
++                "-f", "-q", "-n", "-no-xattrs", "-no-wildcards",
++                "-d", str(target_dir),
++                "-ef", str(ef_file),
++                str(archive_path),
++            ],
++            stdout=subprocess.DEVNULL,
++            stderr=subprocess.DEVNULL,
++            timeout=20,
++            check=False,
++        )
++        return proc.returncode == 0
++    except (OSError, subprocess.SubprocessError):
++        return False
++
++
++def _is_type1_iso_appimage(path: Path) -> bool:
++    try:
++        with path.open("rb") as f:
++            head = f.read(16)
++            if len(head) >= 11 and head[:4] == b"\x7fELF" and head[8:11] == b"AI\x01":
++                return True
++            for off in (0x8001, 0x8801, 0x9001):
++                f.seek(off)
++                if f.read(5) == b"CD001":
++                    return True
++    except OSError:
++        pass
++    return False
++
++
++def _parse_bsdtar_listing(output: str) -> tuple[dict[str, int], dict[str, str]]:
++    regular_files: dict[str, int] = {}
++    symlinks: dict[str, str] = {}
++    for line in output.splitlines():
++        m = _BSDTAR_LIST_RE.match(line)
++        if not m:
++            continue
++        mode, size_str, remainder = m.group(1), m.group(2), m.group(3)
++        if any(c in remainder for c in ("\0", "\r", "\n")):
++            continue
++        ftype = mode[0]
++        if ftype == "l":
++            if " -> " not in remainder:
++                continue
++            raw_path, link_target = remainder.split(" -> ", 1)
++            rel = _sanitize_appimage_rel_path(raw_path)
++            if not rel or not link_target or any(c in link_target for c in ("\0", "\r", "\n")):
++                continue
++            symlinks[rel] = link_target
++        elif ftype == "-":
++            rel = _sanitize_appimage_rel_path(remainder)
++            if not rel:
++                continue
++            try:
++                size = int(size_str)
++            except ValueError:
++                size = 0
++            regular_files[rel] = size
++    return regular_files, symlinks
++
+ 
+-        if extracted_root is not None:
+-            for dfile in sorted(extracted_root.glob("*.desktop")):
+-                meta = parse_desktop_file(dfile)
+-                if meta.get("Name"):
++def _parse_7z_slt_listing(output: str) -> tuple[dict[str, int], dict[str, str]]:
++    regular_files: dict[str, int] = {}
++    symlinks: dict[str, str] = {}
++    blocks = re.split(r"\r?\n\r?\n", output)
++    for block in blocks:
++        fields: dict[str, str] = {}
++        for line in block.splitlines():
++            if " = " in line:
++                k, v = line.split(" = ", 1)
++                fields[k.strip()] = v.strip()
++        raw_path = fields.get("Path", "")
++        if not raw_path or "Folder" not in fields:
++            continue
++        if fields.get("Folder") == "+":
++            continue
++        rel = _sanitize_appimage_rel_path(raw_path.replace("\\", "/"))
++        if not rel:
++            continue
++        sym_target = fields.get("Symbolic Link", "")
++        if sym_target:
++            if not any(c in sym_target for c in ("\0", "\r", "\n")):
++                symlinks[rel] = sym_target
++            continue
++        try:
++            size = int(fields.get("Size") or "0")
++        except ValueError:
++            size = 0
++        regular_files[rel] = size
++    return regular_files, symlinks
++
++
++def _safe_extracted_file(extracted_root: Path, rel_path: str) -> Path | None:
++    if _sanitize_appimage_rel_path(rel_path) != rel_path:
++        return None
++    cand = extracted_root / rel_path
++    if cand.is_symlink() or not cand.is_file():
++        return None
++    try:
++        cand.resolve().relative_to(extracted_root.resolve())
++    except ValueError:
++        return None
++    return cand
++
++
++def _emit_appimage_icons(
++    extracted_root: Path,
++    icon_targets: list[tuple[str, int, str]],
++    out_dir: Path,
++    tmp_dir: Path,
++) -> list[dict[str, Any]]:
++    candidates: list[dict[str, Any]] = []
++    seen: set[str] = set()
++    for target_rel, bonus, label in icon_targets:
++        p = _safe_extracted_file(extracted_root, target_rel)
++        if p is None:
++            continue
++        try:
++            raw = p.read_bytes()
++        except OSError:
++            continue
++        if len(raw) < 32 or len(raw) > 8 * 1024 * 1024:
++            continue
++        digest = hashlib.sha256(raw).hexdigest()[:12]
++        if digest in seen:
++            continue
++        seen.add(digest)
++        _, _, raw_kind = image_dims(p)
++        actual = convert_to_png_if_needed(p, tmp_dir, f"appimage-conv-{len(candidates)}-{digest}") if raw_kind in ("ico", "webp", "jpg") else p
++        if actual is None:
++            continue
++        w, h, kind = image_dims(actual)
++        if kind not in ("svg", "png"):
++            continue
++        try:
++            out_raw = actual.read_bytes()
++        except OSError:
++            continue
++        if len(out_raw) < 32:
++            continue
++        dst = out_dir / f"appimage-{len(candidates)}-{digest}.{kind}"
++        dst.write_bytes(out_raw)
++        candidates.append({
++            "path": str(dst),
++            "kind": kind,
++            "width": w,
++            "height": h,
++            "source": "appimage",
++            "label": label if kind == "svg" else f"{label} ({w}×{h})",
++            "score": score_icon(w, h, kind, source_bonus=bonus),
++        })
++    return candidates
++
++
++def _extract_appimage_iso(
++    path: Path,
++    out_dir: Path,
++    tmp_dir: Path,
++) -> tuple[list[dict[str, Any]], dict[str, str]]:
++    candidates: list[dict[str, Any]] = []
++    meta: dict[str, str] = {}
++    extracted_root = tmp_dir / "iso-root"
++
++    bsdtar = shutil.which("bsdtar")
++    sevenz = shutil.which("7z")
++    tool = ""
++    regular_files: dict[str, int] = {}
++    symlinks: dict[str, str] = {}
++
++    if bsdtar:
++        proc = subprocess.run(
++            [bsdtar, "-tvf", str(path)],
++            capture_output=True,
++            text=True,
++            errors="replace",
++            timeout=15,
++            check=False,
++        )
++        if proc.returncode == 0 and proc.stdout:
++            regular_files, symlinks = _parse_bsdtar_listing(proc.stdout)
++            if regular_files:
++                tool = "bsdtar"
++    if not tool and sevenz:
++        proc = subprocess.run(
++            [sevenz, "l", "-slt", str(path)],
++            capture_output=True,
++            text=True,
++            errors="replace",
++            timeout=15,
++            check=False,
++        )
++        if proc.returncode == 0 and proc.stdout:
++            regular_files, symlinks = _parse_7z_slt_listing(proc.stdout)
++            if regular_files:
++                tool = "7z"
++    if not tool:
++        return candidates, meta
++
++    def _extract_iso_paths(rel_paths: list[str]) -> None:
++        clean = [p for p in rel_paths if _sanitize_appimage_rel_path(p) == p]
++        if not clean:
++            return
++        extracted_root.mkdir(parents=True, exist_ok=True)
++        if tool == "bsdtar" and bsdtar:
++            subprocess.run(
++                [bsdtar, "-xf", str(path), "-C", str(extracted_root), "--no-same-owner", "--no-same-permissions", "--", *clean],
++                stdout=subprocess.DEVNULL,
++                stderr=subprocess.DEVNULL,
++                timeout=20,
++                check=False,
++            )
++        elif tool == "7z" and sevenz:
++            lf = tmp_dir / "7z-list.txt"
++            lf.write_text("\n".join(clean) + "\n", encoding="utf-8")
++            subprocess.run(
++                [sevenz, "x", "-y", f"-o{extracted_root}", str(path), f"@{lf}"],
++                stdout=subprocess.DEVNULL,
++                stderr=subprocess.DEVNULL,
++                timeout=20,
++                check=False,
++            )
++
++    desktop_targets = _collect_appimage_desktop_targets(regular_files, symlinks)
++    if desktop_targets:
++        _extract_iso_paths(desktop_targets)
++        for rel in desktop_targets:
++            dp = _safe_extracted_file(extracted_root, rel)
++            if dp is not None:
++                parsed = parse_desktop_file(dp)
++                if parsed.get("Name"):
++                    meta = parsed
+                     break
+ 
+-            icon_files: list[tuple[Path, int, str]] = []
+-            dir_icon = extracted_root / ".DirIcon"
+-            if dir_icon.exists():
+-                real_icon = dir_icon.resolve() if dir_icon.is_symlink() else dir_icon
+-                # Stay inside extracted_root to prevent symlink escape
+-                try:
+-                    real_icon.relative_to(extracted_root.resolve())
+-                    if real_icon.is_file():
+-                        icon_files.append((real_icon, 500, "AppImage 内置图标 (.DirIcon)"))
+-                except ValueError:
+-                    pass
++    app_slug = sanitize_slug(meta.get("StartupWMClass") or path.name)
++    icon_targets = _collect_appimage_icon_targets(regular_files, symlinks, meta, app_slug)
++    if icon_targets:
++        _extract_iso_paths([t for t, _b, _l in icon_targets])
++        candidates = _emit_appimage_icons(extracted_root, icon_targets, out_dir, tmp_dir)
+ 
+-            for ext in ("*.svg", "*.png"):
+-                for p in extracted_root.rglob(ext):
+-                    if p.is_file():
+-                        icon_files.append((p, 420, "AppImage 内置图标"))
++    return candidates, meta
+ 
+-            seen: set[str] = set()
+-            for p, bonus, label in icon_files[:12]:
+-                try:
+-                    raw = p.read_bytes()
+-                except OSError:
+-                    continue
+-                if len(raw) < 32:
+-                    continue
+-                digest = hashlib.sha256(raw).hexdigest()[:12]
+-                if digest in seen:
+-                    continue
+-                seen.add(digest)
+-                w, h, kind = image_dims(p)
+-                if kind not in ("svg", "png"):
+-                    continue
+-                dst = out_dir / f"appimage-{len(candidates)}-{digest}.{kind}"
+-                dst.write_bytes(raw)
+-                candidates.append({
+-                    "path": str(dst),
+-                    "kind": kind,
+-                    "width": w,
+-                    "height": h,
+-                    "source": "appimage",
+-                    "label": label if kind == "svg" else f"{label} ({w}×{h})",
+-                    "score": score_icon(w, h, kind, source_bonus=bonus),
+-                })
++
++def extract_from_appimage(path: Path, out_dir: Path) -> tuple[list[dict[str, Any]], dict[str, str]]:
++    candidates: list[dict[str, Any]] = []
++    meta: dict[str, str] = {}
++
++    tmp_dir = Path(tempfile.mkdtemp(prefix="clarity-appimage-"))
++    try:
++        offset = find_squashfs_offset(path)
++        unsquashfs = shutil.which("unsquashfs")
++        if offset is not None and unsquashfs:
++            list_proc = subprocess.run(
++                [unsquashfs, "-o", str(offset), "-d", "", "-lls", str(path)],
++                capture_output=True,
++                text=True,
++                errors="replace",
++                timeout=15,
++                check=False,
++            )
++            if list_proc.returncode == 0 and list_proc.stdout:
++                regular_files, symlinks = _parse_squashfs_lls(list_proc.stdout)
++                extracted_root = tmp_dir / "squashfs-root"
++
++                # Pass 1: extract .desktop files to guide icon selection & populate metadata
++                desktop_targets = _collect_appimage_desktop_targets(regular_files, symlinks)
++                if desktop_targets:
++                    _run_unsquashfs_extract(
++                        unsquashfs, offset, path, extracted_root, desktop_targets, tmp_dir, "desktop"
++                    )
++                    for rel in desktop_targets:
++                        dp = _safe_extracted_file(extracted_root, rel)
++                        if dp is not None:
++                            parsed = parse_desktop_file(dp)
++                            if parsed.get("Name"):
++                                meta = parsed
++                                break
++
++                # Pass 2: rank & extract deduplicated regular icon targets
++                app_slug = sanitize_slug(meta.get("StartupWMClass") or path.name)
++                icon_targets = _collect_appimage_icon_targets(regular_files, symlinks, meta, app_slug)
++                if icon_targets:
++                    _run_unsquashfs_extract(
++                        unsquashfs,
++                        offset,
++                        path,
++                        extracted_root,
++                        [t for t, _b, _l in icon_targets],
++                        tmp_dir,
++                        "icons",
++                    )
++                    candidates = _emit_appimage_icons(extracted_root, icon_targets, out_dir, tmp_dir)
++
++                # Fallback: extract resources/app.asar (<= 120 MiB) only if zero icons were found
++                if not candidates and "resources/app.asar" in regular_files:
++                    asar_sz = regular_files["resources/app.asar"]
++                    if 0 < asar_sz <= 120 * 1024 * 1024:
++                        asar_root = tmp_dir / "asar-extract"
++                        _run_unsquashfs_extract(
++                            unsquashfs,
++                            offset,
++                            path,
++                            asar_root,
++                            ["resources/app.asar"],
++                            tmp_dir,
++                            "asar",
++                        )
++                        asar_path = _safe_extracted_file(asar_root, "resources/app.asar")
++                        if asar_path is not None:
++                            acands, ameta = extract_from_asar(asar_path, app_slug, out_dir)
++                            candidates.extend(acands)
++                            for k, v in ameta.items():
++                                meta.setdefault(k, v)
++        elif offset is None and _is_type1_iso_appimage(path):
++            candidates, meta = _extract_appimage_iso(path, out_dir, tmp_dir)
+     except (OSError, subprocess.SubprocessError):
+         pass
+     finally:
+@@ -591,7 +1411,7 @@ def extract_adjacent_icons(binary_path: Path, slug: str, out_dir: Path) -> list[
+             if not p.is_file():
+                 continue
+             ext = p.suffix.lower()
+-            if ext not in (".svg", ".png", ".ico", ".webp") and p.name != ".DirIcon":
++            if ext not in _ICON_EXTS and p.name != ".DirIcon":
+                 continue
+             count += 1
+             try:
+@@ -604,7 +1424,8 @@ def extract_adjacent_icons(binary_path: Path, slug: str, out_dir: Path) -> list[
+             if digest in seen:
+                 continue
+             seen.add(digest)
+-            actual = convert_to_png_if_needed(p, out_dir, f"adj-{len(candidates)}-{digest}") if ext in (".ico", ".webp") else p
++            _, _, raw_kind = image_dims(p)
++            actual = convert_to_png_if_needed(p, out_dir, f"adj-{len(candidates)}-{digest}") if raw_kind not in ("svg", "png") else p
+             if actual is None:
+                 continue
+             w, h, kind = image_dims(actual)
+@@ -752,7 +1573,7 @@ def extract_from_asar(asar_path: Path, slug: str, out_dir: Path) -> tuple[list[d
+                         _walk(info, rel, depth + 1)
+                         continue
+                     ext = Path(fname).suffix.lower()
+-                    if ext not in (".png", ".svg", ".ico", ".webp"):
++                    if ext not in _ICON_EXTS:
+                         continue
+                     size = int(info.get("size") or 0)
+                     if size < 64 or size > 4 * 1024 * 1024:
+@@ -787,7 +1608,8 @@ def extract_from_asar(asar_path: Path, slug: str, out_dir: Path) -> tuple[list[d
+                 ext = Path(rel).suffix.lower()
+                 raw_path = out_dir / f"asar-raw-{len(candidates)}-{digest}{ext}"
+                 raw_path.write_bytes(raw)
+-                actual = convert_to_png_if_needed(raw_path, out_dir, f"asar-conv-{len(candidates)}-{digest}") if ext in (".ico", ".webp") else raw_path
++                _, _, raw_kind = image_dims(raw_path)
++                actual = convert_to_png_if_needed(raw_path, out_dir, f"asar-conv-{len(candidates)}-{digest}") if raw_kind not in ("svg", "png") else raw_path
+                 if actual is None:
+                     continue
+                 w, h, kind = image_dims(actual)
+@@ -1185,7 +2007,7 @@ def inspect_archive(path: Path, kind_label: str, out_dir: Path) -> dict[str, Any
+             asar_members.append(m["name"])
+         elif low == "package.json" and depth <= 2 and m["size"] <= 512 * 1024:
+             pkg_members.append(m["name"])
+-        elif (Path(fname).suffix.lower() in (".svg", ".png", ".ico", ".webp") or fname == ".DirIcon") and m["size"] <= 4 * 1024 * 1024 and depth <= 6:
++        elif (Path(fname).suffix.lower() in _ICON_EXTS or fname == ".DirIcon") and m["size"] <= 4 * 1024 * 1024 and depth <= 6:
+             sc = 260
+             if depth <= 1:
+                 sc += 120
+@@ -1255,8 +2077,8 @@ def inspect_archive(path: Path, kind_label: str, out_dir: Path) -> dict[str, Any
+             if digest in seen_dig:
+                 continue
+             seen_dig.add(digest)
+-            ext = ip.suffix.lower()
+-            actual = convert_to_png_if_needed(ip, out_dir, f"tar-conv-{len(candidates)}-{digest}") if ext in (".ico", ".webp") else ip
++            _, _, raw_kind = image_dims(ip)
++            actual = convert_to_png_if_needed(ip, out_dir, f"tar-conv-{len(candidates)}-{digest}") if raw_kind not in ("svg", "png") else ip
+             if actual is None:
+                 continue
+             w, h, kind = image_dims(actual)
+@@ -2134,29 +2956,34 @@ def cmd_install(args: argparse.Namespace) -> None:
+             chosen_icon = Path(inspected["selectedIcon"])
+ 
+     if chosen_icon is not None and chosen_icon.is_file():
+-        ext = chosen_icon.suffix.lower()
++        _, _, icon_kind = image_dims(chosen_icon)
+         actual = chosen_icon
+-        if ext not in (".svg", ".png"):
+-            tmp_dir = Path(tempfile.mkdtemp(prefix="clarity-icon-conv-"))
+-            converted = convert_to_png_if_needed(chosen_icon, tmp_dir, desktop_id)
+-            if converted is not None:
+-                actual = converted
+-                ext = ".png"
+-        if ext == ".svg":
+-            icon_dir = ICONS_HICOLOR / "scalable" / "apps"
+-            icon_dir.mkdir(parents=True, exist_ok=True)
+-            icon_dst = icon_dir / f"{desktop_id}.svg"
+-            shutil.copy2(actual, icon_dst)
+-            icon_dst_str = str(icon_dst)
+-        elif ext == ".png":
+-            icon_dir = ICONS_HICOLOR / "256x256" / "apps"
+-            icon_dir.mkdir(parents=True, exist_ok=True)
+-            icon_dst = icon_dir / f"{desktop_id}.png"
+-            shutil.copy2(actual, icon_dst)
+-            icon_dst_str = str(icon_dst)
+-        else:
+-            icon_dst_str = str(chosen_icon)
+-            icon_name = str(chosen_icon)
++        tmp_dir: Path | None = None
++        try:
++            if icon_kind not in ("svg", "png"):
++                tmp_dir = Path(tempfile.mkdtemp(prefix="clarity-icon-conv-"))
++                converted = convert_to_png_if_needed(chosen_icon, tmp_dir, desktop_id)
++                if converted is not None:
++                    actual = converted
++                    icon_kind = "png"
++            if icon_kind == "svg":
++                icon_dir = ICONS_HICOLOR / "scalable" / "apps"
++                icon_dir.mkdir(parents=True, exist_ok=True)
++                icon_dst = icon_dir / f"{desktop_id}.svg"
++                shutil.copy2(actual, icon_dst)
++                icon_dst_str = str(icon_dst)
++            elif icon_kind == "png":
++                icon_dir = ICONS_HICOLOR / "256x256" / "apps"
++                icon_dir.mkdir(parents=True, exist_ok=True)
++                icon_dst = icon_dir / f"{desktop_id}.png"
++                shutil.copy2(actual, icon_dst)
++                icon_dst_str = str(icon_dst)
++            else:
++                icon_dst_str = str(chosen_icon)
++                icon_name = str(chosen_icon)
++        finally:
++            if tmp_dir is not None:
++                shutil.rmtree(tmp_dir, ignore_errors=True)
+ 
+     # 3. Write FreeDesktop .desktop entry
+     APPS_DIR.mkdir(parents=True, exist_ok=True)
+diff --git a/tests/check.sh b/tests/check.sh
+index ea7e710..6e8bc40 100755
+--- a/tests/check.sh
++++ b/tests/check.sh
+@@ -2191,6 +2191,318 @@ else
+     fail "install.sh deploy_updater: installs updater + systemd units cleanly and respects DRY_RUN=true"
+ fi
+ 
++# 6za. clarity-desktop-helper: AppImage ELF decoy-hsqs/superblock validation, symlinked .DirIcon, app.asar fallback, symlink guards, extensionless .DirIcon/multi-frame .ico, and install temp-dir cleanup
++if PYTHONDONTWRITEBYTECODE=1 python3 - "$ROOT/scripts/clarity-desktop-helper" "$UT_DIR/appimage-ico-ut" <<'PYEOF'
++import importlib.machinery, importlib.util, json, os, shutil, struct, subprocess, sys, zlib
++from pathlib import Path
++
++sys.dont_write_bytecode = True
++helper, base = Path(sys.argv[1]), Path(sys.argv[2])
++fake_home = base / "home"
++dl_dir = fake_home / "Downloads"
++target_dir = fake_home / "Applications"
++scoped_tmp = base / "tmp"
++dl_dir.mkdir(parents=True, exist_ok=True)
++target_dir.mkdir(parents=True, exist_ok=True)
++scoped_tmp.mkdir(parents=True, exist_ok=True)
++
++loader = importlib.machinery.SourceFileLoader("clarity_desktop_helper_ai_ut", str(helper))
++spec = importlib.util.spec_from_loader(loader.name, loader)
++mod = importlib.util.module_from_spec(spec)
++loader.exec_module(mod)
++
++env = {
++    **os.environ,
++    "HOME": str(fake_home),
++    "XDG_DATA_HOME": str(fake_home / ".local" / "share"),
++    "XDG_CACHE_HOME": str(fake_home / ".cache"),
++    "TMPDIR": str(scoped_tmp),
++    "PYTHONDONTWRITEBYTECODE": "1",
++}
++
++def make_png(w: int, h: int, rgb: bytes) -> bytes:
++    def chunk(ctype: bytes, data: bytes) -> bytes:
++        return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", zlib.crc32(ctype + data) & 0xFFFFFFFF)
++    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
++    raw = b"".join(b"\x00" + rgb * w for _ in range(h))
++    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
++
++def make_asar(files_dict: dict[str, bytes]) -> bytes:
++    payload = bytearray()
++    tree: dict[str, dict] = {}
++    for fname, data in files_dict.items():
++        tree[fname] = {"size": len(data), "offset": str(len(payload))}
++        payload.extend(data)
++    hdr_json = json.dumps({"files": tree}).encode("utf-8")
++    pad = (4 - (len(hdr_json) % 4)) % 4
++    hdr_padded = hdr_json + b"\x00" * pad
++    string_pickle = struct.pack("<I", len(hdr_json)) + hdr_padded
++    outer_pickle = struct.pack("<I", len(string_pickle)) + string_pickle
++    return struct.pack("<II", 4, len(outer_pickle)) + outer_pickle + bytes(payload)
++
++def make_elf64_stub(stub_size: int = 4096, decoy_offset: int | None = None, decoy_bytes: bytes = b"") -> bytes:
++    assert stub_size >= 64 + 56 + 64
++    e_phentsize = 56
++    e_shentsize = 64
++    e_phoff = 64
++    e_shoff = stub_size - e_shentsize
++    ehdr = bytearray(64)
++    ehdr[0:4] = b"\x7fELF"
++    ehdr[4] = 2  # ELFCLASS64
++    ehdr[5] = 1  # ELFDATA2LSB
++    ehdr[6] = 1  # EV_CURRENT
++    ehdr[8:11] = b"AI\x02"
++    struct.pack_into("<H", ehdr, 16, 2)        # ET_EXEC
++    struct.pack_into("<H", ehdr, 18, 62)       # EM_X86_64
++    struct.pack_into("<I", ehdr, 20, 1)        # EV_CURRENT
++    struct.pack_into("<Q", ehdr, 32, e_phoff)
++    struct.pack_into("<Q", ehdr, 40, e_shoff)
++    struct.pack_into("<H", ehdr, 52, 64)       # e_ehsize
++    struct.pack_into("<H", ehdr, 54, e_phentsize)
++    struct.pack_into("<H", ehdr, 56, 1)        # e_phnum
++    struct.pack_into("<H", ehdr, 58, e_shentsize)
++    struct.pack_into("<H", ehdr, 60, 1)        # e_shnum
++    buf = bytearray(stub_size)
++    buf[0:64] = ehdr
++    struct.pack_into("<I", buf, e_phoff + 0, 1)        # PT_LOAD
++    struct.pack_into("<I", buf, e_phoff + 4, 5)        # PF_R | PF_X
++    struct.pack_into("<Q", buf, e_phoff + 8, 0)        # p_offset
++    struct.pack_into("<Q", buf, e_phoff + 32, e_shoff) # p_filesz
++    if decoy_offset is not None and decoy_bytes:
++        buf[decoy_offset : decoy_offset + len(decoy_bytes)] = decoy_bytes
++    return bytes(buf)
++
++def make_sqfs_sb(
++    magic: bytes = b"hsqs",
++    inodes: int = 2,
++    block_size: int = 131072,
++    block_log: int | None = None,
++    comp: int = 1,
++    no_ids: int = 1,
++    major: int = 4,
++    minor: int = 0,
++    bytes_used: int = 256,
++) -> bytes:
++    endian = "<" if magic == b"hsqs" else ">"
++    sb = bytearray(96)
++    sb[0:4] = magic
++    struct.pack_into(endian + "I", sb, 4, inodes)
++    struct.pack_into(endian + "I", sb, 12, block_size)
++    struct.pack_into(endian + "H", sb, 20, comp)
++    struct.pack_into(endian + "H", sb, 22, (block_size.bit_length() - 1) if block_log is None else block_log)
++    struct.pack_into(endian + "H", sb, 26, no_ids)
++    struct.pack_into(endian + "HH", sb, 28, major, minor)
++    struct.pack_into(endian + "Q", sb, 40, bytes_used)
++    return bytes(sb)
++
++def make_dib_32(w: int, h: int, bgra: bytes) -> bytes:
++    hdr = struct.pack("<IIIHHIIIIII", 40, w, h * 2, 1, 32, 0, w * h * 4, 0, 0, 0, 0)
++    xor_mask = bgra * (w * h)
++    and_row = ((w + 31) // 32) * 4
++    return hdr + xor_mask + (b"\x00" * (and_row * h))
++
++def make_ico(frames: list[tuple[int, int, int, bytes]]) -> bytes:
++    count = len(frames)
++    header = struct.pack("<HHH", 0, 1, count)
++    offset = 6 + count * 16
++    entries = bytearray()
++    payload = bytearray()
++    for w, h, bpp, data in frames:
++        bw = 0 if w >= 256 else w
++        bh = 0 if h >= 256 else h
++        entries.extend(struct.pack("<BBBBHHII", bw, bh, 0, 0, 1, bpp, len(data), offset))
++        payload.extend(data)
++        offset += len(data)
++    return header + bytes(entries) + bytes(payload)
++
++def run_json(*args: str) -> dict:
++    p = subprocess.run([sys.executable, str(helper), *args], env=env, capture_output=True, text=True, check=True)
++    return json.loads(p.stdout)
++
++# --- Case 1: ELF decoy `hsqs` & SquashFS 4.0 superblock validation ---
++decoy_bad_ver = make_sqfs_sb(major=3, minor=0, bytes_used=128)
++decoy_bad_bs = make_sqfs_sb(block_size=12345, block_log=13, bytes_used=128)
++decoy_bad_used = make_sqfs_sb(bytes_used=999999)
++valid_sqfs_le = make_sqfs_sb(magic=b"hsqs", bytes_used=256)
++valid_sqfs_be = make_sqfs_sb(magic=b"sqsh", bytes_used=256)
++
++assert not mod._is_valid_squashfs_superblock(decoy_bad_ver, 512, 8192)
++assert not mod._is_valid_squashfs_superblock(decoy_bad_bs, 512, 8192)
++assert not mod._is_valid_squashfs_superblock(decoy_bad_used, 512, 8192)
++assert mod._is_valid_squashfs_superblock(valid_sqfs_le, 4096, 4352)
++assert mod._is_valid_squashfs_superblock(valid_sqfs_be, 4096, 4352)
++
++stub_decoy = make_elf64_stub(stub_size=4096, decoy_offset=512, decoy_bytes=decoy_bad_ver)
++decoy_img = base / "decoy.AppImage"
++decoy_img.write_bytes(stub_decoy + valid_sqfs_le + b"\x00" * 160)
++assert mod._elf_candidate_offsets(decoy_img)[0] == 4096
++assert mod.find_squashfs_offset(decoy_img) == 4096
++
++# Padded offset (not equal to sh_end/ph_end) must skip earlier decoy during chunk scan
++padded_img = base / "decoy-padded.AppImage"
++padded_img.write_bytes(stub_decoy + b"\x00" * 128 + decoy_bad_bs + b"\x00" * 32 + valid_sqfs_le + b"\x00" * 160)
++assert mod.find_squashfs_offset(padded_img) == 4096 + 256
++
++# --- Case 2: AppImage symlinked .DirIcon, .desktop Icon=, and resources/app.asar fallback ---
++mksquashfs = shutil.which("mksquashfs")
++unsquashfs = shutil.which("unsquashfs")
++if mksquashfs and unsquashfs:
++    # 2a. AppImage with symlinked .DirIcon + .desktop + bracketed icon + runtime noise
++    appdir1 = base / "appdir1"
++    (appdir1 / "usr" / "share" / "icons" / "hicolor" / "512x512" / "apps").mkdir(parents=True)
++    (appdir1 / "resources" / "runtime").mkdir(parents=True)
++    demo_png_512 = make_png(512, 512, b"\x11\x77\xdd")
++    noise_png_32 = make_png(32, 32, b"\xaa\x22\x22")
++    bracket_png_128 = make_png(128, 128, b"\x22\xcc\x66")
++    (appdir1 / "demo.desktop").write_text(
++        "[Desktop Entry]\n"
++        "Type=Application\n"
++        "Name=Demo App\n"
++        "Icon=demo-app\n"
++        "StartupWMClass=demo-app\n"
++        "Categories=Development;\n"
++        "Exec=demo-app\n",
++        encoding="utf-8",
++    )
++    (appdir1 / "usr" / "share" / "icons" / "hicolor" / "512x512" / "apps" / "demo-app.png").write_bytes(demo_png_512)
++    os.symlink("usr/share/icons/hicolor/512x512/apps/demo-app.png", appdir1 / ".DirIcon")
++    (appdir1 / "resources" / "runtime" / "noise_32.png").write_bytes(noise_png_32)
++    (appdir1 / "weird[1].png").write_bytes(bracket_png_128)
++
++    sqfs1 = base / "app1.sqfs"
++    subprocess.run([mksquashfs, str(appdir1), str(sqfs1), "-noappend", "-quiet", "-no-progress"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
++    appimage1 = dl_dir / "DemoApp-1.0-x86_64.AppImage"
++    appimage1.write_bytes(make_elf64_stub(4096, decoy_offset=512, decoy_bytes=decoy_bad_ver) + sqfs1.read_bytes())
++
++    ins1 = run_json("inspect", str(appimage1))
++    assert ins1["ok"] is True and ins1["binaryKind"] == "appimage", ins1
++    assert ins1["name"] == "Demo App", ins1
++    assert ins1["wmClass"] == "demo-app", ins1
++    assert ins1["category"] == "Development", ins1
++    assert Path(ins1["selectedIcon"]).read_bytes() == demo_png_512, ins1
++    sel1 = next(c for c in ins1["candidates"] if c["path"] == ins1["selectedIcon"])
++    assert sel1["source"] == "appimage" and sel1["width"] == 512 and sel1["height"] == 512, sel1
++    assert any(Path(c["path"]).read_bytes() == bracket_png_128 for c in ins1["candidates"]), ins1["candidates"]
++    assert not any(c["width"] == 32 and c["height"] == 32 and c["source"] == "appimage" for c in ins1["candidates"]), ins1["candidates"]
++
++    # 2b. AppImage with no .DirIcon/root/usr/share/icons -> falls back to resources/app.asar
++    appdir2 = base / "appdir2"
++    (appdir2 / "resources").mkdir(parents=True)
++    asar_png = make_png(256, 256, b"\x55\x33\xee")
++    pkg_json = json.dumps({
++        "name": "asar-fallback-app",
++        "productName": "Asar Fallback App",
++        "description": "AppImage asar fallback test",
++    }).encode("utf-8")
++    (appdir2 / "resources" / "app.asar").write_bytes(make_asar({"icon.png": asar_png, "package.json": pkg_json}))
++
++    sqfs2 = base / "app2.sqfs"
++    subprocess.run([mksquashfs, str(appdir2), str(sqfs2), "-noappend", "-quiet", "-no-progress"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
++    appimage2 = dl_dir / "AsarFallback-1.0-x86_64.AppImage"
++    appimage2.write_bytes(make_elf64_stub(4096, decoy_offset=512, decoy_bytes=decoy_bad_bs) + sqfs2.read_bytes())
++
++    ins2 = run_json("inspect", str(appimage2))
++    assert ins2["ok"] is True and ins2["binaryKind"] == "appimage", ins2
++    assert ins2["name"] == "Asar Fallback App", ins2
++    assert Path(ins2["selectedIcon"]).read_bytes() == asar_png, ins2
++    sel2 = next(c for c in ins2["candidates"] if c["path"] == ins2["selectedIcon"])
++    assert sel2["source"] != "generated", sel2
++
++# --- Case 3: Symlink escape & loop guard (in-memory -lls parser & resolver) ---
++lls_sample = "\n".join([
++    "-rw-r--r-- root/root 2048 2026-01-01 12:00 /usr/share/icons/app.png",
++    "-rw-r--r-- root/root 1024 2026-01-01 12:00 /weird[1].png",
++    "-rw-r--r-- root/root 512 2026-01-01 12:00 /../evil.png",
++    "lrwxrwxrwx root/root 16 2026-01-01 12:00 /esc -> ../../etc/passwd",
++    "lrwxrwxrwx root/root 16 2026-01-01 12:00 /sub/esc -> ../../etc/passwd",
++    "lrwxrwxrwx root/root 1 2026-01-01 12:00 /a -> b",
++    "lrwxrwxrwx root/root 1 2026-01-01 12:00 /b -> a",
++    "lrwxrwxrwx root/root 20 2026-01-01 12:00 /dir/link1 -> ../usr/share/icons/app.png",
++    "lrwxrwxrwx root/root 24 2026-01-01 12:00 /rootlink -> /usr/share/icons/app.png",
++    "lrwxrwxrwx root/root 8 2026-01-01 12:00 /chain -> dir/link1",
++])
++reg_files, symlinks = mod._parse_squashfs_lls(lls_sample)
++assert "usr/share/icons/app.png" in reg_files and "weird[1].png" in reg_files
++assert not any(".." in p for p in reg_files)
++assert mod._resolve_appimage_target("a/../../etc/passwd", reg_files, symlinks) is None
++assert mod._resolve_appimage_target("esc", reg_files, symlinks) is None
++assert mod._resolve_appimage_target("sub/esc", reg_files, symlinks) is None
++assert mod._resolve_appimage_target("a", reg_files, symlinks) is None
++assert mod._resolve_appimage_target("b", reg_files, symlinks) is None
++assert mod._resolve_appimage_target("dir/link1", reg_files, symlinks) == "usr/share/icons/app.png"
++assert mod._resolve_appimage_target("chain", reg_files, symlinks) == "usr/share/icons/app.png"
++assert mod._resolve_appimage_target("rootlink", reg_files, symlinks) == "usr/share/icons/app.png"
++
++# --- Case 4: Extensionless .DirIcon (SVG & ICO) and multi-frame .ico ---
++svg_diricon = base / "svg-dir" / ".DirIcon"
++svg_diricon.parent.mkdir(parents=True, exist_ok=True)
++svg_diricon.write_text(
++    '<?xml version="1.0" encoding="UTF-8"?>\n'
++    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><circle cx="32" cy="32" r="28"/></svg>\n',
++    encoding="utf-8",
++)
++assert mod.image_dims(svg_diricon) == (64, 64, "svg"), mod.image_dims(svg_diricon)
++
++png_16 = make_png(16, 16, b"\xff\x00\x00")
++png_256 = make_png(256, 256, b"\x00\x88\xff")
++multi_png_ico = make_ico([(16, 16, 32, png_16), (256, 256, 32, png_256)])
++ico_path = base / "multi.ico"
++ico_path.write_bytes(multi_png_ico)
++ico_diricon = base / "ico-dir" / ".DirIcon"
++ico_diricon.parent.mkdir(parents=True, exist_ok=True)
++ico_diricon.write_bytes(multi_png_ico)
++
++conv_out = base / "conv-out"
++assert mod.image_dims(ico_path) == (256, 256, "ico"), mod.image_dims(ico_path)
++assert mod.image_dims(ico_diricon) == (256, 256, "ico"), mod.image_dims(ico_diricon)
++out_ico = mod.convert_to_png_if_needed(ico_path, conv_out, "from-ico")
++assert out_ico is not None and mod.image_dims(out_ico) == (256, 256, "png") and out_ico.read_bytes() == png_256
++out_diricon = mod.convert_to_png_if_needed(ico_diricon, conv_out, "from-diricon")
++assert out_diricon is not None and mod.image_dims(out_diricon) == (256, 256, "png") and out_diricon.read_bytes() == png_256
++
++if shutil.which("magick") or shutil.which("convert"):
++    dib_16 = make_dib_32(16, 16, b"\x00\x00\xff\xff")
++    dib_64 = make_dib_32(64, 64, b"\xff\x88\x00\xff")
++    dib_ico_bytes = make_ico([(16, 16, 32, dib_16), (64, 64, 32, dib_64)])
++    bracket_dib = base / "bad[name]"
++    bracket_dib.write_bytes(dib_ico_bytes)
++    assert mod.image_dims(bracket_dib) == (64, 64, "ico"), mod.image_dims(bracket_dib)
++    prev_tmpdir = os.environ.get("TMPDIR")
++    os.environ["TMPDIR"] = str(scoped_tmp)
++    try:
++        out_dib = mod.convert_to_png_if_needed(bracket_dib, conv_out, "from-dib")
++    finally:
++        if prev_tmpdir is None:
++            os.environ.pop("TMPDIR", None)
++        else:
++            os.environ["TMPDIR"] = prev_tmpdir
++    assert out_dib is not None and mod.image_dims(out_dib) == (64, 64, "png"), out_dib
++    assert not list(scoped_tmp.glob("clarity-img-conv-*")), list(scoped_tmp.iterdir())
++
++# --- Case 5: cmd_install() .ico conversion + temp-dir cleanup ---
++fake_bin = dl_dir / "IcoInstallApp-1.0-x86_64"
++fake_bin.write_bytes(b"\x7fELF" + b"\x00" * 64)
++inst = run_json(
++    "install",
++    "--source", str(fake_bin),
++    "--target-dir", str(target_dir),
++    "--name", "Ico Install App",
++    "--slug", "ico-install-app",
++    "--icon-path", str(ico_path),
++)
++assert inst["ok"] is True, inst
++icon_dst = fake_home / ".local" / "share" / "icons" / "hicolor" / "256x256" / "apps" / "clarity-app-ico-install-app.png"
++assert icon_dst.is_file() and mod.image_dims(icon_dst) == (256, 256, "png") and icon_dst.read_bytes() == png_256
++leftover_icon_tmp = list(scoped_tmp.glob("clarity-icon-conv-*"))
++leftover_img_tmp = list(scoped_tmp.glob("clarity-img-conv-*"))
++assert not leftover_icon_tmp and not leftover_img_tmp, (leftover_icon_tmp, leftover_img_tmp)
++PYEOF
++then
++    pass "clarity-desktop-helper: AppImage ELF decoy-hsqs/superblock, symlinked .DirIcon, app.asar fallback, symlink guards, multi-frame .ico, and temp cleanup"
++else
++    fail "clarity-desktop-helper: AppImage ELF decoy-hsqs/superblock, symlinked .DirIcon, app.asar fallback, symlink guards, multi-frame .ico, and temp cleanup"
++fi
++
+ echo
+ if (( FAIL )); then
+     echo "Some checks failed."

@@ -1,0 +1,547 @@
+=== Round 2 -> Round 3 delta diff ===
+--- r2/scripts/clarity-desktop-helper
++++ r3/scripts/clarity-desktop-helper
+@@ -16,6 +16,7 @@
+ import argparse
+ import hashlib
+ import json
++import locale
+ import os
+ import re
+ import selectors
+@@ -293,7 +294,7 @@
+     hm = re.search(r'\bheight\s*=\s*["\']\s*([\d.]+)', text, re.I)
+     if wm and hm:
+         try:
+-            return (max(1, int(float(wm.group(1)))), max(1, int(float(hm.group(2)))))
++            return (max(1, int(float(wm.group(1)))), max(1, int(float(hm.group(1)))))
+         except ValueError:
+             pass
+     return (128, 128)
+@@ -501,16 +502,41 @@
+             pass
+ 
+ 
++_C_UTF8_LOCALE: str | None = None
++
++
++def _c_utf8_env() -> dict[str, str]:
++    """Return os.environ copy with LC_ALL set to C.UTF-8 (falling back to C.utf8, then C)."""
++    global _C_UTF8_LOCALE
++    if _C_UTF8_LOCALE is None:
++        chosen = "C"
++        prev = locale.setlocale(locale.LC_CTYPE, None)
++        for candidate in ("C.UTF-8", "C.utf8"):
++            try:
++                locale.setlocale(locale.LC_CTYPE, candidate)
++                chosen = candidate
++                break
++            except locale.Error:
++                continue
++        try:
++            locale.setlocale(locale.LC_CTYPE, prev)
++        except locale.Error:
++            pass
++        _C_UTF8_LOCALE = chosen
++    return {**os.environ, "LC_ALL": _C_UTF8_LOCALE}
++
++
+ def _run_bounded_capture(
+     cmd: list[str],
+     timeout: float = 15.0,
+     max_bytes: int = 16 * 1024 * 1024,
+ ) -> tuple[int, str]:
+-    """Run a command with LC_ALL=C, wall-clock timeout, and hard stdout byte cap."""
+-    env = {**os.environ, "LC_ALL": "C"}
++    """Run a command with C.UTF-8 locale, wall-clock timeout, and hard stdout byte cap."""
++    env = _c_utf8_env()
+     try:
+         proc = subprocess.Popen(
+             cmd,
++            stdin=subprocess.DEVNULL,
+             stdout=subprocess.PIPE,
+             stderr=subprocess.DEVNULL,
+             env=env,
+@@ -525,12 +551,13 @@
+             pass
+         return (-1, "")
+ 
+-    sel = selectors.DefaultSelector()
++    sel: selectors.BaseSelector | None = None
+     chunks: list[bytes] = []
+     total = 0
+     deadline = time.monotonic() + timeout
+-    fd = proc.stdout.fileno()
+     try:
++        sel = selectors.DefaultSelector()
++        fd = proc.stdout.fileno()
+         os.set_blocking(fd, False)
+         sel.register(fd, selectors.EVENT_READ)
+         eof = False
+@@ -559,7 +586,7 @@
+         wait_rem = max(0.1, deadline - time.monotonic())
+         rc = proc.wait(timeout=wait_rem)
+         return (rc, b"".join(chunks).decode("utf-8", errors="replace"))
+-    except (OSError, subprocess.SubprocessError):
++    except (OSError, ValueError, subprocess.SubprocessError):
+         try:
+             proc.kill()
+             proc.wait(timeout=2)
+@@ -567,10 +594,11 @@
+             pass
+         return (-1, "")
+     finally:
+-        try:
+-            sel.close()
+-        except OSError:
+-            pass
++        if sel is not None:
++            try:
++                sel.close()
++            except OSError:
++                pass
+         try:
+             proc.stdout.close()
+         except OSError:
+@@ -597,17 +625,45 @@
+                 return b""
+             s = s[end + 3 :]
+         elif s[:9].lower() == b"<!doctype":
+-            gt = s.find(b">")
++            i = 9
++            n = len(s)
++            depth = 0
++            quote = 0
++            in_comment = False
++            gt = -1
++            while i < n:
++                b = s[i]
++                if in_comment:
++                    if b == 0x2D and s[i : i + 3] == b"-->":
++                        in_comment = False
++                        i += 3
++                        continue
++                    i += 1
++                    continue
++                if quote:
++                    if b == quote:
++                        quote = 0
++                    i += 1
++                    continue
++                if b == 0x3C and s[i : i + 4] == b"<!--":
++                    in_comment = True
++                    i += 4
++                    continue
++                if b in (0x22, 0x27):
++                    quote = b
++                elif b == 0x5B:
++                    depth += 1
++                elif b == 0x5D:
++                    if depth > 0:
++                        depth -= 1
++                    else:
++                        return b""
++                elif b == 0x3E and depth == 0:
++                    gt = i
++                    break
++                i += 1
+             if gt < 0:
+                 return b""
+-            bracket = s.find(b"[", 0, gt)
+-            if bracket >= 0:
+-                close_sub = s.find(b"]", bracket + 1)
+-                if close_sub < 0:
+-                    return b""
+-                gt = s.find(b">", close_sub + 1)
+-                if gt < 0:
+-                    return b""
+             s = s[gt + 1 :]
+         else:
+             break
+@@ -663,7 +719,7 @@
+ 
+ 
+ def _parse_webp_dims(head: bytes) -> tuple[int, int] | None:
+-    if len(head) < 30 or head[:4] != b"RIFF" or head[8:12] != b"WEBP":
++    if len(head) < 25 or head[:4] != b"RIFF" or head[8:12] != b"WEBP":
+         return None
+     ctype = head[12:16]
+     if ctype == b"VP8X" and len(head) >= 30:
+@@ -685,38 +741,41 @@
+     return None
+ 
+ 
+-def _parse_jpeg_dims(data: bytes) -> tuple[int, int] | None:
++def _parse_jpeg_dims(data: bytes) -> tuple[tuple[int, int] | None, bool]:
++    """Parse JPEG SOF dimensions. Returns (dims, truncated_at_prefix_cap)."""
+     n = len(data)
+     if n < 4 or data[:3] != b"\xff\xd8\xff":
+-        return None
++        return (None, False)
++    is_prefix_capped = n == 65536
+     pos = 2
+-    while pos < n - 1:
++    while pos < n:
+         if data[pos] != 0xFF:
+-            pos += 1
+-            continue
++            return (None, False)
+         while pos < n and data[pos] == 0xFF:
+             pos += 1
+         if pos >= n:
+-            break
++            return (None, is_prefix_capped)
+         marker = data[pos]
+         pos += 1
+-        if marker in (0xD8, 0xD9, 0x01) or (0xD0 <= marker <= 0xD7):
++        if marker in (0xD8, 0x01) or (0xD0 <= marker <= 0xD7):
+             continue
+-        if marker == 0xDA:
+-            break
++        if marker in (0xD9, 0xDA, 0x00):
++            return (None, False)
+         if pos + 2 > n:
+-            break
++            return (None, is_prefix_capped)
+         seg_len = struct.unpack(">H", data[pos : pos + 2])[0]
+-        if seg_len < 2 or pos + seg_len > n:
+-            break
++        if seg_len < 2:
++            return (None, False)
++        if pos + seg_len > n:
++            return (None, is_prefix_capped)
+         if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+             if seg_len >= 7:
+                 h, w = struct.unpack(">HH", data[pos + 3 : pos + 7])
+                 if w > 0 and h > 0:
+-                    return (w, h)
+-            break
++                    return ((w, h), False)
++            return (None, False)
+         pos += seg_len
+-    return None
++    return (None, is_prefix_capped)
+ 
+ 
+ def image_dims(path: Path) -> tuple[int, int, str]:
+@@ -741,8 +800,12 @@
+         dims = _parse_webp_dims(head)
+         return (dims[0], dims[1], "webp") if dims else (0, 0, "unknown")
+     if head[:3] == b"\xff\xd8\xff":
+-        dims = _parse_jpeg_dims(head)
+-        return (dims[0], dims[1], "jpg") if dims else (128, 128, "jpg")
++        dims, truncated = _parse_jpeg_dims(head)
++        if dims is not None:
++            return (dims[0], dims[1], "jpg")
++        if truncated:
++            return (128, 128, "jpg")
++        return (0, 0, "unknown")
+     trimmed = _strip_xml_prologue(head)
+     low = trimmed[:4096].lower()
+     if re.match(rb"^<svg[\s>]", low):
+@@ -802,6 +865,7 @@
+                 "png:output.png",
+             ],
+             cwd=str(tmp_conv),
++            stdin=subprocess.DEVNULL,
+             stdout=subprocess.DEVNULL,
+             stderr=subprocess.DEVNULL,
+             timeout=10,
+@@ -1313,8 +1377,10 @@
+                 "-ef", str(ef_file),
+                 str(archive_path.resolve()),
+             ],
++            stdin=subprocess.DEVNULL,
+             stdout=subprocess.DEVNULL,
+             stderr=subprocess.DEVNULL,
++            env=_c_utf8_env(),
+             timeout=20,
+             check=False,
+         )
+@@ -1396,9 +1462,10 @@
+         if fields.get("Folder") == "+":
+             _record_listing_entry(rel, "d", None, regular_files, symlinks, seen, conflicts)
+             continue
++        mode = fields.get("Mode", "")
+         sym_target = fields.get("Symbolic Link", "")
+-        if sym_target:
+-            if not any(c in sym_target for c in ("\0", "\r", "\n")):
++        if sym_target or mode.startswith("l"):
++            if sym_target and not any(c in sym_target for c in ("\0", "\r", "\n")):
+                 _record_listing_entry(rel, "l", sym_target, regular_files, symlinks, seen, conflicts)
+             continue
+         try:
+@@ -1505,7 +1572,7 @@
+                 tool = "bsdtar"
+     if not tool and sevenz:
+         rc, out = _run_bounded_capture(
+-            [sevenz, "l", "-slt", "--", resolved_path],
++            [sevenz, "l", "-slt", "-sccUTF-8", "--", resolved_path],
+             timeout=15.0,
+             max_bytes=16 * 1024 * 1024,
+         )
+@@ -1516,6 +1583,8 @@
+     if not tool:
+         return candidates, meta
+ 
++    iso_env = _c_utf8_env()
++
+     def _extract_iso_paths(rel_paths: list[str]) -> None:
+         clean = [p for p in rel_paths if _sanitize_appimage_rel_path(p) == p]
+         if not clean:
+@@ -1533,8 +1602,10 @@
+                     "--",
+                     *escaped,
+                 ],
++                stdin=subprocess.DEVNULL,
+                 stdout=subprocess.DEVNULL,
+                 stderr=subprocess.DEVNULL,
++                env=iso_env,
+                 timeout=20,
+                 check=False,
+             )
+@@ -1550,8 +1621,10 @@
+                     "--",
+                     resolved_path,
+                 ],
++                stdin=subprocess.DEVNULL,
+                 stdout=subprocess.DEVNULL,
+                 stderr=subprocess.DEVNULL,
++                env=iso_env,
+                 timeout=20,
+                 check=False,
+             )
+@@ -1696,7 +1769,7 @@
+                 _, _, raw_kind = image_dims(p)
+                 actual = (
+                     convert_to_png_if_needed(p, conv_dir, f"adj-{len(candidates)}-{digest}")
+-                    if raw_kind not in ("svg", "png")
++                    if raw_kind in ("ico", "webp", "jpg")
+                     else p
+                 )
+                 if actual is None:
+@@ -1897,7 +1970,7 @@
+                     _, _, raw_kind = image_dims(raw_path)
+                     actual = (
+                         convert_to_png_if_needed(raw_path, conv_dir, f"asar-conv-{len(candidates)}-{digest}")
+-                        if raw_kind not in ("svg", "png")
++                        if raw_kind in ("ico", "webp", "jpg")
+                         else raw_path
+                     )
+                     if actual is None:
+@@ -2323,7 +2396,7 @@
+         for mname in desktop_members[:4]:
+             dp = tmp_dir / _normalize_tar_member(mname)
+             if dp.is_file():
+-                parsed = parse_desktop_file(dp)
++                parsed = parse_desktop_file(dp, follow_symlinks=False)
+                 if parsed.get("Name"):
+                     meta.update(parsed)
+                     break
+@@ -2368,7 +2441,7 @@
+             _, _, raw_kind = image_dims(ip)
+             actual = (
+                 convert_to_png_if_needed(ip, tmp_dir, f"tar-conv-{len(candidates)}-{digest}")
+-                if raw_kind not in ("svg", "png")
++                if raw_kind in ("ico", "webp", "jpg")
+                 else ip
+             )
+             if actual is None:
+--- r2/tests/check.sh
++++ r3/tests/check.sh
+@@ -2628,21 +2628,22 @@
+ assert "usr/share/icons/ok.png" in sz_reg
+ assert "usr/share/icons/conflict.png" not in sz_reg and "usr/share/icons/conflict.png" not in sz_sym
+ 
+-# --- Case 5: Type 1 ISO9660 AppImage extraction wildcard guard (R1-01, R1-12) ---
++# --- Case 5: Type 1 ISO9660 AppImage extraction wildcard guard & UTF-8 filenames (R1-01, R1-12, R2-01, R2-06) ---
+ assert mod._escape_bsdtar_glob("weird[1].png") == r"weird\[1\].png"
+ mkiso = shutil.which("genisoimage") or shutil.which("mkisofs")
+ bsdtar_bin = shutil.which("bsdtar")
+ sevenz_bin = shutil.which("7z")
+ if mkiso and (bsdtar_bin or sevenz_bin):
+     iso_src = base / "iso-appdir"
+-    iso_src.mkdir(parents=True)
++    (iso_src / "resources").mkdir(parents=True)
++    iso_diricon_png = make_png(128, 128, b"\x44\x66\xee")
+     iso_bracket_png = make_png(128, 128, b"\x33\xaa\x99")
+     iso_decoy_png = make_png(128, 128, b"\xdd\x22\x11")
+-    (iso_src / "weird[1].png").write_bytes(iso_bracket_png)
+-    (iso_src / "weird1.png").write_bytes(iso_decoy_png)
+-    (iso_src / ".DirIcon").write_bytes(iso_bracket_png)
++    (iso_src / "resources" / "weird[1].png").write_bytes(iso_bracket_png)
++    (iso_src / "resources" / "weird1.png").write_bytes(iso_decoy_png)
++    (iso_src / ".DirIcon").write_bytes(iso_diricon_png)
+     (iso_src / "iso-app.desktop").write_text(
+-        "[Desktop Entry]\nType=Application\nName=ISO App\nIcon=weird[1].png\nExec=iso-app\n",
++        "[Desktop Entry]\nType=Application\nName=ISO App\nIcon=resources/weird[1].png\nExec=iso-app\n",
+         encoding="utf-8",
+     )
+     iso_path = base / "type1.AppImage"
+@@ -2659,11 +2660,44 @@
+         iso_tmp = Path(tempfile.mkdtemp(prefix="clarity-appimage-"))
+         try:
+             iso_cands, iso_meta = mod._extract_appimage_iso(iso_path, iso_out, iso_tmp)
++            assert not (iso_tmp / "iso-root" / "resources" / "weird1.png").exists(), "weird1.png decoy was extracted via bsdtar"
+         finally:
+             shutil.rmtree(iso_tmp, ignore_errors=True)
+         assert iso_meta.get("Name") == "ISO App", iso_meta
+-        assert any(Path(c["path"]).read_bytes() == iso_bracket_png for c in iso_cands), iso_cands
++        iso_cand_bytes = [Path(c["path"]).read_bytes() for c in iso_cands]
++        assert iso_bracket_png in iso_cand_bytes, iso_cands
++        assert iso_diricon_png in iso_cand_bytes, iso_cands
++        assert iso_decoy_png not in iso_cand_bytes, iso_cands
+         assert_no_leftover_tmp(scoped_tmp)
++
++    iso_utf8_src = base / "iso-utf8-appdir"
++    iso_utf8_src.mkdir(parents=True)
++    iso_utf8_png = make_png(128, 128, b"\x77\x44\xcc")
++    (iso_utf8_src / "应用.png").write_bytes(iso_utf8_png)
++    (iso_utf8_src / "应用.desktop").write_text(
++        "[Desktop Entry]\nType=Application\nName=应用测试\nIcon=应用.png\nExec=utf8-app\n",
++        encoding="utf-8",
++    )
++    iso_utf8_path = base / "type1-utf8.AppImage"
++    subprocess.run(
++        [mkiso, "-quiet", "-R", "-J", "-input-charset", "utf-8", "-o", str(iso_utf8_path), str(iso_utf8_src)],
++        stdout=subprocess.DEVNULL,
++        stderr=subprocess.DEVNULL,
++        check=True,
++    )
++    assert mod._is_type1_iso_appimage(iso_utf8_path)
++    with scoped_tmpdir(scoped_tmp):
++        iso_utf8_out = base / "iso-utf8-out"
++        iso_utf8_out.mkdir(parents=True)
++        iso_utf8_tmp = Path(tempfile.mkdtemp(prefix="clarity-appimage-"))
++        try:
++            iso_utf8_cands, iso_utf8_meta = mod._extract_appimage_iso(iso_utf8_path, iso_utf8_out, iso_utf8_tmp)
++        finally:
++            shutil.rmtree(iso_utf8_tmp, ignore_errors=True)
++        assert iso_utf8_meta.get("Name") == "应用测试", iso_utf8_meta
++        assert any(Path(c["path"]).read_bytes() == iso_utf8_png for c in iso_utf8_cands), iso_utf8_cands
++        assert_no_leftover_tmp(scoped_tmp)
++
+     # Also exercise 7z branch explicitly when both bsdtar and 7z are available
+     if bsdtar_bin and sevenz_bin:
+         orig_which = mod.shutil.which
+@@ -2675,10 +2709,26 @@
+                 iso_tmp7 = Path(tempfile.mkdtemp(prefix="clarity-appimage-"))
+                 try:
+                     iso_cands7, iso_meta7 = mod._extract_appimage_iso(iso_path, iso_out7, iso_tmp7)
++                    assert not (iso_tmp7 / "iso-root" / "resources" / "weird1.png").exists(), "weird1.png decoy was extracted via 7z"
+                 finally:
+                     shutil.rmtree(iso_tmp7, ignore_errors=True)
+                 assert iso_meta7.get("Name") == "ISO App", iso_meta7
+-                assert any(Path(c["path"]).read_bytes() == iso_bracket_png for c in iso_cands7), iso_cands7
++                iso_cand7_bytes = [Path(c["path"]).read_bytes() for c in iso_cands7]
++                assert iso_bracket_png in iso_cand7_bytes, iso_cands7
++                assert iso_diricon_png in iso_cand7_bytes, iso_cands7
++                assert iso_decoy_png not in iso_cand7_bytes, iso_cands7
++                assert_no_leftover_tmp(scoped_tmp)
++
++            with scoped_tmpdir(scoped_tmp):
++                iso_utf8_out7 = base / "iso-utf8-out-7z"
++                iso_utf8_out7.mkdir(parents=True)
++                iso_utf8_tmp7 = Path(tempfile.mkdtemp(prefix="clarity-appimage-"))
++                try:
++                    iso_utf8_cands7, iso_utf8_meta7 = mod._extract_appimage_iso(iso_utf8_path, iso_utf8_out7, iso_utf8_tmp7)
++                finally:
++                    shutil.rmtree(iso_utf8_tmp7, ignore_errors=True)
++                assert iso_utf8_meta7.get("Name") == "应用测试", iso_utf8_meta7
++                assert any(Path(c["path"]).read_bytes() == iso_utf8_png for c in iso_utf8_cands7), iso_utf8_cands7
+                 assert_no_leftover_tmp(scoped_tmp)
+         finally:
+             mod.shutil.which = orig_which
+@@ -2703,6 +2753,14 @@
+ )
+ assert mod.image_dims(svg_comment_diricon) == (64, 64, "svg"), mod.image_dims(svg_comment_diricon)
+ 
++svg_doctype_diricon = base / "svg-doctype-dir" / ".DirIcon"
++svg_doctype_diricon.parent.mkdir(parents=True, exist_ok=True)
++svg_doctype_diricon.write_text(
++    '<!DOCTYPE svg [ <!-- [note] --> <!ENTITY rb "]"> <!ENTITY gt \'>\'> ]><svg width="48" height="64"></svg>',
++    encoding="utf-8",
++)
++assert mod.image_dims(svg_doctype_diricon) == (48, 64, "svg"), mod.image_dims(svg_doctype_diricon)
++
+ corrupt_diricon = base / "corrupt-dir" / ".DirIcon"
+ corrupt_diricon.parent.mkdir(parents=True, exist_ok=True)
+ corrupt_diricon.write_bytes(b"definitely not an image file payload")
+@@ -2726,12 +2784,18 @@
+ 
+ webp_vp8l = base / "sample-vp8l.webp"
+ vp8l_bits = (48 - 1) | ((32 - 1) << 14)
+-webp_vp8l.write_bytes(
+-    b"RIFF" + struct.pack("<I", 22) + b"WEBP"
+-    + b"VP8L" + struct.pack("<I", 10) + b"\x2f" + struct.pack("<I", vp8l_bits) + b"\x00" * 5
++vp8l_bytes = (
++    b"RIFF" + struct.pack("<I", 17) + b"WEBP"
++    + b"VP8L" + struct.pack("<I", 5) + b"\x2f" + struct.pack("<I", vp8l_bits)
+ )
++assert len(vp8l_bytes) == 25, len(vp8l_bytes)
++webp_vp8l.write_bytes(vp8l_bytes)
+ assert mod.image_dims(webp_vp8l) == (48, 32, "webp"), mod.image_dims(webp_vp8l)
+ 
++webp_vp8l_trunc = base / "sample-vp8l-trunc.webp"
++webp_vp8l_trunc.write_bytes(vp8l_bytes[:24])
++assert mod.image_dims(webp_vp8l_trunc) == (0, 0, "unknown"), mod.image_dims(webp_vp8l_trunc)
++
+ jpeg_sof0 = base / "sample-sof0.jpg"
+ jpeg_sof0.write_bytes(
+     b"\xff\xd8\xff\xc0\x00\x11\x08" + struct.pack(">HH", 72, 96)
+@@ -2739,6 +2803,19 @@
+ )
+ assert mod.image_dims(jpeg_sof0) == (96, 72, "jpg"), mod.image_dims(jpeg_sof0)
+ 
++jpeg_corrupt = base / "corrupt-header.jpg"
++jpeg_corrupt.write_bytes(b"\xff\xd8\xffGARBAGE")
++assert mod.image_dims(jpeg_corrupt) == (0, 0, "unknown"), mod.image_dims(jpeg_corrupt)
++
++jpeg_app1_padded = base / "app1-padded.jpg"
++jpeg_app1_padded.write_bytes(
++    b"\xff\xd8"
++    + b"\xff\xe1" + struct.pack(">H", 65534) + (b"\x00" * 65532)
++    + b"\xff\xc0\x00\x11\x08" + struct.pack(">HH", 72, 96)
++    + b"\x03\x01\x11\x00\x02\x11\x01\x03\x11\x01\xff\xd9"
++)
++assert mod.image_dims(jpeg_app1_padded) == (128, 128, "jpg"), mod.image_dims(jpeg_app1_padded)
++
+ # --- Case 7: Multi-frame .ico, corrupt ICO rejection & DIB-after-corrupt-frame conversion (R1-11, R1-07) ---
+ png_16 = make_png(16, 16, b"\xff\x00\x00")
+ png_256 = make_png(256, 256, b"\x00\x88\xff")
+@@ -2867,7 +2944,7 @@
+ assert adj_cands and asar_cands and tar_ins["ok"] is True
+ assert_no_preview_orphans(preview_cache_root)
+ 
+-# --- Case 10: cmd_install() .ico conversion + temp-dir & cache cleanup ---
++# --- Case 10: cmd_install() .ico conversion, corrupt JPEG rejection & temp-dir/cache cleanup ---
+ fake_bin = dl_dir / "IcoInstallApp-1.0-x86_64"
+ fake_bin.write_bytes(b"\x7fELF" + b"\x00" * 64)
+ inst = run_json(
+@@ -2883,6 +2960,26 @@
+ assert icon_dst.is_file() and mod.image_dims(icon_dst) == (256, 256, "png") and icon_dst.read_bytes() == png_256
+ assert_no_leftover_tmp(scoped_tmp)
+ assert_no_preview_orphans(preview_cache_root)
++
++fake_bad_jpg_bin = dl_dir / "BadJpgApp-1.0-x86_64"
++fake_bad_jpg_bin.write_bytes(b"\x7fELF" + b"\x00" * 64)
++inst_bad_jpg = run_json(
++    "install",
++    "--source", str(fake_bad_jpg_bin),
++    "--target-dir", str(target_dir),
++    "--name", "Bad Jpg App",
++    "--slug", "bad-jpg-app",
++    "--icon-path", str(jpeg_corrupt),
++)
++assert inst_bad_jpg["ok"] is True, inst_bad_jpg
++bad_jpg_icon_dst = fake_home / ".local" / "share" / "icons" / "hicolor" / "256x256" / "apps" / "clarity-app-bad-jpg-app.png"
++assert not bad_jpg_icon_dst.exists(), f"corrupt JPEG unexpectedly installed as {bad_jpg_icon_dst}"
++bad_jpg_desktop = fake_home / ".local" / "share" / "applications" / "clarity-app-bad-jpg-app.desktop"
++bad_jpg_meta = mod.parse_desktop_file(bad_jpg_desktop)
++assert bad_jpg_meta.get("X-Clarity-Installed-Icon", "") == "", bad_jpg_meta
++assert bad_jpg_meta.get("Icon", "") != str(jpeg_corrupt.resolve()), bad_jpg_meta
++assert_no_leftover_tmp(scoped_tmp)
++assert_no_preview_orphans(preview_cache_root)
+ PYEOF
+ then
+     pass "clarity-desktop-helper: AppImage ELF32/ELF64/boundary scans, .desktop variants, carving non-inversion, XML-comment/corrupt .DirIcon, WebP/JPEG dims, ISO/asar guards, .ico fixes, and temp/cache cleanup"

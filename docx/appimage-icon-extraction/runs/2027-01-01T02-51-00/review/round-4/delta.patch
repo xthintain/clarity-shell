@@ -1,0 +1,36 @@
+=== Round 3 -> Round 4 delta diff ===
+--- r3/scripts/clarity-desktop-helper
++++ r4/scripts/clarity-desktop-helper
+@@ -630,6 +630,7 @@
+             depth = 0
+             quote = 0
+             in_comment = False
++            in_pi = False
+             gt = -1
+             while i < n:
+                 b = s[i]
+@@ -640,6 +641,13 @@
+                         continue
+                     i += 1
+                     continue
++                if in_pi:
++                    if b == 0x3F and s[i : i + 2] == b"?>":
++                        in_pi = False
++                        i += 2
++                        continue
++                    i += 1
++                    continue
+                 if quote:
+                     if b == quote:
+                         quote = 0
+@@ -649,6 +657,10 @@
+                     in_comment = True
+                     i += 4
+                     continue
++                if b == 0x3C and s[i : i + 2] == b"<?":
++                    in_pi = True
++                    i += 2
++                    continue
+                 if b in (0x22, 0x27):
+                     quote = b
+                 elif b == 0x5B:
