@@ -15,11 +15,12 @@ use serde_json::{json, Value};
 
 use crate::async_util::{spawn_async, spawn_bg};
 use crate::prefs::{
-    default_wallpaper_dir, format_monitor_lua_call, json_bool, json_f64, json_i64, json_str,
-    json_string_or_empty, monitors_dropin_file, push_shell_pref, read_monitors_dropin_vrr,
-    read_settings, read_user_locale_env, remove_monitors_dropin, settings_file, str_args,
-    touchpad_script, touchpad_state, wallpaper_dir, write_cjk_fontconfig, write_monitors_dropin,
-    write_user_locale_env, MonitorDropinEntry,
+    apply_and_persist_monitor_dropin, default_wallpaper_dir, json_bool, json_f64, json_i64,
+    json_str, json_string_or_empty, monitors_dropin_file, next_monitors_write_gen, push_shell_pref,
+    push_touchpad_prefs_batch, read_monitors_dropin_vrr, read_settings, read_user_locale_env,
+    reset_and_remove_monitors_dropin, settings_file, str_args, sync_file_manager_dbus_service,
+    touchpad_script, touchpad_state, wallpaper_dir, write_cjk_fontconfig, write_user_locale_env,
+    MonitorApplyResult, MonitorDropinEntry, MonitorResetResult,
 };
 use crate::widgets::{
     add_divider, clear_box, clear_flow, make_card, make_row, make_row_full, make_row_w,
@@ -230,6 +231,10 @@ fn normalize_locale_name(raw: &str) -> Option<String> {
         format!("{stem}.UTF-8")
     } else if let Some(stem) = s.strip_suffix(".UTF8") {
         format!("{stem}.UTF-8")
+    } else if s.contains(".utf8@") {
+        s.replacen(".utf8@", ".UTF-8@", 1)
+    } else if s.contains(".UTF8@") {
+        s.replacen(".UTF8@", ".UTF-8@", 1)
     } else {
         s.to_string()
     };
@@ -304,16 +309,42 @@ pub(crate) fn locale_display_label(code: &str) -> String {
     }
 }
 
+pub(crate) fn is_valid_timezone(tz: &str) -> bool {
+    !tz.is_empty()
+        && !tz.starts_with('-')
+        && !tz.starts_with('/')
+        && !tz.contains("..")
+        && !tz.chars().any(|c| c.is_whitespace() || c.is_control())
+        && tz
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '+' | '.'))
+}
+
+pub(crate) fn is_valid_power_profile(key: &str) -> bool {
+    !key.is_empty()
+        && !key.starts_with('-')
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+}
+
+pub(crate) fn is_valid_desktop_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.starts_with('-')
+        && !id.contains('/')
+        && !id.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
 pub(crate) fn parse_timezones(stdout: &str, current: &str) -> Vec<String> {
     let mut set: BTreeSet<String> = BTreeSet::new();
     for line in stdout.lines() {
         let tz = line.trim();
-        if !tz.is_empty() && !tz.contains(char::is_whitespace) {
+        if is_valid_timezone(tz) {
             set.insert(tz.to_string());
         }
     }
     let cur = current.trim();
-    if !cur.is_empty() && cur != "—" {
+    if is_valid_timezone(cur) && cur != "—" {
         set.insert(cur.to_string());
     }
     if set.is_empty() {
@@ -322,12 +353,18 @@ pub(crate) fn parse_timezones(stdout: &str, current: &str) -> Vec<String> {
     set.into_iter().collect()
 }
 
-fn scan_zoneinfo_fallback() -> Vec<String> {
-    fn walk(root: &Path, dir: &Path, out: &mut BTreeSet<String>) {
+fn scan_zoneinfo_dir(root: &Path, max_depth: usize) -> Vec<String> {
+    fn walk(root: &Path, dir: &Path, depth: usize, max_depth: usize, out: &mut BTreeSet<String>) {
+        if depth > max_depth {
+            return;
+        }
         let Ok(rd) = std::fs::read_dir(dir) else {
             return;
         };
         for entry in rd.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
             let p = entry.path();
             let name = entry.file_name();
             let name_s = name.to_string_lossy();
@@ -341,25 +378,30 @@ fn scan_zoneinfo_fallback() -> Vec<String> {
             {
                 continue;
             }
-            if p.is_dir() {
-                walk(root, &p, out);
-            } else if p.is_file() {
+            if ft.is_dir() {
+                if depth < max_depth {
+                    walk(root, &p, depth + 1, max_depth, out);
+                }
+            } else if ft.is_file() || (ft.is_symlink() && p.is_file()) {
                 if let Ok(rel) = p.strip_prefix(root) {
                     let s = rel.to_string_lossy().into_owned();
-                    if s.contains('/') || s == "UTC" {
+                    if (s.contains('/') || s == "UTC") && is_valid_timezone(&s) {
                         out.insert(s);
                     }
                 }
             }
         }
     }
-    let root = Path::new("/usr/share/zoneinfo");
     let mut set = BTreeSet::new();
     if root.is_dir() {
-        walk(root, root, &mut set);
+        walk(root, root, 0, max_depth, &mut set);
     }
     set.insert("UTC".to_string());
     set.into_iter().collect()
+}
+
+fn scan_zoneinfo_fallback() -> Vec<String> {
+    scan_zoneinfo_dir(Path::new("/usr/share/zoneinfo"), 4)
 }
 
 fn current_timezone_fallback() -> String {
@@ -398,12 +440,7 @@ pub(crate) fn parse_power_profiles(stdout: &str) -> Vec<String> {
             .trim()
             .trim_end_matches(':')
             .trim();
-        if !key.is_empty()
-            && key
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-            && !found.iter().any(|k| k == key)
-        {
+        if is_valid_power_profile(key) && !found.iter().any(|k| k == key) {
             found.push(key.to_string());
         }
     }
@@ -450,25 +487,37 @@ pub(crate) fn parse_fc_list_families(stdout: &str) -> Vec<String> {
     out
 }
 
+pub(crate) fn normalize_xkb_layouts(raw: &str) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in raw.split(',') {
+        let s = seg.trim();
+        if s.is_empty() {
+            continue;
+        }
+        if !s
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '-'))
+        {
+            return None;
+        }
+        parts.push(s);
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(","))
+    }
+}
+
 pub(crate) fn parse_x11_layouts(stdout: &str, current: &str) -> Vec<String> {
     let mut set: BTreeSet<String> = BTreeSet::new();
     for line in stdout.lines() {
-        let lay = line.trim();
-        if !lay.is_empty()
-            && lay
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, ',' | '_' | '+' | '-'))
-        {
-            set.insert(lay.to_string());
+        if let Some(norm) = normalize_xkb_layouts(line) {
+            set.insert(norm);
         }
     }
-    let cur = current.trim();
-    if !cur.is_empty()
-        && cur
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ',' | '_' | '+' | '-'))
-    {
-        set.insert(cur.to_string());
+    if let Some(cur) = normalize_xkb_layouts(current) {
+        set.insert(cur);
     }
     if set.is_empty() {
         for fallback in ["us", "cn", "gb", "de", "fr", "jp", "kr", "ru", "es"] {
@@ -543,13 +592,17 @@ fn parse_hypr_option_json(stdout: &str) -> Option<Value> {
     serde_json::from_str::<Value>(stdout.trim()).ok()
 }
 
-fn query_hypr_option(option: &str) -> Option<Value> {
-    let r = run_cmd_timeout(&["hyprctl", "getoption", option, "-j"], 2500, None);
+fn query_hypr_option_timeout(option: &str, timeout_ms: u64) -> Option<Value> {
+    let r = run_cmd_timeout(&["hyprctl", "getoption", option, "-j"], timeout_ms, None);
     if r.success() {
         parse_hypr_option_json(&r.stdout)
     } else {
         None
     }
+}
+
+fn query_hypr_option(option: &str) -> Option<Value> {
+    query_hypr_option_timeout(option, 2500)
 }
 
 fn hypr_opt_bool(v: Option<&Value>) -> Option<bool> {
@@ -1095,7 +1148,7 @@ impl SettingsWindow {
     fn on_pick_wallpaper_dir(self: &Rc<Self>) {
         let dialog = gtk::FileDialog::new();
         dialog.set_title("选择墙纸目录");
-        let cur = wallpaper_dir();
+        let cur = self.active_wallpaper_dir();
         if cur.is_dir() {
             dialog.set_initial_folder(Some(&gio::File::for_path(&cur)));
         }
@@ -1245,7 +1298,15 @@ impl SettingsWindow {
                 if let Ok(gf) = res {
                     if let Some(path) = gf.path() {
                         let dir = st.active_wallpaper_dir();
-                        let _ = std::fs::create_dir_all(&dir);
+                        if let Err(err) = std::fs::create_dir_all(&dir) {
+                            let alert = gtk::AlertDialog::builder()
+                                .modal(true)
+                                .message("导入墙纸失败")
+                                .detail(format!("无法创建墙纸目录：{err}"))
+                                .build();
+                            alert.show(Some(&st.window));
+                            return;
+                        }
                         let name = path
                             .file_name()
                             .map(PathBuf::from)
@@ -1256,7 +1317,15 @@ impl SettingsWindow {
                             _ => dst == path,
                         };
                         if !same {
-                            let _ = std::fs::copy(&path, &dst);
+                            if let Err(err) = std::fs::copy(&path, &dst) {
+                                let alert = gtk::AlertDialog::builder()
+                                    .modal(true)
+                                    .message("导入墙纸失败")
+                                    .detail(format!("无法复制图片文件：{err}"))
+                                    .build();
+                                alert.show(Some(&st.window));
+                                return;
+                            }
                         }
                         st.apply_wallpaper(&dst.to_string_lossy());
                     }
@@ -1319,11 +1388,22 @@ impl SettingsWindow {
                 if st.syncing_controls.get() {
                     return;
                 }
-                let v = sc.value().round() as i64;
+                let v = (sc.value().round() as i64).clamp(20, 48);
                 if let Some(lbl) = st.dock_sz_lbl.get() {
                     lbl.set_text(&format!("{v} px"));
                 }
-                push_shell_pref("dockIconSize", json!(v));
+                if let Some(obj) = st.settings.borrow_mut().as_object_mut() {
+                    obj.insert("dockIconSize".to_string(), json!(v));
+                }
+                if let Some((old_id, _)) = st.dock_sz_timer.borrow_mut().take() {
+                    old_id.remove();
+                }
+                let st2 = st.clone();
+                let sid = glib::timeout_add_local_once(Duration::from_millis(120), move || {
+                    *st2.dock_sz_timer.borrow_mut() = None;
+                    push_shell_pref("dockIconSize", json!(v));
+                });
+                *st.dock_sz_timer.borrow_mut() = Some((sid, v));
             });
         }
         let _ = self.dock_sz_scale.set(scale.clone());
@@ -1371,7 +1451,15 @@ impl SettingsWindow {
     }
 
     pub(crate) fn refresh_dock(self: &Rc<Self>) {
-        let cur_sz = json_i64(&read_settings(), "dockIconSize", 32).clamp(20, 48);
+        let cur_sz = {
+            let mem = self.settings.borrow();
+            if mem.get("dockIconSize").is_some() {
+                json_i64(&mem, "dockIconSize", 32).clamp(20, 48)
+            } else {
+                drop(mem);
+                json_i64(&read_settings(), "dockIconSize", 32).clamp(20, 48)
+            }
+        };
         let prev = self.syncing_controls.replace(true);
         if let Some(sc) = self.dock_sz_scale.get() {
             sc.set_value(cur_sz as f64);
@@ -1381,6 +1469,8 @@ impl SettingsWindow {
         }
         self.syncing_controls.set(prev);
 
+        let seq = self.dock_gen.get().wrapping_add(1);
+        self.dock_gen.set(seq);
         let st = self.clone();
         spawn_async(
             move || {
@@ -1392,7 +1482,10 @@ impl SettingsWindow {
                 r.stdout.trim().to_string()
             },
             move |current_default| {
-                let apps = list_directory_apps(&current_default);
+                if st.dock_gen.get() != seq {
+                    return;
+                }
+                let mut apps = list_directory_apps(&current_default);
                 let prev = st.syncing_controls.replace(true);
                 if apps.is_empty() {
                     st.fm_ids.borrow_mut().clear();
@@ -1402,12 +1495,20 @@ impl SettingsWindow {
                         dd.set_sensitive(false);
                     }
                 } else {
+                    let cur_trimmed = current_default.trim();
+                    let sel_idx = if cur_trimmed.is_empty() {
+                        apps.insert(0, (String::new(), "未设置".to_string()));
+                        0
+                    } else {
+                        apps.iter()
+                            .position(|(id, _)| id == cur_trimmed)
+                            .unwrap_or_else(|| {
+                                apps.insert(0, (String::new(), "未设置".to_string()));
+                                0
+                            })
+                    };
                     let ids: Vec<String> = apps.iter().map(|(id, _)| id.clone()).collect();
                     let labels: Vec<String> = apps.iter().map(|(_, lbl)| lbl.clone()).collect();
-                    let sel_idx = ids
-                        .iter()
-                        .position(|id| id == &current_default)
-                        .unwrap_or(0);
                     let active_id = ids.get(sel_idx).cloned().unwrap_or_default();
                     *st.fm_ids.borrow_mut() = ids;
                     *st.fm_current.borrow_mut() = active_id;
@@ -1422,6 +1523,15 @@ impl SettingsWindow {
     }
 
     fn set_default_file_manager(self: &Rc<Self>, desktop_id: String) {
+        if !is_valid_desktop_id(&desktop_id) {
+            if let (Some(bar), Some(lbl)) = (self.dock_status_bar.get(), self.dock_status_lbl.get())
+            {
+                set_status_bar(bar, lbl, "error", "无效的桌面应用标识符");
+            }
+            return;
+        }
+        let seq = self.dock_gen.get().wrapping_add(1);
+        self.dock_gen.set(seq);
         if let (Some(bar), Some(lbl)) = (self.dock_status_bar.get(), self.dock_status_lbl.get()) {
             set_status_bar(
                 bar,
@@ -1439,39 +1549,91 @@ impl SettingsWindow {
                     5000,
                     None,
                 );
-                let _ = run_cmd_timeout(
+                let r_scheme = run_cmd_timeout(
                     &["xdg-mime", "default", &target, "x-scheme-handler/file"],
                     5000,
                     None,
                 );
-                if which("gio").is_some() {
-                    let _ = run_cmd_timeout(
+                let r_gio = if which("gio").is_some() {
+                    Some(run_cmd_timeout(
                         &["gio", "mime", "inode/directory", &target],
                         5000,
                         None,
-                    );
+                    ))
+                } else {
+                    None
+                };
+                let ok_dir = r1.success() || r_gio.as_ref().is_some_and(CmdResult::success);
+                let mut warnings: Vec<String> = Vec::new();
+                if ok_dir {
+                    if !r1.success() {
+                        warnings.push(format!(
+                            "xdg-mime 失败（{}）",
+                            summarize_cmd_err(&r1, "未知错误")
+                        ));
+                    }
+                    if let Some(ref rg) = r_gio {
+                        if !rg.success() {
+                            warnings.push(format!(
+                                "gio mime 失败（{}）",
+                                summarize_cmd_err(rg, "未知错误")
+                            ));
+                        }
+                    }
+                    if !r_scheme.success() {
+                        warnings.push(format!(
+                            "x-scheme-handler/file 未更新（{}）",
+                            summarize_cmd_err(&r_scheme, "未知错误")
+                        ));
+                    }
+                    if let Err(err) = sync_file_manager_dbus_service(&target) {
+                        warnings.push(format!("D-Bus 服务同步失败（{err}）"));
+                    }
                 }
-                r1
+                let primary_err = if ok_dir {
+                    String::new()
+                } else if !r1.success() {
+                    summarize_cmd_err(&r1, "无法修改默认文档管理器")
+                } else if let Some(ref rg) = r_gio {
+                    summarize_cmd_err(rg, "无法修改默认文档管理器")
+                } else {
+                    "无法修改默认文档管理器".to_string()
+                };
+                (ok_dir, primary_err, warnings)
             },
-            move |res| {
-                if res.success() {
+            move |(ok_dir, primary_err, warnings)| {
+                if st.dock_gen.get() != seq {
+                    return;
+                }
+                if ok_dir {
                     *st.fm_current.borrow_mut() = desktop_id.clone();
                     if let (Some(bar), Some(lbl)) =
                         (st.dock_status_bar.get(), st.dock_status_lbl.get())
                     {
-                        set_status_bar(
-                            bar,
-                            lbl,
-                            "success",
-                            &format!("已将默认文档管理器设为 {desktop_id}"),
-                        );
+                        if warnings.is_empty() {
+                            set_status_bar(
+                                bar,
+                                lbl,
+                                "success",
+                                &format!("已将默认文档管理器设为 {desktop_id}"),
+                            );
+                        } else {
+                            set_status_bar(
+                                bar,
+                                lbl,
+                                "info",
+                                &format!(
+                                    "已将默认文档管理器设为 {desktop_id}，部分项有提示：{}",
+                                    warnings.join("；")
+                                ),
+                            );
+                        }
                     }
                 } else {
-                    let err = summarize_cmd_err(&res, "无法修改默认文档管理器");
                     if let (Some(bar), Some(lbl)) =
                         (st.dock_status_bar.get(), st.dock_status_lbl.get())
                     {
-                        set_status_bar(bar, lbl, "error", &format!("设置失败：{err}"));
+                        set_status_bar(bar, lbl, "error", &format!("设置失败：{primary_err}"));
                     }
                     let prev_id = st.fm_current.borrow().clone();
                     if let Some(pos) = st.fm_ids.borrow().iter().position(|id| *id == prev_id) {
@@ -1523,6 +1685,8 @@ impl SettingsWindow {
     }
 
     pub(crate) fn refresh_displays(self: &Rc<Self>) {
+        let seq = self.disp_gen.get().wrapping_add(1);
+        self.disp_gen.set(seq);
         let st = self.clone();
         spawn_async(
             move || {
@@ -1537,6 +1701,9 @@ impl SettingsWindow {
                 (mons, saved_vrr, has_dropin)
             },
             move |(mons, saved_vrr, has_dropin)| {
+                if st.disp_gen.get() != seq {
+                    return;
+                }
                 if let Some(btn) = st.disp_reset_btn.get() {
                     btn.set_visible(has_dropin);
                 }
@@ -1607,13 +1774,15 @@ impl SettingsWindow {
                         }
                     }
                     let mut active_mode_idx: Option<usize> = None;
+                    let mut best_diff = f64::INFINITY;
                     let cur_prefix = format!("{w}x{h}@");
                     for (idx, arg) in mode_args.iter().enumerate() {
                         if let Some(rate_s) = arg.strip_prefix(&cur_prefix) {
                             if let Ok(r) = rate_s.parse::<f64>() {
-                                if (r - hz).abs() < 0.6 {
+                                let diff = (r - hz).abs();
+                                if diff < 0.6 && diff < best_diff {
+                                    best_diff = diff;
                                     active_mode_idx = Some(idx);
-                                    break;
                                 }
                             }
                         }
@@ -1854,21 +2023,30 @@ impl SettingsWindow {
     }
 
     fn schedule_monitor_entry(self: &Rc<Self>, entry: MonitorDropinEntry) {
-        if let Some(id) = self.disp_scale_timer.borrow_mut().take() {
+        let out_key = entry.output.clone();
+        if let Some((id, _)) = self.disp_scale_timers.borrow_mut().remove(&out_key) {
             id.remove();
         }
         let st = self.clone();
+        let entry_cb = entry.clone();
+        let out_cb = out_key.clone();
         let sid = glib::timeout_add_local_once(Duration::from_millis(350), move || {
-            *st.disp_scale_timer.borrow_mut() = None;
-            st.apply_monitor_entry(entry);
+            st.disp_scale_timers.borrow_mut().remove(&out_cb);
+            st.apply_monitor_entry(entry_cb);
         });
-        *self.disp_scale_timer.borrow_mut() = Some(sid);
+        self.disp_scale_timers
+            .borrow_mut()
+            .insert(out_key, (sid, entry));
     }
 
     fn apply_monitor_entry(self: &Rc<Self>, entry: MonitorDropinEntry) {
-        if let Some(id) = self.disp_scale_timer.borrow_mut().take() {
+        if let Some((id, _)) = self.disp_scale_timers.borrow_mut().remove(&entry.output) {
             id.remove();
         }
+        let ui_gen = self.disp_gen.get().wrapping_add(1);
+        self.disp_gen.set(ui_gen);
+        let write_gen = next_monitors_write_gen();
+
         let mut all = self.disp_monitors_cache.borrow().clone();
         if let Some(slot) = all.iter_mut().find(|e| e.output == entry.output) {
             *slot = entry.clone();
@@ -1877,7 +2055,6 @@ impl SettingsWindow {
         }
         *self.disp_monitors_cache.borrow_mut() = all.clone();
 
-        let lua_call = format_monitor_lua_call(&entry);
         if let (Some(bar), Some(lbl)) = (self.disp_status_bar.get(), self.disp_status_lbl.get()) {
             set_status_bar(
                 bar,
@@ -1889,36 +2066,71 @@ impl SettingsWindow {
         let st = self.clone();
         let out_name = entry.output.clone();
         spawn_async(
-            move || {
-                let rc = run_cmd_timeout(&["hyprctl", "eval", &lua_call], 4000, None);
-                let save_res = if rc.success() {
-                    write_monitors_dropin(&all).map_err(|e| e.to_string())
-                } else {
-                    Ok(())
-                };
-                (rc, save_res)
-            },
-            move |(rc, save_res)| {
+            move || apply_and_persist_monitor_dropin(&entry, &all, write_gen, 4000),
+            move |result| {
+                if matches!(result, MonitorApplyResult::Stale) {
+                    return;
+                }
+                if st.disp_gen.get() != ui_gen {
+                    match result {
+                        MonitorApplyResult::Stale | MonitorApplyResult::Applied { .. } => {}
+                        MonitorApplyResult::HyprFailed(ref rc) => {
+                            let err = summarize_cmd_err(rc, "hyprctl 应用显示器配置失败");
+                            eprintln!(
+                                "clarity-settings: superseded monitor apply failed for {out_name}: {err}"
+                            );
+                        }
+                        MonitorApplyResult::SaveFailed { ref err } => {
+                            eprintln!(
+                                "clarity-settings: superseded monitors.lua save failed for {out_name}: {err}"
+                            );
+                        }
+                    }
+                    return;
+                }
                 if let (Some(bar), Some(lbl)) =
                     (st.disp_status_bar.get(), st.disp_status_lbl.get())
                 {
-                    if !rc.success() {
-                        let err = summarize_cmd_err(&rc, "hyprctl 应用显示器配置失败");
-                        set_status_bar(bar, lbl, "error", &format!("{out_name} 设置失败：{err}"));
-                    } else if let Err(err) = save_res {
-                        set_status_bar(
-                            bar,
-                            lbl,
-                            "error",
-                            &format!("已实时生效，但写入 monitors.lua 失败：{err}"),
-                        );
-                    } else {
-                        set_status_bar(
-                            bar,
-                            lbl,
-                            "success",
-                            &format!("已应用并保存 {out_name} 的显示器配置"),
-                        );
+                    match result {
+                        MonitorApplyResult::Stale => return,
+                        MonitorApplyResult::HyprFailed(ref rc) => {
+                            let err = summarize_cmd_err(rc, "hyprctl 应用显示器配置失败");
+                            set_status_bar(
+                                bar,
+                                lbl,
+                                "error",
+                                &format!("{out_name} 设置失败：{err}"),
+                            );
+                        }
+                        MonitorApplyResult::SaveFailed { ref err } => {
+                            set_status_bar(
+                                bar,
+                                lbl,
+                                "error",
+                                &format!("已实时生效，但写入 monitors.lua 失败：{err}"),
+                            );
+                        }
+                        MonitorApplyResult::Applied {
+                            backup: Some(ref bak),
+                        } => {
+                            set_status_bar(
+                                bar,
+                                lbl,
+                                "success",
+                                &format!(
+                                    "已应用 {out_name} 配置；原文件非 Clarity 管理，已备份至 {}",
+                                    bak.display()
+                                ),
+                            );
+                        }
+                        MonitorApplyResult::Applied { backup: None } => {
+                            set_status_bar(
+                                bar,
+                                lbl,
+                                "success",
+                                &format!("已应用并保存 {out_name} 的显示器配置"),
+                            );
+                        }
                     }
                 }
                 st.refresh_displays();
@@ -1927,47 +2139,73 @@ impl SettingsWindow {
     }
 
     fn reset_displays(self: &Rc<Self>) {
-        if let Some(id) = self.disp_scale_timer.borrow_mut().take() {
+        let pending: Vec<glib::SourceId> = self
+            .disp_scale_timers
+            .borrow_mut()
+            .drain()
+            .map(|(_, (id, _))| id)
+            .collect();
+        for id in pending {
             id.remove();
         }
-        let outputs: Vec<String> = self
+        let ui_gen = self.disp_gen.get().wrapping_add(1);
+        self.disp_gen.set(ui_gen);
+        let reset_gen = next_monitors_write_gen();
+        let outputs: Vec<(String, Option<i64>)> = self
             .disp_monitors_cache
             .borrow()
             .iter()
-            .map(|m| m.output.clone())
+            .map(|m| (m.output.clone(), m.vrr.map(|_| 0)))
             .collect();
         if let (Some(bar), Some(lbl)) = (self.disp_status_bar.get(), self.disp_status_lbl.get()) {
             set_status_bar(bar, lbl, "info", "正在恢复显示器默认设置…");
         }
         let st = self.clone();
         spawn_async(
-            move || {
-                let rm = remove_monitors_dropin().map_err(|e| e.to_string());
-                for out in outputs {
-                    let call = format_monitor_lua_call(&MonitorDropinEntry {
-                        output: out,
-                        mode: "preferred".to_string(),
-                        position: "auto".to_string(),
-                        scale: 1.0,
-                        transform: 0,
-                        vrr: Some(0),
-                    });
-                    let _ = run_cmd_timeout(&["hyprctl", "eval", &call], 4000, None);
+            move || reset_and_remove_monitors_dropin(&outputs, reset_gen, 4000),
+            move |res| {
+                if matches!(res, MonitorResetResult::Stale) {
+                    return;
                 }
-                rm
-            },
-            move |rm| {
+                if st.disp_gen.get() != ui_gen {
+                    match res {
+                        MonitorResetResult::Reset { eval_errs } if eval_errs.is_empty() => {}
+                        MonitorResetResult::Reset { eval_errs } => eprintln!(
+                            "clarity-settings: superseded reset_displays eval errors: {}",
+                            eval_errs.join("；")
+                        ),
+                        MonitorResetResult::RemoveFailed(e) => {
+                            eprintln!("clarity-settings: superseded reset_displays failed: {e}")
+                        }
+                        MonitorResetResult::Stale => {}
+                    }
+                    return;
+                }
                 if let (Some(bar), Some(lbl)) =
                     (st.disp_status_bar.get(), st.disp_status_lbl.get())
                 {
-                    match rm {
-                        Ok(()) => set_status_bar(
+                    match res {
+                        MonitorResetResult::Reset { eval_errs } if eval_errs.is_empty() => {
+                            set_status_bar(
+                                bar,
+                                lbl,
+                                "success",
+                                "已恢复显示器默认配置并清除 monitors.lua",
+                            )
+                        }
+                        MonitorResetResult::Reset { eval_errs } => set_status_bar(
                             bar,
                             lbl,
-                            "success",
-                            "已恢复显示器默认配置并清除 monitors.lua",
+                            "error",
+                            &format!(
+                                "已清除 monitors.lua，但部分显示器实时重置失败：{}",
+                                eval_errs.join("；")
+                            ),
                         ),
-                        Err(e) => set_status_bar(bar, lbl, "error", &format!("恢复失败：{e}")),
+                        MonitorResetResult::RemoveFailed(e) => {
+                            set_status_bar(bar, lbl, "error", &format!("恢复失败：{e}"))
+                        }
+                        MonitorResetResult::Stale => {}
                     }
                 }
                 st.refresh_displays();
@@ -2446,7 +2684,13 @@ impl SettingsWindow {
         self.pwr_apply_timeout(pref_key, mins * 60);
     }
 
-    fn set_power_profile(&self, profile: &str) {
+    fn set_power_profile(self: &Rc<Self>, profile: &str) {
+        if !is_valid_power_profile(profile) {
+            if let Some(lbl) = self.pwr_msg_lbl.get() {
+                lbl.set_text("无效的性能模式名称");
+            }
+            return;
+        }
         let btns: Vec<(String, gtk::Button)> = self
             .pwr_profile_buttons
             .borrow()
@@ -2460,13 +2704,25 @@ impl SettingsWindow {
                 b.remove_css_class("active");
             }
         }
+        let st = self.clone();
         let prof = profile.to_string();
-        spawn_bg(move || {
-            let _ = run_cmd_timeout(&["powerprofilesctl", "set", &prof], 4000, None);
-        });
-        if let Some(lbl) = self.pwr_msg_lbl.get() {
-            lbl.set_text(&format!("已切换性能模式为 {profile}"));
-        }
+        let prof_done = prof.clone();
+        spawn_async(
+            move || run_cmd_timeout(&["powerprofilesctl", "set", &prof], 4000, None),
+            move |res| {
+                if res.success() {
+                    if let Some(lbl) = st.pwr_msg_lbl.get() {
+                        lbl.set_text(&format!("已切换性能模式为 {prof_done}"));
+                    }
+                } else {
+                    let err = summarize_cmd_err(&res, "powerprofilesctl 切换失败");
+                    if let Some(lbl) = st.pwr_msg_lbl.get() {
+                        lbl.set_text(&format!("切换性能模式失败：{err}"));
+                    }
+                    st.refresh_power();
+                }
+            },
+        );
     }
 
     fn pwr_reset_defaults(&self) {
@@ -2507,6 +2763,9 @@ impl SettingsWindow {
             let st = self.clone();
             dnd_sw.connect_state_set(move |_sw, state| {
                 if !st.syncing_controls.get() {
+                    if let Some(obj) = st.settings.borrow_mut().as_object_mut() {
+                        obj.insert("dndEnabled".to_string(), Value::Bool(state));
+                    }
                     push_shell_pref("dndEnabled", Value::Bool(state));
                 }
                 glib::Propagation::Proceed
@@ -2535,9 +2794,20 @@ impl SettingsWindow {
                 if st.syncing_controls.get() {
                     return;
                 }
-                let v = sc.value().round() as i64;
+                let v = (sc.value().round() as i64).clamp(1, 10);
                 lbl.set_text(&format!("{v} 条"));
-                push_shell_pref("toastCount", json!(v));
+                if let Some(obj) = st.settings.borrow_mut().as_object_mut() {
+                    obj.insert("toastCount".to_string(), json!(v));
+                }
+                if let Some((old_id, _)) = st.notif_tc_timer.borrow_mut().take() {
+                    old_id.remove();
+                }
+                let st2 = st.clone();
+                let sid = glib::timeout_add_local_once(Duration::from_millis(120), move || {
+                    *st2.notif_tc_timer.borrow_mut() = None;
+                    push_shell_pref("toastCount", json!(v));
+                });
+                *st.notif_tc_timer.borrow_mut() = Some((sid, v));
             });
         }
         let _ = self.notif_tc_scale.set(tc_scale.clone());
@@ -2554,12 +2824,23 @@ impl SettingsWindow {
     }
 
     pub(crate) fn refresh_notifications(self: &Rc<Self>) {
-        let s = read_settings();
+        let disk = read_settings();
+        let mem = self.settings.borrow();
+        let dnd = if mem.get("dndEnabled").is_some() {
+            json_bool(&mem, "dndEnabled", false)
+        } else {
+            json_bool(&disk, "dndEnabled", false)
+        };
+        let tc = if mem.get("toastCount").is_some() {
+            json_i64(&mem, "toastCount", 4).clamp(1, 10)
+        } else {
+            json_i64(&disk, "toastCount", 4).clamp(1, 10)
+        };
+        drop(mem);
         let prev = self.syncing_controls.replace(true);
         if let Some(sw) = self.notif_dnd_sw.get() {
-            sw.set_active(json_bool(&s, "dndEnabled", false));
+            sw.set_active(dnd);
         }
-        let tc = json_i64(&s, "toastCount", 4).clamp(1, 10);
         if let Some(sc) = self.notif_tc_scale.get() {
             sc.set_value(tc as f64);
         }
@@ -2619,6 +2900,8 @@ impl SettingsWindow {
                 }
                 let v = sc.value().round() as i64;
                 lbl.set_text(&format!("{v} 次/秒"));
+                st.kb_rate_dirty.set(true);
+                st.kb_gen.set(st.kb_gen.get().wrapping_add(1));
                 st.schedule_key_repeat_apply();
             });
         }
@@ -2650,6 +2933,8 @@ impl SettingsWindow {
                 }
                 let v = sc.value().round() as i64;
                 lbl.set_text(&format!("{v} ms"));
+                st.kb_delay_dirty.set(true);
+                st.kb_gen.set(st.kb_gen.get().wrapping_add(1));
                 st.schedule_key_repeat_apply();
             });
         }
@@ -2684,6 +2969,79 @@ impl SettingsWindow {
         box_
     }
 
+    pub(crate) fn flush_key_repeat_apply(self: &Rc<Self>) {
+        let initialized = self.kb_initialized.get();
+        let send_rate = initialized || self.kb_rate_dirty.get();
+        let send_delay = initialized || self.kb_delay_dirty.get();
+        if !send_rate && !send_delay {
+            return;
+        }
+        let rate = self
+            .kb_rate_scale
+            .get()
+            .map(|s| s.value().round() as i64)
+            .unwrap_or(25)
+            .clamp(10, 80);
+        let delay = self
+            .kb_delay_scale
+            .get()
+            .map(|s| s.value().round() as i64)
+            .unwrap_or(600)
+            .clamp(100, 1000);
+        let mut lua_fields = Vec::new();
+        {
+            let mut settings = self.settings.borrow_mut();
+            if send_rate {
+                if let Some(obj) = settings.as_object_mut() {
+                    obj.insert("keyRepeatRate".to_string(), json!(rate));
+                }
+                lua_fields.push(format!("repeat_rate={rate}"));
+            }
+            if send_delay {
+                if let Some(obj) = settings.as_object_mut() {
+                    obj.insert("keyRepeatDelay".to_string(), json!(delay));
+                }
+                lua_fields.push(format!("repeat_delay={delay}"));
+            }
+        }
+        if send_rate {
+            self.kb_rate_dirty.set(false);
+            push_shell_pref("keyRepeatRate", json!(rate));
+        }
+        if send_delay {
+            self.kb_delay_dirty.set(false);
+            push_shell_pref("keyRepeatDelay", json!(delay));
+        }
+        let arg = format!("hl.config({{input={{{}}}}})", lua_fields.join(","));
+        let msg = match (send_rate, send_delay) {
+            (true, true) => format!("已应用按键重复：{rate} 次/秒，延迟 {delay} ms"),
+            (true, false) => format!("已应用按键重复速率：{rate} 次/秒"),
+            (false, true) => format!("已应用按键重复延迟：{delay} ms"),
+            (false, false) => String::new(),
+        };
+        let st = self.clone();
+        spawn_async(
+            move || run_cmd_timeout(&["hyprctl", "eval", &arg], 2500, None),
+            move |res| {
+                if let (Some(bar), Some(lbl)) =
+                    (st.kb_page_status_bar.get(), st.kb_page_status_lbl.get())
+                {
+                    if res.success() {
+                        set_status_bar(bar, lbl, "success", &msg);
+                    } else {
+                        let err = summarize_cmd_err(&res, "无法实时应用按键重复参数");
+                        set_status_bar(
+                            bar,
+                            lbl,
+                            "error",
+                            &format!("已保存偏好，但 Hyprland 实时应用失败：{err}"),
+                        );
+                    }
+                }
+            },
+        );
+    }
+
     fn schedule_key_repeat_apply(self: &Rc<Self>) {
         if let Some(id) = self.kb_repeat_timer.borrow_mut().take() {
             id.remove();
@@ -2691,41 +3049,14 @@ impl SettingsWindow {
         let st = self.clone();
         let sid = glib::timeout_add_local_once(Duration::from_millis(120), move || {
             *st.kb_repeat_timer.borrow_mut() = None;
-            let rate = st
-                .kb_rate_scale
-                .get()
-                .map(|s| s.value().round() as i64)
-                .unwrap_or(25)
-                .clamp(10, 80);
-            let delay = st
-                .kb_delay_scale
-                .get()
-                .map(|s| s.value().round() as i64)
-                .unwrap_or(600)
-                .clamp(100, 1000);
-            push_shell_pref("keyRepeatRate", json!(rate));
-            push_shell_pref("keyRepeatDelay", json!(delay));
-            spawn_bg(move || {
-                let arg = format!(
-                    "hl.config({{input={{repeat_rate={rate},repeat_delay={delay}}}}})"
-                );
-                let _ = run_cmd_timeout(&["hyprctl", "eval", &arg], 2500, None);
-            });
-            if let (Some(bar), Some(lbl)) =
-                (st.kb_page_status_bar.get(), st.kb_page_status_lbl.get())
-            {
-                set_status_bar(
-                    bar,
-                    lbl,
-                    "success",
-                    &format!("已应用按键重复：{rate} 次/秒，延迟 {delay} ms"),
-                );
-            }
+            st.flush_key_repeat_apply();
         });
         *self.kb_repeat_timer.borrow_mut() = Some(sid);
     }
 
     pub(crate) fn refresh_keyboard(self: &Rc<Self>) {
+        let seq = self.kb_gen.get().wrapping_add(1);
+        self.kb_gen.set(seq);
         let st = self.clone();
         spawn_async(
             move || {
@@ -2733,12 +3064,13 @@ impl SettingsWindow {
                 let live_layout = query_hypr_option("input:kb_layout")
                     .as_ref()
                     .and_then(|v| hypr_opt_str(Some(v)));
-                let cur_layout = live_layout
+                let raw_layout = live_layout
                     .or_else(|| {
                         let saved = json_string_or_empty(&s, "kbLayout");
                         (!saved.trim().is_empty()).then_some(saved)
                     })
                     .unwrap_or_else(|| "us".to_string());
+                let cur_layout = normalize_xkb_layouts(&raw_layout).unwrap_or_else(|| "us".to_string());
                 let list_res = run_cmd_timeout(
                     &["localectl", "list-x11-keymap-layouts"],
                     4000,
@@ -2770,6 +3102,9 @@ impl SettingsWindow {
                 }
             },
             move |kr| {
+                if st.kb_gen.get() != seq {
+                    return;
+                }
                 let prev = st.syncing_controls.replace(true);
                 let labels: Vec<String> = kr
                     .layouts
@@ -2786,31 +3121,43 @@ impl SettingsWindow {
                 if let Some(dd) = st.kb_layout_dd.get() {
                     set_dropdown_items(dd, &labels, Some(sel_idx as u32));
                 }
-                if let Some(sc) = st.kb_rate_scale.get() {
-                    sc.set_value(kr.repeat_rate as f64);
+                if !st.kb_rate_dirty.get() {
+                    if let Some(sc) = st.kb_rate_scale.get() {
+                        sc.set_value(kr.repeat_rate as f64);
+                    }
+                    if let Some(lbl) = st.kb_rate_lbl.get() {
+                        lbl.set_text(&format!("{} 次/秒", kr.repeat_rate));
+                    }
                 }
-                if let Some(lbl) = st.kb_rate_lbl.get() {
-                    lbl.set_text(&format!("{} 次/秒", kr.repeat_rate));
+                if !st.kb_delay_dirty.get() {
+                    if let Some(sc) = st.kb_delay_scale.get() {
+                        sc.set_value(kr.repeat_delay as f64);
+                    }
+                    if let Some(lbl) = st.kb_delay_lbl.get() {
+                        lbl.set_text(&format!("{} ms", kr.repeat_delay));
+                    }
                 }
-                if let Some(sc) = st.kb_delay_scale.get() {
-                    sc.set_value(kr.repeat_delay as f64);
-                }
-                if let Some(lbl) = st.kb_delay_lbl.get() {
-                    lbl.set_text(&format!("{} ms", kr.repeat_delay));
-                }
+                st.kb_initialized.set(true);
                 st.syncing_controls.set(prev);
             },
         );
     }
 
     fn apply_kb_layout(self: &Rc<Self>, layout: String) {
-        if !layout
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ',' | '_' | '+' | '-'))
-        {
+        let Some(norm) = normalize_xkb_layouts(&layout) else {
+            if let (Some(bar), Some(lbl)) =
+                (self.kb_page_status_bar.get(), self.kb_page_status_lbl.get())
+            {
+                set_status_bar(bar, lbl, "error", "无效的键盘布局名称");
+            }
             return;
-        }
+        };
+        let layout = norm;
+        self.kb_gen.set(self.kb_gen.get().wrapping_add(1));
         *self.kb_layout_current.borrow_mut() = layout.clone();
+        if let Some(obj) = self.settings.borrow_mut().as_object_mut() {
+            obj.insert("kbLayout".to_string(), Value::String(layout.clone()));
+        }
         push_shell_pref("kbLayout", Value::String(layout.clone()));
         if let (Some(bar), Some(lbl)) =
             (self.kb_page_status_bar.get(), self.kb_page_status_lbl.get())
@@ -3007,46 +3354,444 @@ impl SettingsWindow {
         box_
     }
 
+    fn query_live_touchpad_options_timeout(timeout_ms: u64) -> (bool, bool, bool, f64) {
+        let s = read_settings();
+        let natural_scroll = hypr_opt_bool(
+            query_hypr_option_timeout("input:touchpad:natural_scroll", timeout_ms).as_ref(),
+        )
+        .unwrap_or_else(|| json_bool(&s, "touchpadNaturalScroll", true));
+        let tap_to_click = hypr_opt_bool(
+            query_hypr_option_timeout("input:touchpad:tap-to-click", timeout_ms).as_ref(),
+        )
+        .unwrap_or_else(|| json_bool(&s, "touchpadTapToClick", true));
+        let disable_while_typing = hypr_opt_bool(
+            query_hypr_option_timeout("input:touchpad:disable_while_typing", timeout_ms).as_ref(),
+        )
+        .unwrap_or_else(|| json_bool(&s, "touchpadDisableWhileTyping", true));
+        let sensitivity =
+            hypr_opt_f64(query_hypr_option_timeout("input:sensitivity", timeout_ms).as_ref())
+                .unwrap_or_else(|| json_f64(&s, "pointerSensitivity", 0.0))
+                .clamp(-1.0, 1.0);
+        let sensitivity = (sensitivity * 100.0).round() / 100.0;
+        let sensitivity = if sensitivity == 0.0 {
+            0.0
+        } else {
+            sensitivity
+        };
+        (natural_scroll, tap_to_click, disable_while_typing, sensitivity)
+    }
+
+    fn query_live_touchpad_options() -> (bool, bool, bool, f64) {
+        Self::query_live_touchpad_options_timeout(2500)
+    }
+
+    fn merge_live_touchpad_into_untouched(&self, nat: bool, tap: bool, dwt: bool, sens: f64) {
+        let sens = (sens.clamp(-1.0, 1.0) * 100.0).round() / 100.0;
+        let sens = if sens == 0.0 { 0.0 } else { sens };
+        let nat_dirty = self.tp_nat_dirty.get();
+        let tap_dirty = self.tp_tap_dirty.get();
+        let dwt_dirty = self.tp_dwt_dirty.get();
+        let sens_dirty = self.tp_sens_dirty.get();
+
+        let prev = self.syncing_controls.replace(true);
+        if !nat_dirty {
+            if let Some(sw) = self.tp_nat_scroll_sw.get() {
+                sw.set_active(nat);
+            }
+        }
+        if !tap_dirty {
+            if let Some(sw) = self.tp_tap_sw.get() {
+                sw.set_active(tap);
+            }
+        }
+        if !dwt_dirty {
+            if let Some(sw) = self.tp_dwt_sw.get() {
+                sw.set_active(dwt);
+            }
+        }
+        if !sens_dirty {
+            if let Some(sc) = self.tp_sens_scale.get() {
+                sc.set_value(sens);
+            }
+            if let Some(lbl) = self.tp_sens_lbl.get() {
+                lbl.set_text(&format!("{sens:+.2}"));
+            }
+        }
+        self.syncing_controls.set(prev);
+
+        if let Some(obj) = self.settings.borrow_mut().as_object_mut() {
+            if !nat_dirty {
+                obj.insert("touchpadNaturalScroll".to_string(), Value::Bool(nat));
+            }
+            if !tap_dirty {
+                obj.insert("touchpadTapToClick".to_string(), Value::Bool(tap));
+            }
+            if !dwt_dirty {
+                obj.insert("touchpadDisableWhileTyping".to_string(), Value::Bool(dwt));
+            }
+            if !sens_dirty {
+                obj.insert("pointerSensitivity".to_string(), json!(sens));
+            }
+        }
+    }
+
+    fn clear_touchpad_dirty(&self) {
+        self.tp_nat_dirty.set(false);
+        self.tp_tap_dirty.set(false);
+        self.tp_dwt_dirty.set(false);
+        self.tp_sens_dirty.set(false);
+    }
+
+    fn push_all_touchpad_prefs(
+        &self,
+        nat_scroll: bool,
+        tap: bool,
+        dwt: bool,
+        sens: f64,
+    ) {
+        let sens = (sens.clamp(-1.0, 1.0) * 100.0).round() / 100.0;
+        let sens = if sens == 0.0 { 0.0 } else { sens };
+        if let Some(obj) = self.settings.borrow_mut().as_object_mut() {
+            obj.insert("touchpadNaturalScroll".to_string(), Value::Bool(nat_scroll));
+            obj.insert("touchpadTapToClick".to_string(), Value::Bool(tap));
+            obj.insert("touchpadDisableWhileTyping".to_string(), Value::Bool(dwt));
+            obj.insert("pointerSensitivity".to_string(), json!(sens));
+            obj.insert("hasCustomTouchpad".to_string(), Value::Bool(true));
+        }
+        push_touchpad_prefs_batch(nat_scroll, tap, dwt, sens);
+    }
+
+    fn current_touchpad_values(
+        &self,
+        override_key: Option<(&str, bool)>,
+        override_sens: Option<f64>,
+    ) -> (bool, bool, bool, f64) {
+        let s = self.settings.borrow();
+        let mut nat = self
+            .tp_nat_scroll_sw
+            .get()
+            .map(|sw| sw.is_active())
+            .unwrap_or_else(|| json_bool(&s, "touchpadNaturalScroll", true));
+        let mut tap = self
+            .tp_tap_sw
+            .get()
+            .map(|sw| sw.is_active())
+            .unwrap_or_else(|| json_bool(&s, "touchpadTapToClick", true));
+        let mut dwt = self
+            .tp_dwt_sw
+            .get()
+            .map(|sw| sw.is_active())
+            .unwrap_or_else(|| json_bool(&s, "touchpadDisableWhileTyping", true));
+        let sens = override_sens.unwrap_or_else(|| {
+            self.tp_sens_scale
+                .get()
+                .map(|sc| sc.value())
+                .unwrap_or_else(|| json_f64(&s, "pointerSensitivity", 0.0))
+        });
+        if let Some((key, val)) = override_key {
+            match key {
+                "touchpadNaturalScroll" => nat = val,
+                "touchpadTapToClick" => tap = val,
+                "touchpadDisableWhileTyping" => dwt = val,
+                _ => {}
+            }
+        }
+        let sens = (sens.clamp(-1.0, 1.0) * 100.0).round() / 100.0;
+        let sens = if sens == 0.0 { 0.0 } else { sens };
+        (nat, tap, dwt, sens)
+    }
+
+    fn spawn_close_sensitivity_eval(val: f64) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let arg = format!("hl.config({{input={{sensitivity={val:.2}}}}})");
+            let res = run_cmd_timeout(&["hyprctl", "eval", &arg], 700, None);
+            if !res.success() {
+                eprintln!(
+                    "clarity-settings: close flush pointer sensitivity failed: {}",
+                    summarize_cmd_err(&res, "hyprctl eval failed")
+                );
+            }
+            let _ = tx.send(());
+        });
+        if rx.recv_timeout(Duration::from_millis(800)).is_err() {
+            eprintln!("clarity-settings: close flush pointer sensitivity timed out after 800ms");
+        }
+    }
+
+    pub(crate) fn flush_touchpad_on_close(self: &Rc<Self>, had_sens_timer: bool) {
+        if self.tp_initialized.get() {
+            let (nat, tap, dwt, val) = self.current_touchpad_values(None, None);
+            self.clear_touchpad_dirty();
+            self.push_all_touchpad_prefs(nat, tap, dwt, val);
+            if had_sens_timer {
+                Self::spawn_close_sensitivity_eval(val);
+            }
+            return;
+        }
+        let nat_dirty = self.tp_nat_dirty.get();
+        let tap_dirty = self.tp_tap_dirty.get();
+        let dwt_dirty = self.tp_dwt_dirty.get();
+        let sens_dirty = self.tp_sens_dirty.get();
+        let (cur_nat, cur_tap, cur_dwt, cur_sens) = self.current_touchpad_values(None, None);
+        self.clear_touchpad_dirty();
+        if nat_dirty && tap_dirty && dwt_dirty && sens_dirty {
+            push_touchpad_prefs_batch(cur_nat, cur_tap, cur_dwt, cur_sens);
+            if had_sens_timer {
+                Self::spawn_close_sensitivity_eval(cur_sens);
+            }
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_millis(700);
+            let s = read_settings();
+            let remaining_query_ms = || -> Option<u64> {
+                let rem = deadline.checked_duration_since(std::time::Instant::now())?;
+                let ms = rem.as_millis() as u64;
+                if ms == 0 {
+                    None
+                } else {
+                    Some(ms.min(350))
+                }
+            };
+            let nat = if nat_dirty {
+                cur_nat
+            } else {
+                remaining_query_ms()
+                    .and_then(|ms| {
+                        hypr_opt_bool(
+                            query_hypr_option_timeout("input:touchpad:natural_scroll", ms).as_ref(),
+                        )
+                    })
+                    .unwrap_or_else(|| json_bool(&s, "touchpadNaturalScroll", true))
+            };
+            let tap = if tap_dirty {
+                cur_tap
+            } else {
+                remaining_query_ms()
+                    .and_then(|ms| {
+                        hypr_opt_bool(
+                            query_hypr_option_timeout("input:touchpad:tap-to-click", ms).as_ref(),
+                        )
+                    })
+                    .unwrap_or_else(|| json_bool(&s, "touchpadTapToClick", true))
+            };
+            let dwt = if dwt_dirty {
+                cur_dwt
+            } else {
+                remaining_query_ms()
+                    .and_then(|ms| {
+                        hypr_opt_bool(
+                            query_hypr_option_timeout("input:touchpad:disable_while_typing", ms)
+                                .as_ref(),
+                        )
+                    })
+                    .unwrap_or_else(|| json_bool(&s, "touchpadDisableWhileTyping", true))
+            };
+            let sens = if sens_dirty {
+                cur_sens
+            } else {
+                remaining_query_ms()
+                    .and_then(|ms| {
+                        hypr_opt_f64(query_hypr_option_timeout("input:sensitivity", ms).as_ref())
+                    })
+                    .unwrap_or_else(|| json_f64(&s, "pointerSensitivity", 0.0))
+            };
+            let sens = (sens.clamp(-1.0, 1.0) * 100.0).round() / 100.0;
+            let sens = if sens == 0.0 { 0.0 } else { sens };
+            push_touchpad_prefs_batch(nat, tap, dwt, sens);
+            if had_sens_timer {
+                let eval_timeout_ms = (deadline + Duration::from_millis(400))
+                    .checked_duration_since(std::time::Instant::now())
+                    .map(|d| (d.as_millis() as u64).min(400))
+                    .unwrap_or(0);
+                if eval_timeout_ms > 0 {
+                    let arg = format!("hl.config({{input={{sensitivity={sens:.2}}}}})");
+                    let res = run_cmd_timeout(&["hyprctl", "eval", &arg], eval_timeout_ms, None);
+                    if !res.success() {
+                        eprintln!(
+                            "clarity-settings: close flush pointer sensitivity failed: {}",
+                            summarize_cmd_err(&res, "hyprctl eval failed")
+                        );
+                    }
+                } else {
+                    eprintln!(
+                        "clarity-settings: close flush pointer sensitivity skipped (budget exhausted)"
+                    );
+                }
+            }
+            let _ = tx.send(());
+        });
+        if rx.recv_timeout(Duration::from_millis(1200)).is_err() {
+            eprintln!("clarity-settings: close flush for touchpad timed out after 1200ms");
+        }
+    }
+
+    fn flush_pointer_sensitivity_apply(self: &Rc<Self>) {
+        let seq = self.tp_gen.get().wrapping_add(1);
+        self.tp_gen.set(seq);
+        let initialized = self.tp_initialized.get();
+        let (_, _, _, val) = self.current_touchpad_values(None, None);
+        if initialized {
+            self.clear_touchpad_dirty();
+            let (nat, tap, dwt, sens) = self.current_touchpad_values(None, Some(val));
+            self.push_all_touchpad_prefs(nat, tap, dwt, sens);
+        }
+        let st = self.clone();
+        spawn_async(
+            move || {
+                let live = if initialized {
+                    None
+                } else {
+                    Some(Self::query_live_touchpad_options())
+                };
+                let arg = format!("hl.config({{input={{sensitivity={val:.2}}}}})");
+                let res = run_cmd_timeout(&["hyprctl", "eval", &arg], 2500, None);
+                (live, res)
+            },
+            move |(live, res)| {
+                if let Some((live_nat, live_tap, live_dwt, live_sens)) = live {
+                    if !st.tp_initialized.get() {
+                        st.merge_live_touchpad_into_untouched(
+                            live_nat, live_tap, live_dwt, live_sens,
+                        );
+                        st.tp_initialized.set(true);
+                    }
+                    if st.tp_gen.get() == seq {
+                        let (nat, tap, dwt, sens) = st.current_touchpad_values(None, None);
+                        st.clear_touchpad_dirty();
+                        st.push_all_touchpad_prefs(nat, tap, dwt, sens);
+                    }
+                }
+                if st.tp_gen.get() == seq {
+                    if let (Some(bar), Some(slbl)) =
+                        (st.tp_status_bar.get(), st.tp_status_lbl.get())
+                    {
+                        if res.success() {
+                            set_status_bar(
+                                bar,
+                                slbl,
+                                "success",
+                                &format!("已将指针灵敏度调整为 {val:+.2}"),
+                            );
+                        } else {
+                            let err = summarize_cmd_err(&res, "无法实时应用指针灵敏度");
+                            set_status_bar(
+                                bar,
+                                slbl,
+                                "error",
+                                &format!("已保存偏好，但 Hyprland 实时应用失败：{err}"),
+                            );
+                        }
+                    }
+                } else if !res.success() {
+                    let err = summarize_cmd_err(&res, "无法实时应用指针灵敏度");
+                    eprintln!(
+                        "clarity-settings: superseded pointer sensitivity apply failed: {err}"
+                    );
+                }
+            },
+        );
+    }
+
     fn schedule_pointer_sensitivity_apply(self: &Rc<Self>, val: f64) {
+        self.tp_sens_dirty.set(true);
+        self.tp_gen.set(self.tp_gen.get().wrapping_add(1));
+        if let Some(obj) = self.settings.borrow_mut().as_object_mut() {
+            obj.insert("pointerSensitivity".to_string(), json!(val));
+        }
         if let Some(id) = self.tp_sens_timer.borrow_mut().take() {
             id.remove();
         }
         let st = self.clone();
         let sid = glib::timeout_add_local_once(Duration::from_millis(120), move || {
             *st.tp_sens_timer.borrow_mut() = None;
-            push_shell_pref("pointerSensitivity", json!(val));
-            spawn_bg(move || {
-                let arg = format!("hl.config({{input={{sensitivity={val:.2}}}}})");
-                let _ = run_cmd_timeout(&["hyprctl", "eval", &arg], 2500, None);
-            });
-            if let (Some(bar), Some(slbl)) =
-                (st.tp_status_bar.get(), st.tp_status_lbl.get())
-            {
-                set_status_bar(
-                    bar,
-                    slbl,
-                    "success",
-                    &format!("已将指针灵敏度调整为 {val:+.2}"),
-                );
-            }
+            st.flush_pointer_sensitivity_apply();
         });
         *self.tp_sens_timer.borrow_mut() = Some(sid);
     }
 
-    fn apply_touchpad_bool(&self, pref_key: &str, lua_field: &str, state: bool, msg: &str) {
-        push_shell_pref(pref_key, Value::Bool(state));
+    fn apply_touchpad_bool(
+        self: &Rc<Self>,
+        pref_key: &str,
+        lua_field: &str,
+        state: bool,
+        msg: &str,
+    ) {
+        match pref_key {
+            "touchpadNaturalScroll" => self.tp_nat_dirty.set(true),
+            "touchpadTapToClick" => self.tp_tap_dirty.set(true),
+            "touchpadDisableWhileTyping" => self.tp_dwt_dirty.set(true),
+            _ => {}
+        }
+        let seq = self.tp_gen.get().wrapping_add(1);
+        self.tp_gen.set(seq);
+        let initialized = self.tp_initialized.get();
+        if let Some(obj) = self.settings.borrow_mut().as_object_mut() {
+            obj.insert(pref_key.to_string(), Value::Bool(state));
+        }
+        if initialized {
+            let (nat, tap, dwt, sens) = self.current_touchpad_values(Some((pref_key, state)), None);
+            self.clear_touchpad_dirty();
+            self.push_all_touchpad_prefs(nat, tap, dwt, sens);
+        }
         let field = lua_field.to_string();
         let val_s = if state { "true" } else { "false" };
-        spawn_bg(move || {
-            let arg = format!("hl.config({{input={{touchpad={{{field}={val_s}}}}}}})");
-            let _ = run_cmd_timeout(&["hyprctl", "eval", &arg], 2500, None);
-        });
-        if let (Some(bar), Some(lbl)) = (self.tp_status_bar.get(), self.tp_status_lbl.get()) {
-            set_status_bar(bar, lbl, "success", msg);
-        }
+        let msg_ok = msg.to_string();
+        let st = self.clone();
+        spawn_async(
+            move || {
+                let live = if initialized {
+                    None
+                } else {
+                    Some(Self::query_live_touchpad_options())
+                };
+                let arg = format!("hl.config({{input={{touchpad={{{field}={val_s}}}}}}})");
+                let res = run_cmd_timeout(&["hyprctl", "eval", &arg], 2500, None);
+                (live, res)
+            },
+            move |(live, res)| {
+                if let Some((live_nat, live_tap, live_dwt, live_sens)) = live {
+                    if !st.tp_initialized.get() {
+                        st.merge_live_touchpad_into_untouched(
+                            live_nat, live_tap, live_dwt, live_sens,
+                        );
+                        st.tp_initialized.set(true);
+                    }
+                    if st.tp_gen.get() == seq {
+                        let (nat, tap, dwt, sens) = st.current_touchpad_values(None, None);
+                        st.clear_touchpad_dirty();
+                        st.push_all_touchpad_prefs(nat, tap, dwt, sens);
+                    }
+                }
+                if st.tp_gen.get() == seq {
+                    if let (Some(bar), Some(lbl)) =
+                        (st.tp_status_bar.get(), st.tp_status_lbl.get())
+                    {
+                        if res.success() {
+                            set_status_bar(bar, lbl, "success", &msg_ok);
+                        } else {
+                            let err = summarize_cmd_err(&res, "无法实时应用触摸板设置");
+                            set_status_bar(
+                                bar,
+                                lbl,
+                                "error",
+                                &format!("已保存偏好，但 Hyprland 实时应用失败：{err}"),
+                            );
+                        }
+                    }
+                } else if !res.success() {
+                    let err = summarize_cmd_err(&res, "无法实时应用触摸板设置");
+                    eprintln!("clarity-settings: superseded touchpad bool apply failed: {err}");
+                }
+            },
+        );
     }
 
     pub(crate) fn refresh_touchpad(self: &Rc<Self>) {
+        let seq = self.tp_gen.get().wrapping_add(1);
+        self.tp_gen.set(seq);
         let st = self.clone();
         spawn_async(
             move || {
@@ -3056,22 +3801,8 @@ impl SettingsWindow {
                         enabled = false;
                     }
                 }
-                let s = read_settings();
-                let natural_scroll = hypr_opt_bool(
-                    query_hypr_option("input:touchpad:natural_scroll").as_ref(),
-                )
-                .unwrap_or_else(|| json_bool(&s, "touchpadNaturalScroll", true));
-                let tap_to_click = hypr_opt_bool(
-                    query_hypr_option("input:touchpad:tap-to-click").as_ref(),
-                )
-                .unwrap_or_else(|| json_bool(&s, "touchpadTapToClick", true));
-                let disable_while_typing = hypr_opt_bool(
-                    query_hypr_option("input:touchpad:disable_while_typing").as_ref(),
-                )
-                .unwrap_or_else(|| json_bool(&s, "touchpadDisableWhileTyping", true));
-                let sensitivity = hypr_opt_f64(query_hypr_option("input:sensitivity").as_ref())
-                    .unwrap_or_else(|| json_f64(&s, "pointerSensitivity", 0.0))
-                    .clamp(-1.0, 1.0);
+                let (natural_scroll, tap_to_click, disable_while_typing, sensitivity) =
+                    Self::query_live_touchpad_options();
                 TouchpadRefresh {
                     enabled,
                     natural_scroll,
@@ -3081,26 +3812,21 @@ impl SettingsWindow {
                 }
             },
             move |tr| {
+                if st.tp_gen.get() != seq {
+                    return;
+                }
                 let prev = st.syncing_controls.replace(true);
                 if let Some(sw) = st.tp_sw.get() {
                     sw.set_active(tr.enabled);
                 }
-                if let Some(sw) = st.tp_nat_scroll_sw.get() {
-                    sw.set_active(tr.natural_scroll);
-                }
-                if let Some(sw) = st.tp_tap_sw.get() {
-                    sw.set_active(tr.tap_to_click);
-                }
-                if let Some(sw) = st.tp_dwt_sw.get() {
-                    sw.set_active(tr.disable_while_typing);
-                }
-                if let Some(sc) = st.tp_sens_scale.get() {
-                    sc.set_value(tr.sensitivity);
-                }
-                if let Some(lbl) = st.tp_sens_lbl.get() {
-                    lbl.set_text(&format!("{:+.2}", tr.sensitivity));
-                }
                 st.syncing_controls.set(prev);
+                st.merge_live_touchpad_into_untouched(
+                    tr.natural_scroll,
+                    tr.tap_to_click,
+                    tr.disable_while_typing,
+                    tr.sensitivity,
+                );
+                st.tp_initialized.set(true);
             },
         );
     }
@@ -3223,6 +3949,8 @@ impl SettingsWindow {
     }
 
     pub(crate) fn refresh_fonts(self: &Rc<Self>) {
+        let seq = self.fonts_gen.get().wrapping_add(1);
+        self.fonts_gen.set(seq);
         let st = self.clone();
         spawn_async(
             move || {
@@ -3289,6 +4017,9 @@ impl SettingsWindow {
                 }
             },
             move |fr| {
+                if st.fonts_gen.get() != seq {
+                    return;
+                }
                 let prev = st.syncing_controls.replace(true);
                 let ui_idx = fr
                     .all_fonts
@@ -3355,6 +4086,7 @@ impl SettingsWindow {
     }
 
     fn apply_font_selection(&self, key: &str, value: String) {
+        self.fonts_gen.set(self.fonts_gen.get().wrapping_add(1));
         match key {
             "uiFont" => *self.font_ui_cur.borrow_mut() = value.clone(),
             "monoFont" => *self.font_mono_cur.borrow_mut() = value.clone(),
@@ -3377,7 +4109,18 @@ impl SettingsWindow {
                 (self.font_status_bar.get(), self.font_status_lbl.get())
             {
                 match fc_res {
-                    Ok(()) => {
+                    Ok(Some(bak)) => {
+                        set_status_bar(
+                            bar,
+                            lbl,
+                            "success",
+                            &format!(
+                                "已应用字体：{cjk}；原 fontconfig 非 Clarity 管理，已备份至 {}",
+                                bak.display()
+                            ),
+                        );
+                    }
+                    Ok(None) => {
                         let shown = if cjk.is_empty() {
                             "已恢复系统默认 CJK 字体配置".to_string()
                         } else {
@@ -3408,7 +4151,33 @@ impl SettingsWindow {
         }
     }
 
+    pub(crate) fn sync_font_dropdown_value(
+        dd: &gtk::DropDown,
+        list_cell: &std::cell::RefCell<Vec<String>>,
+        target: &str,
+        empty_label: Option<&str>,
+    ) {
+        let mut list = list_cell.borrow_mut();
+        if let Some(pos) = list.iter().position(|f| f == target) {
+            dd.set_selected(pos as u32);
+            return;
+        }
+        list.insert(0, target.to_string());
+        let labels: Vec<String> = list
+            .iter()
+            .map(|f| {
+                if f.is_empty() {
+                    empty_label.unwrap_or("系统默认 (Fontconfig)").to_string()
+                } else {
+                    f.clone()
+                }
+            })
+            .collect();
+        set_dropdown_items(dd, &labels, Some(0));
+    }
+
     fn reset_fonts(self: &Rc<Self>) {
+        self.fonts_gen.set(self.fonts_gen.get().wrapping_add(1));
         if let Some(obj) = self.settings.borrow_mut().as_object_mut() {
             obj.insert("uiFont".to_string(), Value::String("Inter".to_string()));
             obj.insert(
@@ -3420,15 +4189,40 @@ impl SettingsWindow {
         *self.font_ui_cur.borrow_mut() = "Inter".to_string();
         *self.font_mono_cur.borrow_mut() = "JetBrains Mono".to_string();
         *self.font_cjk_cur.borrow_mut() = String::new();
-        let _ = write_cjk_fontconfig("Inter", "JetBrains Mono", "");
+        let fc_res = write_cjk_fontconfig("Inter", "JetBrains Mono", "");
         push_shell_pref("uiFont", Value::String("Inter".to_string()));
         push_shell_pref("monoFont", Value::String("JetBrains Mono".to_string()));
         push_shell_pref("cjkFont", Value::String(String::new()));
         self.reload_css();
-        if let (Some(bar), Some(lbl)) = (self.font_status_bar.get(), self.font_status_lbl.get()) {
-            set_status_bar(bar, lbl, "success", "已恢复默认字体设置");
+
+        let prev = self.syncing_controls.replace(true);
+        if let Some(dd) = self.font_ui_dd.get() {
+            Self::sync_font_dropdown_value(dd, &self.font_ui_list, "Inter", None);
         }
-        self.refresh_fonts();
+        if let Some(dd) = self.font_mono_dd.get() {
+            Self::sync_font_dropdown_value(dd, &self.font_mono_list, "JetBrains Mono", None);
+        }
+        if let Some(dd) = self.font_cjk_dd.get() {
+            Self::sync_font_dropdown_value(
+                dd,
+                &self.font_cjk_list,
+                "",
+                Some("系统默认 (Fontconfig)"),
+            );
+        }
+        self.syncing_controls.set(prev);
+
+        if let (Some(bar), Some(lbl)) = (self.font_status_bar.get(), self.font_status_lbl.get()) {
+            match fc_res {
+                Ok(_) => set_status_bar(bar, lbl, "success", "已恢复默认字体设置"),
+                Err(err) => set_status_bar(
+                    bar,
+                    lbl,
+                    "error",
+                    &format!("已恢复默认字体，但清除 fontconfig 失败：{err}"),
+                ),
+            }
+        }
     }
 
     // =========================================================================
@@ -3496,7 +4290,10 @@ impl SettingsWindow {
         {
             let st = self.clone();
             ntp_sw.connect_state_set(move |_sw, state| {
-                if !st.syncing_controls.get() && !st.lang_busy.get() {
+                if !st.syncing_controls.get() {
+                    if st.lang_busy.get() {
+                        return glib::Propagation::Stop;
+                    }
                     st.apply_system_ntp(state);
                 }
                 glib::Propagation::Proceed
@@ -3516,6 +4313,9 @@ impl SettingsWindow {
             let st = self.clone();
             sw24.connect_state_set(move |_sw, state| {
                 if !st.syncing_controls.get() {
+                    if let Some(obj) = st.settings.borrow_mut().as_object_mut() {
+                        obj.insert("use24h".to_string(), Value::Bool(state));
+                    }
                     push_shell_pref("use24h", Value::Bool(state));
                     if let (Some(bar), Some(lbl)) =
                         (st.lang_status_bar.get(), st.lang_status_lbl.get())
@@ -3576,6 +4376,8 @@ impl SettingsWindow {
         if self.lang_busy.get() {
             return;
         }
+        let seq = self.lang_gen.get().wrapping_add(1);
+        self.lang_gen.set(seq);
         let st = self.clone();
         spawn_async(
             move || {
@@ -3657,6 +4459,9 @@ impl SettingsWindow {
                 }
             },
             move |lr| {
+                if st.lang_busy.get() || st.lang_gen.get() != seq {
+                    return;
+                }
                 let prev = st.syncing_controls.replace(true);
                 let lang_labels: Vec<String> = lr
                     .locales
@@ -3698,8 +4503,14 @@ impl SettingsWindow {
                 if let Some(sw) = st.ntp_sw.get() {
                     sw.set_active(lr.ntp_enabled);
                 }
+                let use24h = st
+                    .settings
+                    .borrow()
+                    .get("use24h")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(lr.use24h);
                 if let Some(sw) = st.use24h_sw.get() {
-                    sw.set_active(lr.use24h);
+                    sw.set_active(use24h);
                 }
                 st.syncing_controls.set(prev);
             },
@@ -3707,6 +4518,7 @@ impl SettingsWindow {
     }
 
     fn apply_system_locale(self: &Rc<Self>, locale: String) {
+        self.lang_gen.set(self.lang_gen.get().wrapping_add(1));
         self.set_lang_busy(true);
         if let (Some(bar), Some(lbl)) = (self.lang_status_bar.get(), self.lang_status_lbl.get()) {
             set_status_bar(
@@ -3753,6 +4565,11 @@ impl SettingsWindow {
                 }
                 match env_res {
                     Ok(()) => (true, String::new(), has_localectl),
+                    Err(e) if !has_localectl => (
+                        false,
+                        format!("写入用户 environment.d 失败：{e}"),
+                        false,
+                    ),
                     Err(e) => (
                         true,
                         format!("系统语言已更新，但写入用户 environment.d 失败：{e}"),
@@ -3809,6 +4626,23 @@ impl SettingsWindow {
     }
 
     fn apply_system_timezone(self: &Rc<Self>, tz: String) {
+        if !is_valid_timezone(&tz) {
+            if let (Some(bar), Some(lbl)) =
+                (self.lang_status_bar.get(), self.lang_status_lbl.get())
+            {
+                set_status_bar(bar, lbl, "error", "无效的时区名称");
+            }
+            let prev_tz = self.tz_current.borrow().clone();
+            if let Some(pos) = self.tz_names.borrow().iter().position(|t| *t == prev_tz) {
+                let prev = self.syncing_controls.replace(true);
+                if let Some(dd) = self.tz_dd.get() {
+                    dd.set_selected(pos as u32);
+                }
+                self.syncing_controls.set(prev);
+            }
+            return;
+        }
+        self.lang_gen.set(self.lang_gen.get().wrapping_add(1));
         self.set_lang_busy(true);
         if let (Some(bar), Some(lbl)) = (self.lang_status_bar.get(), self.lang_status_lbl.get()) {
             set_status_bar(
@@ -3857,6 +4691,7 @@ impl SettingsWindow {
     }
 
     fn apply_system_ntp(self: &Rc<Self>, enabled: bool) {
+        self.lang_gen.set(self.lang_gen.get().wrapping_add(1));
         self.set_lang_busy(true);
         if let (Some(bar), Some(lbl)) = (self.lang_status_bar.get(), self.lang_status_lbl.get()) {
             set_status_bar(
@@ -4040,5 +4875,74 @@ inter
             timed_out: false,
         };
         assert!(summarize_cmd_err(&denied, "fallback").contains("权限认证"));
+    }
+
+    #[test]
+    fn normalize_locale_name_handles_utf8_with_modifier() {
+        assert_eq!(
+            normalize_locale_name("sr_RS.utf8@latin").as_deref(),
+            Some("sr_RS.UTF-8@latin")
+        );
+        assert_eq!(
+            normalize_locale_name("ca_ES.UTF8@valencia").as_deref(),
+            Some("ca_ES.UTF-8@valencia")
+        );
+        let locs = parse_locales("", "sr_RS.utf8@latin\nPOSIX\n", "sr_RS.utf8@latin");
+        assert_eq!(locs, vec!["sr_RS.UTF-8@latin"]);
+    }
+
+    #[test]
+    fn parse_timezones_and_power_profiles_reject_leading_dash_and_traversal() {
+        let tzs = parse_timezones("-set-timezone\n../evil\nAsia/Tokyo\nBad\x07Tz\n", "--help");
+        assert_eq!(tzs, vec!["Asia/Tokyo"]);
+        assert!(!is_valid_timezone("-foo"));
+        assert!(!is_valid_timezone("Asia/../UTC"));
+        assert!(!is_valid_timezone("Asia/Tokyo\n"));
+        assert!(is_valid_timezone("Asia/Shanghai"));
+
+        let profs = parse_power_profiles("  -bad:\n  balanced:\n  --flag:\n  power-saver:\n");
+        assert_eq!(profs, vec!["power-saver", "balanced"]);
+        assert!(!is_valid_power_profile("-bad"));
+        assert!(!is_valid_desktop_id("-bad.desktop"));
+        assert!(!is_valid_desktop_id("a/b.desktop"));
+        assert!(is_valid_desktop_id("io.clarity.Files.desktop"));
+    }
+
+    #[test]
+    fn parse_x11_layouts_normalizes_comma_space() {
+        assert_eq!(normalize_xkb_layouts("us, ru").as_deref(), Some("us,ru"));
+        assert_eq!(
+            normalize_xkb_layouts(" us , de , fr ").as_deref(),
+            Some("us,de,fr")
+        );
+        assert_eq!(normalize_xkb_layouts("us;rm -rf"), None);
+        let lays = parse_x11_layouts("us, ru\nde\n", "us, jp");
+        assert!(lays.contains(&"us,ru".to_string()));
+        assert!(lays.contains(&"us,jp".to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_zoneinfo_dir_handles_symlink_loops_and_caps_depth() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("clarity-zoneinfo-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let deep = root.join("A/B/C/D/E/F");
+        std::fs::create_dir_all(&deep).expect("create nested dirs");
+        std::fs::write(root.join("A/Zone1"), b"tz").expect("write Zone1");
+        std::fs::write(deep.join("TooDeep"), b"tz").expect("write TooDeep");
+        // Create symlink loop pointing back to root and parent dir.
+        let _ = symlink(&root, root.join("A/loop"));
+        let _ = symlink(&root.join("A"), root.join("A/B/self_loop"));
+        // Valid symlink to leaf file.
+        let _ = symlink(root.join("A/Zone1"), root.join("A/AliasZone"));
+
+        let list = scan_zoneinfo_dir(&root, 4);
+        assert!(list.contains(&"A/Zone1".to_string()));
+        assert!(list.contains(&"A/AliasZone".to_string()));
+        assert!(list.contains(&"UTC".to_string()));
+        assert!(!list.iter().any(|z| z.ends_with("TooDeep")));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -1,0 +1,44 @@
+- `VERDICT`: `PASS`
+- `LENS`: `Impact & Related-Code`
+- `FILES_INSPECTED`:
+  - `/home/xthintain/gitRepo/clarity-shell/docx/settings-configurable-audit/runs/2027-01-02T06-44-51/review/round-4/delta.patch`
+  - `/home/xthintain/gitRepo/clarity-shell/docx/settings-configurable-audit/runs/2027-01-02T06-44-51/review/round-4/diff.patch` (summary/first 800 lines + direct full/targeted reads of changed files)
+  - `/home/xthintain/gitRepo/clarity-shell/docx/settings-configurable-audit/runs/2027-01-02T06-44-51/review/round-3/FINDINGS.md`
+  - `/home/xthintain/gitRepo/clarity-shell/docx/settings-configurable-audit/plan/SPEC.md`
+  - `/home/xthintain/gitRepo/clarity-shell/docx/settings-configurable-audit/plan/PLAN.md`
+  - `/home/xthintain/gitRepo/clarity-shell/docx/settings-configurable-audit/tasks/T005-fix-r2-clarity-settings.md` (lines 1-30)
+  - `/home/xthintain/gitRepo/clarity-shell/docx/settings-configurable-audit/tasks/T006-fix-r2-quickshell.md` (lines 1-45)
+  - `/home/xthintain/gitRepo/clarity-shell/docx/settings-configurable-audit/tasks/T007-fix-r2-refresh-cycle.md` (lines 1-30)
+  - `/home/xthintain/gitRepo/clarity-shell/apps/clarity-settings/src/pages_core.rs` (lines 1550-1640, 2050-2230, 2845-3780)
+  - `/home/xthintain/gitRepo/clarity-shell/apps/clarity-settings/src/prefs.rs` (lines 600-795, 850-1195, 1470-1630)
+  - `/home/xthintain/gitRepo/clarity-shell/apps/clarity-settings/src/window.rs` (lines 1320-1660)
+  - `/home/xthintain/gitRepo/clarity-shell/apps/clarity-settings/src/widgets.rs` (lines 100-252)
+  - `/home/xthintain/gitRepo/clarity-shell/apps/clarity-settings/src/pages_managers.rs` (via `git diff`)
+  - `/home/xthintain/gitRepo/clarity-shell/quickshell/shell.qml` (lines 1-800)
+  - `/home/xthintain/gitRepo/clarity-shell/quickshell/ShellState.qml` (full)
+  - `/home/xthintain/gitRepo/clarity-shell/quickshell/Ipc.qml` (lines 150-400, 1400-1650)
+  - `/home/xthintain/gitRepo/clarity-shell/quickshell/Theme.qml` (lines 370-414)
+  - `/home/xthintain/gitRepo/clarity-shell/quickshell/panels/PowerPanel.qml` (full)
+  - `/home/xthintain/gitRepo/clarity-shell/quickshell/panels/ControlCenter.qml` (lines 1-100)
+  - `/home/xthintain/gitRepo/clarity-shell/quickshell/panels/AudioPanel.qml` (lines 1-100)
+  - `/home/xthintain/gitRepo/clarity-shell/quickshell/panels/MediaCard.qml` (lines 1-100)
+  - `/home/xthintain/gitRepo/clarity-shell/hypr/scripts/refresh-cycle.sh` (full)
+  - `/home/xthintain/gitRepo/clarity-shell/install.sh` (lines 1185-1275)
+- `PRIOR_FINDINGS_CHECK`:
+  - `R3-01`: `VERIFIED_FIXED` — `quickshell/shell.qml:202-204` (`buildSettingsPayload`) always writes `hasCustomKeyRepeat` and `hasCustomTouchpad` alongside the preference values. `apps/clarity-settings/src/window.rs:1538-1639` gates `kbLayout` on `prev.get("kbLayout") != merged.get("kbLayout")`, key-repeat sync on `has_custom_repeat && (prev.get(k) != merged.get(k) || !prev_custom_repeat)` (plus timer/grace/dirty guards), and touchpad sync on `has_custom_tp && (prev.get(k) != merged.get(k) || !prev_custom_tp)` (plus timer/grace/dirty guards). Field names, defaults, and clamped ranges match across Rust and QML.
+  - `R3-02`: `VERIFIED_FIXED` — `window.rs:1344-1357` calls `flush_touchpad_on_close(had_sens_timer)` whenever `tp_sens_timer` was `Some` OR any `tp_{nat,tap,dwt,sens}_dirty` flag is set. `pages_core.rs:3497-3555` skips the redundant sensitivity `hyprctl eval` when `had_sens_timer` is `false` and merges dirty values over live Hyprland options before `push_touchpad_prefs_batch` when uninitialized.
+  - `R3-03`: `VERIFIED_FIXED` — `remove_monitors_dropin` is replaced by `reset_and_remove_monitors_dropin` (`prefs.rs:769-798`), which holds `MONITORS_DROPIN_STATE` across drop-in removal, `fence_reset(reset_gen)`, and the default `hyprctl eval` loop. Repo-wide grep (excluding `target/`) confirmed zero remaining callers of `remove_monitors_dropin` or `flush_pointer_sensitivity_sync`. `reset_displays()` (`pages_core.rs:2165-2209`) guards status-bar updates and `refresh_displays()` with `st.disp_gen.get() == ui_gen`.
+  - `R3-04`: `VERIFIED_FIXED` — `apply_monitor_entry` (`pages_core.rs:2074-2136`) returns early when `st.disp_gen.get() != ui_gen` (logging superseded `HyprFailed`/`SaveFailed` to stderr). Touchpad sensitivity and bool completions (`pages_core.rs:3593-3619`, `3694-3713`) gate status-bar updates strictly on `st.tp_gen.get() == seq` and log superseded failures to stderr.
+  - `R3-05`: `VERIFIED_FIXED` — `window.rs:1429-1438` includes all 6 dirty flags (`kb_rate_dirty`, `kb_delay_dirty`, `tp_sens_dirty`, `tp_nat_dirty`, `tp_tap_dirty`, `tp_dwt_dirty`) in `locally_pending`.
+  - `R3-06`: `VERIFIED_FIXED` — `window.rs:1538-1557` normalizes external `kbLayout` updates, updates `kb_layout_current`, inserts missing layouts (e.g., `"us,cn"`) into `kb_layouts`, and refreshes `kb_layout_dd` via `set_dropdown_items` under `syncing_controls = true`.
+  - `R3-07`: `VERIFIED_FIXED` — `classify_thunar_mask_action` (`prefs.rs:1007-1013`) matches `"io.clarity.Files.desktop"`, `"thunar.desktop"`, and `"org.xfce.Thunar.desktop"` case-sensitively, matching `sync_file_manager_dbus_service_at` (`prefs.rs:911`) and `install.sh:1187`. `sync_file_manager_dbus_service` (`prefs.rs:1084-1193`) returns `io::Error` (surfaced as a UI warning in `pages_core.rs:1589-1590`) when `systemctl` is missing or `systemctl --user list-units` fails while masking or unmasking an existing mask symlink, and passes `--runtime` when `ThunarMaskState::MaskedRuntime` is detected.
+  - `R3-08`: `VERIFIED_FIXED` — Close-time monitor and touchpad Hyprland calls run on worker threads with bounded per-command timeouts (`400 ms` / `700 ms` / `800 ms`) and bounded `recv_timeout` deadlines (`800 ms` / `1200 ms` / `1500 ms`) in `window.rs:1367-1399` and `pages_core.rs:3497-3555`.
+  - `R3-09`: `VERIFIED_FIXED` — `quickshell/panels/PowerPanel.qml:46-57` wraps `bodyCol` in a `Flickable` matching `ControlCenter.qml:54-65` (`anchors { fill: parent; margins: Theme.spaceLg }`, `clip: true`, `contentWidth: width`, `contentHeight: bodyCol.implicitHeight`, `interactive: contentHeight > height`, `boundsBehavior: Flickable.StopAtBounds`). `qmllint-qt6` reported zero warnings on the new `Flickable` lines.
+  - `R3-10`: `VERIFIED_FIXED` — `hypr/scripts/refresh-cycle.sh:130-209` tracks `brace_depth` inside `check_block()`, skips nested short strings/long brackets/comments, and only matches `output =` and `vrr =` at `brace_depth == 1`. Verified with `sh -n` and targeted `awk` tests covering nested tables, braces inside short strings/long brackets/comments, escaped quotes, and 3-level nesting (all 21 realistic cases passed).
+- `FINDINGS`: `none`
+- `INFO_NOTES`:
+  - **Owned paths**: Wave 4 delta strictly modified `apps/clarity-settings/src/{pages_core.rs,prefs.rs,window.rs}` (`T005`), `quickshell/panels/PowerPanel.qml` (`T006`), and `hypr/scripts/refresh-cycle.sh` (`T007`). Full `git diff --name-only` contains no unowned files.
+  - **Defensive `RefMut` scope (`window.rs:1545-1555`)**: `let mut layouts = self.kb_layouts.borrow_mut();` remains held across `set_dropdown_items(dd, &labels, Some(0))`. This is safe today because `syncing_controls` is `true` and `kb_layout_dd`'s `connect_selected_notify` returns before borrowing `kb_layouts`; dropping `layouts` before calling `set_dropdown_items` would be a minor defensive improvement in future refactors.
+  - **Hung-Hyprland close trade-off (`pages_core.rs:3497-3555` + `window.rs:1355-1404`)**: If `query_live_touchpad_options_timeout(400)` takes >1200 ms on a hung compositor, `flush_touchpad_on_close` returns before `push_touchpad_prefs_batch` is enqueued and `flush_pref_queue(1200ms)` runs first. This is an acceptable bounded-shutdown trade-off vs stalling window close >12 s.
+  - **Dual persistent+runtime `thunar.service` mask (`prefs.rs:1015-1028, 1164-1188`)**: Standard `mask --now` only creates a persistent `/dev/null` symlink; if a unit were manually masked both persistently and at runtime simultaneously, a single unmask pass only clears the persistent symlink (leaving `masked-runtime`).
+  - **Non-blocking hygiene check**: `pref_worker_loop(pq)`, `-0.0` sensitivity normalization, and the `apply_and_persist_monitor_dropin_short_circuits_stale_gen` unit test are all present and clean.

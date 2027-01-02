@@ -3,6 +3,7 @@
 // Layout, colours and state live in panels/ and the Theme/Motion singletons.
 import QtQuick
 import Quickshell
+import Quickshell.Hyprland
 import Quickshell.Io
 import Quickshell.Services.Notifications
 import "."
@@ -159,8 +160,16 @@ ShellRoot {
         id: settingsWriter
         stdinEnabled: true
         command: ["sh", "-c",
-            "mkdir -p \"$1\" && tmp=\"$2.tmp.$$\" && IFS= read -r data "
-            + "&& printf '%s\\n' \"$data\" > \"$tmp\" && mv -f \"$tmp\" \"$2\"",
+            "mkdir -p \"$1\" || exit 1; "
+            + "IFS= read -r data || exit 1; "
+            + "tmp=\"$2.tmp.$$\"; "
+            + "trap 'rm -f \"$tmp\"' EXIT; "
+            + "trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP; "
+            + "if command -v flock >/dev/null 2>&1; then "
+            + "  exec 9>\"$2.lock\" || exit 1; "
+            + "  flock -x 9 || exit 1; "
+            + "fi; "
+            + "printf '%s\\n' \"$data\" > \"$tmp\" && mv -f \"$tmp\" \"$2\"",
             "_", root.settingsDir, root.settingsPath]
         onStarted: settingsWriter.write(root._pendingSettingsJson + "\n")
         onExited: function (code) {
@@ -238,7 +247,15 @@ ShellRoot {
         settingsSaveTimer.stop();
         var payload = root.buildSettingsPayload();
         Quickshell.execDetached(["sh", "-c",
-            "mkdir -p \"$1\" && tmp=\"$2.tmp.$$\" && printf '%s\\n' \"$3\" > \"$tmp\" && mv -f \"$tmp\" \"$2\"",
+            "mkdir -p \"$1\" || exit 1; "
+            + "tmp=\"$2.tmp.$$\"; "
+            + "trap 'rm -f \"$tmp\"' EXIT; "
+            + "trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP; "
+            + "if command -v flock >/dev/null 2>&1; then "
+            + "  exec 9>\"$2.lock\" || exit 1; "
+            + "  flock -x 9 || exit 1; "
+            + "fi; "
+            + "printf '%s\\n' \"$3\" > \"$tmp\" && mv -f \"$tmp\" \"$2\"",
             "_", root.settingsDir, root.settingsPath, payload]);
     }
 
@@ -292,8 +309,9 @@ ShellRoot {
             ShellState.keyRepeatDelay = Math.max(100, Math.min(1000, Math.round(data.keyRepeatDelay)));
         if (typeof data.hasCustomKeyRepeat === "boolean")
             ShellState.hasCustomKeyRepeat = data.hasCustomKeyRepeat;
-        if (typeof data.kbLayout === "string" && /^[A-Za-z0-9,_+-]*$/.test(data.kbLayout.trim()))
-            ShellState.kbLayout = data.kbLayout.trim();
+        if (typeof data.kbLayout === "string") {
+            ShellState.kbLayout = root._normalizeKbLayout(data.kbLayout);
+        }
         if (typeof data.hasCustomTouchpad === "boolean")
             ShellState.hasCustomTouchpad = data.hasCustomTouchpad;
         if (typeof data.touchpadNaturalScroll === "boolean")
@@ -404,6 +422,36 @@ ShellRoot {
                 touchpadApplyTimer.restart();
             }
             root.scheduleSettingsSave();
+        }
+        function onTouchpadBatchRequested(batch) {
+            if (!batch || typeof batch !== "object")
+                return;
+            var prevRestoring = root._restoringSettings;
+            root._restoringSettings = true;
+            var changed = false;
+            if (Object.prototype.hasOwnProperty.call(batch, "touchpadNaturalScroll")) {
+                ShellState.touchpadNaturalScroll = batch.touchpadNaturalScroll;
+                changed = true;
+            }
+            if (Object.prototype.hasOwnProperty.call(batch, "touchpadTapToClick")) {
+                ShellState.touchpadTapToClick = batch.touchpadTapToClick;
+                changed = true;
+            }
+            if (Object.prototype.hasOwnProperty.call(batch, "touchpadDisableWhileTyping")) {
+                ShellState.touchpadDisableWhileTyping = batch.touchpadDisableWhileTyping;
+                changed = true;
+            }
+            if (Object.prototype.hasOwnProperty.call(batch, "pointerSensitivity")) {
+                ShellState.pointerSensitivity = batch.pointerSensitivity;
+                changed = true;
+            }
+            if (changed)
+                ShellState.hasCustomTouchpad = true;
+            root._restoringSettings = prevRestoring;
+            if (changed && !root._restoringSettings && root._diskLoaded) {
+                touchpadApplyTimer.restart();
+                root.saveSettingsNow();
+            }
         }
         function onFlushSettingsRequested() {
             root.flushSettingsDetached();
@@ -567,12 +615,56 @@ ShellRoot {
             + ",repeat_delay=" + ShellState.keyRepeatDelay + "}})"]);
     }
 
+    function _normalizeKbLayout(raw) {
+        var text = String(raw === undefined || raw === null ? "" : raw).trim();
+        if (text === "")
+            return "";
+        var parts = text.split(",");
+        var out = [];
+        for (var i = 0; i < parts.length; i++) {
+            var seg = parts[i].trim();
+            if (seg === "")
+                continue;
+            if (!/^[A-Za-z0-9_+-]+$/.test(seg))
+                return "";
+            out.push(seg);
+        }
+        return out.join(",");
+    }
+
     function applyKbLayout() {
-        var kb = String(ShellState.kbLayout || "").trim();
-        if (kb === "" || !/^[A-Za-z0-9,_+-]+$/.test(kb))
+        var kb = root._normalizeKbLayout(ShellState.kbLayout);
+        if (kb === "")
             return;
         Quickshell.execDetached(["hyprctl", "eval",
             "hl.config({input={kb_layout=\"" + kb + "\"}})"]);
+    }
+
+    // Hyprland resets runtime `hl.config(...)` overrides on `hyprctl reload`;
+    // re-apply persisted compositor preferences once the reload finishes.
+    Timer {
+        id: configReloadTimer
+        interval: 150
+        repeat: false
+        onTriggered: {
+            if (!root._diskLoaded && !root._reloaded)
+                return;
+            if (ShellState.hasCustomKeyRepeat)
+                root.applyKeyRepeat();
+            if (ShellState.kbLayout !== "")
+                root.applyKbLayout();
+            if (ShellState.hasCustomTouchpad)
+                root.applyTouchpadPrefs();
+            root.syncBarTheme();
+        }
+    }
+
+    Connections {
+        target: Hyprland
+        function onRawEvent(event) {
+            if (String(event.name || "") === "configreloaded")
+                configReloadTimer.restart();
+        }
     }
 
     Timer {
@@ -611,7 +703,7 @@ ShellRoot {
     }
 
     Component.onDestruction: {
-        if (settingsSaveTimer.running || root._settingsSaveDirty)
+        if (settingsSaveTimer.running || settingsWriter.running || root._settingsSaveDirty)
             root.flushSettingsDetached();
     }
 

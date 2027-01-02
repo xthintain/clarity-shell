@@ -1,0 +1,78 @@
+- `VERDICT`: `ISSUES_FOUND`
+- `LENS`: `Security, Reliability & Quality`
+- `FILES_INSPECTED`:
+  - `/home/xthintain/gitRepo/clarity-shell/docx/settings-configurable-audit/runs/2027-01-02T06-44-51/review/round-2/delta.patch`
+  - `/home/xthintain/gitRepo/clarity-shell/docx/settings-configurable-audit/runs/2027-01-02T06-44-51/review/round-1/FINDINGS.md`
+  - `/home/xthintain/gitRepo/clarity-shell/docx/settings-configurable-audit/runs/2027-01-02T06-44-51/review/round-1/security-quality.md`
+  - `/home/xthintain/gitRepo/clarity-shell/docx/settings-configurable-audit/plan/SPEC.md`
+  - `/home/xthintain/gitRepo/clarity-shell/docx/settings-configurable-audit/plan/PLAN.md`
+  - `/home/xthintain/gitRepo/clarity-shell/apps/clarity-settings/src/pages_core.rs`
+  - `/home/xthintain/gitRepo/clarity-shell/apps/clarity-settings/src/pages_managers.rs` (via `delta.patch`)
+  - `/home/xthintain/gitRepo/clarity-shell/apps/clarity-settings/src/prefs.rs`
+  - `/home/xthintain/gitRepo/clarity-shell/apps/clarity-settings/src/window.rs`
+  - `/home/xthintain/gitRepo/clarity-shell/apps/clarity-settings/src/async_util.rs`
+  - `/home/xthintain/gitRepo/clarity-shell/apps/clarity-common/src/env.rs`
+  - `/home/xthintain/gitRepo/clarity-shell/apps/clarity-common/src/proc_util.rs`
+  - `/home/xthintain/gitRepo/clarity-shell/quickshell/Ipc.qml`
+  - `/home/xthintain/gitRepo/clarity-shell/quickshell/ShellState.qml` (via `delta.patch`)
+  - `/home/xthintain/gitRepo/clarity-shell/quickshell/Theme.qml` (via `delta.patch`)
+  - `/home/xthintain/gitRepo/clarity-shell/quickshell/shell.qml`
+  - `/home/xthintain/gitRepo/clarity-shell/hypr/scripts/refresh-cycle.sh`
+- `PRIOR_FINDINGS_CHECK`:
+  - `R1-01`: `VERIFIED_FIXED` (`flock -x 9` on `$2.lock` and `EXIT`/`INT`/`TERM`/`HUP` `trap` cleanup for `"$tmp"` added in both `settingsWriter` and `flushSettingsDetached`; see `INFO_NOTES` for residual `watchChanges`/teardown edge cases)
+  - `R1-02`: `VERIFIED_FIXED` (`classify_ipc_pref_result` distinguishes `Rejected` from `TransportError`, `PREF_QUEUE` serializes/coalesces updates, `dock_sz_scale` and `notif_tc_scale` are debounced 120 ms, `Ipc.qml` rejects empty `uiFont`/`monoFont` and parses touchpad bools via `_parseStrictBool`)
+  - `R1-07`: `VERIFIED_FIXED` (`scan_zoneinfo_dir` uses non-following `entry.file_type()` and `max_depth = 4`, with symlink-loop unit test)
+  - `R1-08`: `VERIFIED_FIXED` (`backup_unmanaged_file` and `remove_managed_file` enforce `clarity-settings-managed`; see Finding 3 for `create_new` symlink/TOCTOU hardening)
+  - `R1-09`: `VERIFIED_FIXED` (`lua_escape_str` and `xml_escape` strip `c.is_control()`, with unit test)
+  - `R1-10`: `VERIFIED_FIXED` (`write_user_locale_env_at` treats only `ErrorKind::NotFound` as empty and propagates all other read errors, with unit test)
+  - `R1-11`: `VERIFIED_FIXED` (`is_valid_timezone`, `is_valid_power_profile`, `is_valid_desktop_id` reject leading `-`, traversal, whitespace, and control chars across all `timedatectl`/`powerprofilesctl`/`xdg-mime`/`gio` call sites and parsers, with unit test)
+  - `R1-12`: `VERIFIED_FIXED` (`disp_scale_timers` keyed per output, `flush_and_cancel_timers` wired to `connect_close_request`, generation counters added for async refreshes, `kb_rate_dirty`/`kb_delay_dirty`/`kb_initialized` prevent pushing fallback `repeat_delay = 600`; see Finding 2 for unconditional `monitors.lua` write on close)
+  - `R1-13`: `VERIFIED_FIXED` (`refresh_displays` selects closest mode within `0.6 Hz`; `write_monitor_dropin_merged` preserves disconnected entries and serializes with mutex + per-output generation; see Finding 1 for `min_reset_gen` gap after `remove_monitors_dropin()`)
+  - `R1-14`: `VERIFIED_FIXED` (error propagation and rollback/status reporting now cover `apply_system_locale` without `localectl`, `set_power_profile`, `reset_fonts`, `on_import_wallpaper`, `set_default_file_manager`, `flush_key_repeat_apply`, `flush_pointer_sensitivity_apply`, `apply_touchpad_bool`, and `reset_displays`)
+  - `R1-16`: `VERIFIED_FIXED` (`sync_file_manager_dbus_service` syncs `org.freedesktop.FileManager1.service` and `xfce4/helpers.rc` while preserving foreign service files and unrelated helpers, with unit test)
+  - `R1-17`: `VERIFIED_FIXED` (`refresh-cycle.sh` passes `sh -n`, strips control chars, escapes `mon` via `jq @json`, preserves `transform` and `vrr` including numeric mode from `monitors.lua` via `ENVIRON`; see Finding 5 for multiline block comment / string literal edge case)
+  - `R1-18`: `VERIFIED_FIXED` (`parse_monitors_lua_entries`/`parse_monitors_lua_vrr` handle multiline calls, escaped quotes, comments, and quoted `vrr=`, with unit test)
+  - `R1-19`: `VERIFIED_FIXED` (`build_css` replaces static theme tokens before font stacks with unit test; `on_settings_file_changed` uses `read_settings_result()`, preserves pending/recent/debounced local keys, and syncs visible lightweight controls)
+  - `R1-22`: `VERIFIED_FIXED` (regression tests added for all new security/parser/IPC paths, `as_delay_spin.update()` called before `as_add_item()`, `ntp_sw` returns `Propagation::Stop` when busy, `reset_displays` sends `vrr: m.vrr.map(|_| 0)`, `ShellState.qml` range comments updated; see `INFO_NOTES` for `sanitize_css_font` test)
+- `FINDINGS`:
+  1.
+     - `TEMP_ID`: `1`
+     - `SEVERITY`: `MEDIUM`
+     - `LOCATION`: `/home/xthintain/gitRepo/clarity-shell/apps/clarity-settings/src/prefs.rs:588` (also `:627-630`, `:672-682`)
+     - `TITLE`: Stale `apply_monitor_entry` for an output not yet in `output_gen` can recreate `monitors.lua` after `remove_monitors_dropin()`
+     - `EVIDENCE`: `MonitorsDropinState` only stores `output_gen: HashMap<String, u64>`. On reset, `remove_monitors_dropin()` updates only existing map values (`for v in state.output_gen.values_mut() { *v = (*v).max(reset_gen); }`). If an in-flight `apply_monitor_entry` thread for a previously untouched output (not yet present in `output_gen`) captured `seq` before `remove_monitors_dropin()`, then `state.output_gen.get(&changed.output).copied().unwrap_or(0)` returns `0`, `seq < 0` is `false`, and the stale thread writes `~/.config/hypr/monitors.lua` back to disk right after Reset deleted it.
+     - `RECOMMENDED_FIX`: Add `min_reset_gen: u64` (default `0`) to `MonitorsDropinState`, set `state.min_reset_gen = state.min_reset_gen.max(reset_gen)` inside `remove_monitors_dropin()`, and check `let prev_gen = state.output_gen.get(&changed.output).copied().unwrap_or(0).max(state.min_reset_gen);` in `write_monitor_dropin_merged_at`.
+  2.
+     - `TEMP_ID`: `2`
+     - `SEVERITY`: `LOW`
+     - `LOCATION`: `/home/xthintain/gitRepo/clarity-shell/apps/clarity-settings/src/window.rs:1351-1358`
+     - `TITLE`: `flush_and_cancel_timers` persists `monitors.lua` even when `hyprctl eval` fails
+     - `EVIDENCE`: Unlike `apply_monitor_entry` (`pages_core.rs:2064-2068`), which guards `write_monitor_dropin_merged` with `if rc.success()`, `flush_and_cancel_timers` discards the `hyprctl eval` result (`let _ = run_cmd_timeout(&["hyprctl", "eval", &lua], 2000, None);`) and unconditionally writes `monitors.lua`. Closing the Settings window with a pending rejected/failing scale edit persists an unverified/broken monitor rule.
+     - `RECOMMENDED_FIX`: Gate `write_monitor_dropin_merged` on `rc.success()` (matching `apply_monitor_entry`) and log errors to stderr.
+  3.
+     - `TEMP_ID`: `3`
+     - `SEVERITY`: `LOW`
+     - `LOCATION`: `/home/xthintain/gitRepo/clarity-shell/apps/clarity-settings/src/prefs.rs:191-206`
+     - `TITLE`: `backup_unmanaged_file` uses non-atomic `exists()` + `fs::copy()` (symlink-following and TOCTOU)
+     - `EVIDENCE`: `if bak.exists() { return Ok(None); }` followed by `std::fs::copy(path, &bak)?;` races when called concurrently (e.g. `write_cjk_fontconfig`, which has no mutex) and follows symlinks if `<path>.bak.pre-clarity` is a symlink, potentially overwriting its target.
+     - `RECOMMENDED_FIX`: Open `bak` with `OpenOptions::new().write(true).create_new(true).open(&bak)` (mapping `ErrorKind::AlreadyExists` to `Ok(None)`) and write the already-read `text.as_bytes()` rather than re-reading `path`.
+  4.
+     - `TEMP_ID`: `4`
+     - `SEVERITY`: `LOW`
+     - `LOCATION`: `/home/xthintain/gitRepo/clarity-shell/quickshell/Ipc.qml:264` (also `/home/xthintain/gitRepo/clarity-shell/quickshell/shell.qml:590-594`)
+     - `TITLE`: QML `kbLayout` normalization accepts empty comma-separated segments unlike Rust `normalize_xkb_layouts`
+     - `EVIDENCE`: `v.trim().replace(/[ \t]*,[ \t]*/g, ",")` collapses whitespace around commas without filtering empty segments, so inputs like `","`, `"us,"`, `",ru"`, or `"us, , ru"` become `","`, `"us,"`, `",ru"`, or `"us,,ru"`, pass `/^[A-Za-z0-9,_+-]+$/`, and invoke `hyprctl eval "hl.config({input={kb_layout=\"...\"}})"`. Rust `normalize_xkb_layouts` (`pages_core.rs:490-510`) skips empty segments and rejects `","`.
+     - `RECOMMENDED_FIX`: Split on `,`, trim each segment, filter out empty segments, and rejoin with `,` in both `Ipc.qml` and `shell.qml`; in `Ipc.qml`, return `"invalid"` if the raw trimmed string is non-empty but produces zero valid segments.
+  5.
+     - `TEMP_ID`: `5`
+     - `SEVERITY`: `LOW`
+     - `LOCATION`: `/home/xthintain/gitRepo/clarity-shell/hypr/scripts/refresh-cycle.sh:108` (also `:121`)
+     - `TITLE`: `refresh-cycle.sh` `awk` scanner does not skip multiline `--[[ ... ]]` comments or string literals before `hl.monitor(`
+     - `EVIDENCE`: Line 108 only strips single-line `--` comments to EOL, so a multiline block comment like `--[[\n hl.monitor({ output = "eDP-1", vrr = 3 })\n]]` is still parsed in `END`. Line 121 also runs `match(rest, ...)` directly over `src` without skipping quoted strings, so `"hl.monitor({output=\"eDP-1\", vrr=3})"` inside a Lua string can match and override `vrr`.
+     - `RECOMMENDED_FIX`: Track `--[[ ... ]]` block comment state during comment stripping and skip quoted string literals when locating `hl.monitor(` in `END` (mirroring `extract_hl_monitor_tables` in `prefs.rs`).
+- `INFO_NOTES`:
+  - `quickshell/shell.qml:145-153,667-670`: `settingsFile` (`FileView`) still does not set `watchChanges: true`, so if `clarity-settings` ever falls back to `write_setting_disk` during a transient IPC timeout while Quickshell stays alive, Quickshell's next save will overwrite that disk-only edit with its in-memory snapshot. Also `flushSettingsDetached` does not wait for an already-running `settingsWriter` process (and `Component.onDestruction` skips `flushSettingsDetached` when `settingsWriter.running && !_settingsSaveDirty`).
+  - `apps/clarity-settings/src/pages_core.rs:2064-2111`: Disk writes to `monitors.lua` are serialized, but `hyprctl eval` runs outside the lock and the `done` callback does not check `ui_gen` / `written`, so rapid edits to the same output can briefly apply live out of order or overwrite the status bar with a superseded completion message.
+  - `apps/clarity-settings/src/window.rs`: `sanitize_css_font` still lacks a direct unit test covering quotes/semicolons/braces/control chars (only `build_css` token replacement order is tested).
+  - `apps/clarity-settings/src/prefs.rs:1110-1122`: `pref_queue()` spawns `pref_worker_loop()` inside `OnceLock::get_or_init`, and the worker immediately calls `pref_queue()`. This is not a deadlock (the initializer returns without waiting on the thread), but passing an `Arc` or spawning after `get_or_init` would be cleaner.
+  - `quickshell/Ipc.qml:217-223,311-318`: Pre-existing bool keys (`dndEnabled`, `use24h`, `idleEnabled`, `idleSuspendOnAc`) still coerce arbitrary strings to `false` rather than using `_parseStrictBool`.

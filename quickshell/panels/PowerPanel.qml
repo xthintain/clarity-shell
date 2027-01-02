@@ -18,10 +18,12 @@ PanelWindow {
     WlrLayershell.layer: WlrLayer.Overlay
     WlrLayershell.keyboardFocus: WlrKeyboardFocus.OnDemand
 
+    readonly property real screenH: panel.screen ? panel.screen.height : 1200
     anchors { bottom: true; right: true }
-    margins { bottom: 64; right: 16 }
+    margins { bottom: Theme.dockHeight + 16; right: 16 }
     implicitWidth: 340
-    implicitHeight: bodyCol.implicitHeight + Theme.spaceLg * 2
+    implicitHeight: Math.min(bodyCol.implicitHeight + Theme.spaceLg * 2,
+                             Math.max(240, panel.screenH - Theme.dockHeight - 32))
     color: "transparent"
 
     function close() {
@@ -41,9 +43,17 @@ PanelWindow {
         panelColor: Theme.glassRaised
         showHighlight: false
 
+        Flickable {
+            anchors { fill: parent; margins: Theme.spaceLg }
+            clip: true
+            contentWidth: width
+            contentHeight: bodyCol.implicitHeight
+            interactive: contentHeight > height
+            boundsBehavior: Flickable.StopAtBounds
+
         ColumnLayout {
             id: bodyCol
-            anchors { top: parent.top; left: parent.left; right: parent.right; margins: Theme.spaceLg }
+            width: parent.width
             spacing: Theme.spaceMd
 
             // ---- header ------------------------------------------------------
@@ -381,6 +391,7 @@ PanelWindow {
                     }
                 }
             }
+        }
         }
     }
 }

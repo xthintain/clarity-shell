@@ -1,0 +1,661 @@
+# Delta Diff Snapshot (Round 4 -> Round 5) — Wave 5 Remediation (Rust only)
+--- a/apps/clarity-settings/src/pages_core.rs (round-4)
++++ b/apps/clarity-settings/src/pages_core.rs (round-5)
+@@ -20,7 +20,7 @@
+     push_touchpad_prefs_batch, read_monitors_dropin_vrr, read_settings, read_user_locale_env,
+     reset_and_remove_monitors_dropin, settings_file, str_args, sync_file_manager_dbus_service,
+     touchpad_script, touchpad_state, wallpaper_dir, write_cjk_fontconfig, write_user_locale_env,
+-    MonitorApplyResult, MonitorDropinEntry,
++    MonitorApplyResult, MonitorDropinEntry, MonitorResetResult,
+ };
+ use crate::widgets::{
+     add_divider, clear_box, clear_flow, make_card, make_row, make_row_full, make_row_w,
+@@ -2150,6 +2150,7 @@
+         }
+         let ui_gen = self.disp_gen.get().wrapping_add(1);
+         self.disp_gen.set(ui_gen);
++        let reset_gen = next_monitors_write_gen();
+         let outputs: Vec<(String, Option<i64>)> = self
+             .disp_monitors_cache
+             .borrow()
+@@ -2161,35 +2162,38 @@
+         }
+         let st = self.clone();
+         spawn_async(
+-            move || {
+-                let (rm, eval_errs) = reset_and_remove_monitors_dropin(&outputs, 4000);
+-                (rm.map_err(|e| e.to_string()), eval_errs)
+-            },
+-            move |(rm, eval_errs)| {
++            move || reset_and_remove_monitors_dropin(&outputs, reset_gen, 4000),
++            move |res| {
++                if matches!(res, MonitorResetResult::Stale) {
++                    return;
++                }
+                 if st.disp_gen.get() != ui_gen {
+-                    match rm {
+-                        Ok(()) if eval_errs.is_empty() => {}
+-                        Ok(()) => eprintln!(
++                    match res {
++                        MonitorResetResult::Reset { eval_errs } if eval_errs.is_empty() => {}
++                        MonitorResetResult::Reset { eval_errs } => eprintln!(
+                             "clarity-settings: superseded reset_displays eval errors: {}",
+                             eval_errs.join("；")
+                         ),
+-                        Err(e) => {
++                        MonitorResetResult::RemoveFailed(e) => {
+                             eprintln!("clarity-settings: superseded reset_displays failed: {e}")
+                         }
++                        MonitorResetResult::Stale => {}
+                     }
+                     return;
+                 }
+                 if let (Some(bar), Some(lbl)) =
+                     (st.disp_status_bar.get(), st.disp_status_lbl.get())
+                 {
+-                    match rm {
+-                        Ok(()) if eval_errs.is_empty() => set_status_bar(
+-                            bar,
+-                            lbl,
+-                            "success",
+-                            "已恢复显示器默认配置并清除 monitors.lua",
+-                        ),
+-                        Ok(()) => set_status_bar(
++                    match res {
++                        MonitorResetResult::Reset { eval_errs } if eval_errs.is_empty() => {
++                            set_status_bar(
++                                bar,
++                                lbl,
++                                "success",
++                                "已恢复显示器默认配置并清除 monitors.lua",
++                            )
++                        }
++                        MonitorResetResult::Reset { eval_errs } => set_status_bar(
+                             bar,
+                             lbl,
+                             "error",
+@@ -2198,7 +2202,10 @@
+                                 eval_errs.join("；")
+                             ),
+                         ),
+-                        Err(e) => set_status_bar(bar, lbl, "error", &format!("恢复失败：{e}")),
++                        MonitorResetResult::RemoveFailed(e) => {
++                            set_status_bar(bar, lbl, "error", &format!("恢复失败：{e}"))
++                        }
++                        MonitorResetResult::Stale => {}
+                     }
+                 }
+                 st.refresh_displays();
+@@ -3494,29 +3501,31 @@
+         (nat, tap, dwt, sens)
+     }
+ 
++    fn spawn_close_sensitivity_eval(val: f64) {
++        let (tx, rx) = std::sync::mpsc::channel();
++        std::thread::spawn(move || {
++            let arg = format!("hl.config({{input={{sensitivity={val:.2}}}}})");
++            let res = run_cmd_timeout(&["hyprctl", "eval", &arg], 700, None);
++            if !res.success() {
++                eprintln!(
++                    "clarity-settings: close flush pointer sensitivity failed: {}",
++                    summarize_cmd_err(&res, "hyprctl eval failed")
++                );
++            }
++            let _ = tx.send(());
++        });
++        if rx.recv_timeout(Duration::from_millis(800)).is_err() {
++            eprintln!("clarity-settings: close flush pointer sensitivity timed out after 800ms");
++        }
++    }
++
+     pub(crate) fn flush_touchpad_on_close(self: &Rc<Self>, had_sens_timer: bool) {
+         if self.tp_initialized.get() {
+             let (nat, tap, dwt, val) = self.current_touchpad_values(None, None);
+             self.clear_touchpad_dirty();
+             self.push_all_touchpad_prefs(nat, tap, dwt, val);
+             if had_sens_timer {
+-                let (tx, rx) = std::sync::mpsc::channel();
+-                std::thread::spawn(move || {
+-                    let arg = format!("hl.config({{input={{sensitivity={val:.2}}}}})");
+-                    let res = run_cmd_timeout(&["hyprctl", "eval", &arg], 700, None);
+-                    if !res.success() {
+-                        eprintln!(
+-                            "clarity-settings: close flush pointer sensitivity failed: {}",
+-                            summarize_cmd_err(&res, "hyprctl eval failed")
+-                        );
+-                    }
+-                    let _ = tx.send(());
+-                });
+-                if rx.recv_timeout(Duration::from_millis(800)).is_err() {
+-                    eprintln!(
+-                        "clarity-settings: close flush pointer sensitivity timed out after 800ms"
+-                    );
+-                }
++                Self::spawn_close_sensitivity_eval(val);
+             }
+             return;
+         }
+@@ -3526,24 +3535,89 @@
+         let sens_dirty = self.tp_sens_dirty.get();
+         let (cur_nat, cur_tap, cur_dwt, cur_sens) = self.current_touchpad_values(None, None);
+         self.clear_touchpad_dirty();
++        if nat_dirty && tap_dirty && dwt_dirty && sens_dirty {
++            push_touchpad_prefs_batch(cur_nat, cur_tap, cur_dwt, cur_sens);
++            if had_sens_timer {
++                Self::spawn_close_sensitivity_eval(cur_sens);
++            }
++            return;
++        }
+         let (tx, rx) = std::sync::mpsc::channel();
+         std::thread::spawn(move || {
+-            let (live_nat, live_tap, live_dwt, live_sens) =
+-                Self::query_live_touchpad_options_timeout(400);
+-            let nat = if nat_dirty { cur_nat } else { live_nat };
+-            let tap = if tap_dirty { cur_tap } else { live_tap };
+-            let dwt = if dwt_dirty { cur_dwt } else { live_dwt };
+-            let sens = if sens_dirty { cur_sens } else { live_sens };
++            let deadline = std::time::Instant::now() + Duration::from_millis(700);
++            let s = read_settings();
++            let remaining_query_ms = || -> Option<u64> {
++                let rem = deadline.checked_duration_since(std::time::Instant::now())?;
++                let ms = rem.as_millis() as u64;
++                if ms == 0 {
++                    None
++                } else {
++                    Some(ms.min(350))
++                }
++            };
++            let nat = if nat_dirty {
++                cur_nat
++            } else {
++                remaining_query_ms()
++                    .and_then(|ms| {
++                        hypr_opt_bool(
++                            query_hypr_option_timeout("input:touchpad:natural_scroll", ms).as_ref(),
++                        )
++                    })
++                    .unwrap_or_else(|| json_bool(&s, "touchpadNaturalScroll", true))
++            };
++            let tap = if tap_dirty {
++                cur_tap
++            } else {
++                remaining_query_ms()
++                    .and_then(|ms| {
++                        hypr_opt_bool(
++                            query_hypr_option_timeout("input:touchpad:tap-to-click", ms).as_ref(),
++                        )
++                    })
++                    .unwrap_or_else(|| json_bool(&s, "touchpadTapToClick", true))
++            };
++            let dwt = if dwt_dirty {
++                cur_dwt
++            } else {
++                remaining_query_ms()
++                    .and_then(|ms| {
++                        hypr_opt_bool(
++                            query_hypr_option_timeout("input:touchpad:disable_while_typing", ms)
++                                .as_ref(),
++                        )
++                    })
++                    .unwrap_or_else(|| json_bool(&s, "touchpadDisableWhileTyping", true))
++            };
++            let sens = if sens_dirty {
++                cur_sens
++            } else {
++                remaining_query_ms()
++                    .and_then(|ms| {
++                        hypr_opt_f64(query_hypr_option_timeout("input:sensitivity", ms).as_ref())
++                    })
++                    .unwrap_or_else(|| json_f64(&s, "pointerSensitivity", 0.0))
++            };
+             let sens = (sens.clamp(-1.0, 1.0) * 100.0).round() / 100.0;
+             let sens = if sens == 0.0 { 0.0 } else { sens };
+             push_touchpad_prefs_batch(nat, tap, dwt, sens);
+             if had_sens_timer {
+-                let arg = format!("hl.config({{input={{sensitivity={sens:.2}}}}})");
+-                let res = run_cmd_timeout(&["hyprctl", "eval", &arg], 700, None);
+-                if !res.success() {
++                let eval_timeout_ms = (deadline + Duration::from_millis(400))
++                    .checked_duration_since(std::time::Instant::now())
++                    .map(|d| (d.as_millis() as u64).min(400))
++                    .unwrap_or(0);
++                if eval_timeout_ms > 0 {
++                    let arg = format!("hl.config({{input={{sensitivity={sens:.2}}}}})");
++                    let res = run_cmd_timeout(&["hyprctl", "eval", &arg], eval_timeout_ms, None);
++                    if !res.success() {
++                        eprintln!(
++                            "clarity-settings: close flush pointer sensitivity failed: {}",
++                            summarize_cmd_err(&res, "hyprctl eval failed")
++                        );
++                    }
++                } else {
+                     eprintln!(
+-                        "clarity-settings: close flush pointer sensitivity failed: {}",
+-                        summarize_cmd_err(&res, "hyprctl eval failed")
++                        "clarity-settings: close flush pointer sensitivity skipped (budget exhausted)"
+                     );
+                 }
+             }
+--- a/apps/clarity-settings/src/prefs.rs (round-4)
++++ b/apps/clarity-settings/src/prefs.rs (round-5)
+@@ -762,38 +762,72 @@
+     remove_managed_file(path)
+ }
+ 
++pub enum MonitorResetResult {
++    Reset { eval_errs: Vec<String> },
++    Stale,
++    RemoveFailed(String),
++}
++
++/// Check the reset generation fence under the caller-held lock, remove
++/// `monitors.lua`, advance the fence, and run the live `hyprctl eval` default
++/// reset loop for all `outputs`. Returns `MonitorResetResult::Stale` without
++/// touching disk or Hyprland when a newer write generation exists.
++fn reset_and_remove_monitors_dropin_with_state(
++    state: &mut MonitorsDropinState,
++    path: &Path,
++    outputs: &[(String, Option<i64>)],
++    reset_gen: u64,
++    hypr_timeout_ms: u64,
++) -> MonitorResetResult {
++    let max_gen = state
++        .output_gen
++        .values()
++        .copied()
++        .fold(state.min_reset_gen, u64::max);
++    if reset_gen < max_gen {
++        return MonitorResetResult::Stale;
++    }
++    if let Err(err) = remove_monitors_dropin_at(path) {
++        return MonitorResetResult::RemoveFailed(err.to_string());
++    }
++    state.fence_reset(reset_gen);
++    let mut eval_errs: Vec<String> = Vec::new();
++    for (out, vrr_reset) in outputs {
++        let call = format_monitor_lua_call(&MonitorDropinEntry {
++            output: out.clone(),
++            mode: "preferred".to_string(),
++            position: "auto".to_string(),
++            scale: 1.0,
++            transform: 0,
++            vrr: *vrr_reset,
++        });
++        let res = run_cmd_timeout(&["hyprctl", "eval", &call], hypr_timeout_ms, None);
++        if !res.success() {
++            eval_errs.push(format!("{out}: {}", format_cmd_failure(&res)));
++        }
++    }
++    MonitorResetResult::Reset { eval_errs }
++}
++
+ /// Remove `monitors.lua`, advance the reset generation fence, and run the
+ /// live `hyprctl eval` default reset loop for all `outputs` while holding
+ /// `MONITORS_DROPIN_STATE` so concurrent edits cannot be clobbered after
+ /// persisting.
+ pub fn reset_and_remove_monitors_dropin(
+     outputs: &[(String, Option<i64>)],
++    reset_gen: u64,
+     hypr_timeout_ms: u64,
+-) -> (std::io::Result<()>, Vec<String>) {
++) -> MonitorResetResult {
+     let mut state = monitors_dropin_state()
+         .lock()
+         .unwrap_or_else(|e| e.into_inner());
+-    let rm = remove_monitors_dropin_at(&monitors_dropin_file());
+-    let mut eval_errs: Vec<String> = Vec::new();
+-    if rm.is_ok() {
+-        let reset_gen = next_monitors_write_gen();
+-        state.fence_reset(reset_gen);
+-        for (out, vrr_reset) in outputs {
+-            let call = format_monitor_lua_call(&MonitorDropinEntry {
+-                output: out.clone(),
+-                mode: "preferred".to_string(),
+-                position: "auto".to_string(),
+-                scale: 1.0,
+-                transform: 0,
+-                vrr: *vrr_reset,
+-            });
+-            let res = run_cmd_timeout(&["hyprctl", "eval", &call], hypr_timeout_ms, None);
+-            if !res.success() {
+-                eval_errs.push(format!("{out}: {}", format_cmd_failure(&res)));
+-            }
+-        }
+-    }
+-    (rm, eval_errs)
++    reset_and_remove_monitors_dropin_with_state(
++        &mut state,
++        &monitors_dropin_file(),
++        outputs,
++        reset_gen,
++        hypr_timeout_ms,
++    )
+ }
+ 
+ pub fn cjk_fontconfig_file() -> PathBuf {
+@@ -998,10 +1032,15 @@
+ }
+ 
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+-enum ThunarMaskState {
+-    NotMasked,
+-    MaskedPersistent,
+-    MaskedRuntime,
++struct ThunarMaskFlags {
++    persistent: bool,
++    runtime: bool,
++}
++
++impl ThunarMaskFlags {
++    fn any(self) -> bool {
++        self.persistent || self.runtime
++    }
+ }
+ 
+ pub fn classify_thunar_mask_action(desktop_id: &str) -> ThunarMaskAction {
+@@ -1012,18 +1051,15 @@
+     }
+ }
+ 
+-fn classify_thunar_mask_state(
++fn classify_thunar_mask_flags(
+     is_enabled_stdout: &str,
+     persistent_symlink_is_dev_null: bool,
+     runtime_symlink_is_dev_null: bool,
+-) -> ThunarMaskState {
++) -> ThunarMaskFlags {
+     let state = is_enabled_stdout.trim();
+-    if state == "masked" || persistent_symlink_is_dev_null {
+-        ThunarMaskState::MaskedPersistent
+-    } else if state == "masked-runtime" || runtime_symlink_is_dev_null {
+-        ThunarMaskState::MaskedRuntime
+-    } else {
+-        ThunarMaskState::NotMasked
++    ThunarMaskFlags {
++        persistent: state == "masked" || persistent_symlink_is_dev_null,
++        runtime: state == "masked-runtime" || runtime_symlink_is_dev_null,
+     }
+ }
+ 
+@@ -1071,14 +1107,14 @@
+     })
+ }
+ 
+-fn thunar_service_mask_state() -> ThunarMaskState {
++fn thunar_service_mask_flags() -> ThunarMaskFlags {
+     let enabled = run_cmd_timeout(
+         &["systemctl", "--user", "is-enabled", "thunar.service"],
+         3000,
+         None,
+     );
+     let (persistent, runtime) = thunar_mask_symlink_exists();
+-    classify_thunar_mask_state(&enabled.stdout, persistent, runtime)
++    classify_thunar_mask_flags(&enabled.stdout, persistent, runtime)
+ }
+ 
+ pub fn sync_file_manager_dbus_service(desktop_id: &str) -> std::io::Result<()> {
+@@ -1142,8 +1178,7 @@
+                             None,
+                         );
+                         if list.success() && unit_files_contains_thunar(&list.stdout) {
+-                            let was_masked =
+-                                thunar_service_mask_state() != ThunarMaskState::NotMasked;
++                            let was_masked = thunar_service_mask_flags().any();
+                             let res = run_cmd_timeout(
+                                 &["systemctl", "--user", "mask", "--now", "thunar.service"],
+                                 5000,
+@@ -1161,22 +1196,13 @@
+                         }
+                     }
+                     ThunarMaskAction::Unmask => {
+-                        let mask_state = thunar_service_mask_state();
+-                        let unmask_args: Option<&[&str]> = match mask_state {
+-                            ThunarMaskState::MaskedPersistent => {
+-                                Some(&["systemctl", "--user", "unmask", "thunar.service"])
+-                            }
+-                            ThunarMaskState::MaskedRuntime => Some(&[
+-                                "systemctl",
+-                                "--user",
+-                                "unmask",
+-                                "--runtime",
+-                                "thunar.service",
+-                            ]),
+-                            ThunarMaskState::NotMasked => None,
+-                        };
+-                        if let Some(args) = unmask_args {
+-                            let res = run_cmd_timeout(args, 5000, None);
++                        let flags = thunar_service_mask_flags();
++                        if flags.persistent {
++                            let res = run_cmd_timeout(
++                                &["systemctl", "--user", "unmask", "thunar.service"],
++                                5000,
++                                None,
++                            );
+                             if !res.success() {
+                                 return Err(std::io::Error::other(format!(
+                                     "unmask thunar.service 失败：{}",
+@@ -1185,6 +1211,26 @@
+                             }
+                             changed = true;
+                         }
++                        if flags.runtime {
++                            let res = run_cmd_timeout(
++                                &[
++                                    "systemctl",
++                                    "--user",
++                                    "unmask",
++                                    "--runtime",
++                                    "thunar.service",
++                                ],
++                                5000,
++                                None,
++                            );
++                            if !res.success() {
++                                return Err(std::io::Error::other(format!(
++                                    "unmask --runtime thunar.service 失败：{}",
++                                    format_cmd_failure(&res)
++                                )));
++                            }
++                            changed = true;
++                        }
+                     }
+                     ThunarMaskAction::Noop => {}
+                 }
+@@ -2283,30 +2329,101 @@
+             ThunarMaskAction::Noop
+         );
+         assert_eq!(
+-            classify_thunar_mask_state("masked\n", false, false),
+-            ThunarMaskState::MaskedPersistent
++            classify_thunar_mask_flags("masked\n", false, false),
++            ThunarMaskFlags {
++                persistent: true,
++                runtime: false,
++            }
++        );
++        assert_eq!(
++            classify_thunar_mask_flags("masked-runtime\n", false, false),
++            ThunarMaskFlags {
++                persistent: false,
++                runtime: true,
++            }
++        );
++        assert_eq!(
++            classify_thunar_mask_flags("static\n", true, false),
++            ThunarMaskFlags {
++                persistent: true,
++                runtime: false,
++            }
++        );
++        assert_eq!(
++            classify_thunar_mask_flags("static\n", false, true),
++            ThunarMaskFlags {
++                persistent: false,
++                runtime: true,
++            }
+         );
++        let dual_via_state_and_link = classify_thunar_mask_flags("masked\n", false, true);
+         assert_eq!(
+-            classify_thunar_mask_state("masked-runtime\n", false, false),
+-            ThunarMaskState::MaskedRuntime
++            dual_via_state_and_link,
++            ThunarMaskFlags {
++                persistent: true,
++                runtime: true,
++            }
+         );
++        assert!(dual_via_state_and_link.any());
+         assert_eq!(
+-            classify_thunar_mask_state("static\n", true, false),
+-            ThunarMaskState::MaskedPersistent
++            classify_thunar_mask_flags("masked-runtime\n", true, false),
++            ThunarMaskFlags {
++                persistent: true,
++                runtime: true,
++            }
+         );
+         assert_eq!(
+-            classify_thunar_mask_state("static\n", false, true),
+-            ThunarMaskState::MaskedRuntime
++            classify_thunar_mask_flags("static\n", true, true),
++            ThunarMaskFlags {
++                persistent: true,
++                runtime: true,
++            }
+         );
++        let not_masked = classify_thunar_mask_flags("enabled\n", false, false);
+         assert_eq!(
+-            classify_thunar_mask_state("enabled\n", false, false),
+-            ThunarMaskState::NotMasked
++            not_masked,
++            ThunarMaskFlags {
++                persistent: false,
++                runtime: false,
++            }
+         );
++        assert!(!not_masked.any());
+         assert!(unit_files_contains_thunar("thunar.service   enabled\n"));
+         assert!(!unit_files_contains_thunar("my-thunar.service   enabled\n"));
+     }
+ 
+     #[test]
++    fn reset_and_remove_monitors_dropin_short_circuits_stale_gen() {
++        let dir = temp_dir("mon-stale-reset");
++        let path = dir.join("monitors.lua");
++        let entry = MonitorDropinEntry {
++            output: "eDP-1".to_string(),
++            mode: "1920x1080@60.00".to_string(),
++            position: "0x0".to_string(),
++            scale: 1.25,
++            transform: 0,
++            vrr: Some(1),
++        };
++        write_monitors_dropin_at(&path, std::slice::from_ref(&entry))
++            .expect("seed managed monitors.lua");
++        let original = std::fs::read_to_string(&path).expect("read seeded monitors.lua");
++
++        let mut state = MonitorsDropinState::new();
++        state.output_gen.insert("eDP-1".to_string(), 10);
++        let outputs = vec![("eDP-1".to_string(), Some(0))];
++        let res = reset_and_remove_monitors_dropin_with_state(&mut state, &path, &outputs, 5, 0);
++        assert!(matches!(res, MonitorResetResult::Stale));
++        assert!(path.exists(), "stale reset must keep existing monitors.lua");
++        assert_eq!(
++            std::fs::read_to_string(&path).expect("read monitors.lua after stale reset"),
++            original
++        );
++        assert_eq!(state.min_reset_gen, 0, "stale reset must not advance fence");
++
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++
++    #[test]
+     fn apply_and_persist_monitor_dropin_short_circuits_stale_gen() {
+         let dir = temp_dir("mon-stale-gen");
+         let path = dir.join("monitors.lua");
+--- a/apps/clarity-settings/src/window.rs (round-4)
++++ b/apps/clarity-settings/src/window.rs (round-5)
+@@ -1355,25 +1355,44 @@
+             self.flush_touchpad_on_close(had_sens_timer);
+             flushed_prefs = true;
+         }
+-        let pending_disp: Vec<crate::prefs::MonitorDropinEntry> = self
++        let pending_disp: Vec<(crate::prefs::MonitorDropinEntry, u64)> = self
+             .disp_scale_timers
+             .borrow_mut()
+             .drain()
+             .map(|(_, (id, entry))| {
+                 id.remove();
+-                entry
++                (entry, crate::prefs::next_monitors_write_gen())
+             })
+             .collect();
+         if !pending_disp.is_empty() {
+             let snap = self.disp_monitors_cache.borrow().clone();
+             let (tx, rx) = std::sync::mpsc::channel();
+             std::thread::spawn(move || {
+-                for entry in pending_disp {
++                let deadline =
++                    std::time::Instant::now() + std::time::Duration::from_millis(1300);
++                for (entry, write_gen) in pending_disp {
++                    let Some(rem) = deadline.checked_duration_since(std::time::Instant::now())
++                    else {
++                        eprintln!(
++                            "clarity-settings: close flush for displays exhausted 1300ms budget before {}",
++                            entry.output
++                        );
++                        break;
++                    };
++                    let remaining_ms = rem.as_millis() as u64;
++                    if remaining_ms == 0 {
++                        eprintln!(
++                            "clarity-settings: close flush for displays exhausted 1300ms budget before {}",
++                            entry.output
++                        );
++                        break;
++                    }
++                    let timeout_ms = remaining_ms.clamp(100, 700);
+                     match crate::prefs::apply_and_persist_monitor_dropin(
+                         &entry,
+                         &snap,
+-                        crate::prefs::next_monitors_write_gen(),
+-                        800,
++                        write_gen,
++                        timeout_ms,
+                     ) {
+                         crate::prefs::MonitorApplyResult::Applied { .. }
+                         | crate::prefs::MonitorApplyResult::Stale => {}
+@@ -1542,16 +1561,23 @@
+                     if let Some(norm) = crate::pages_core::normalize_xkb_layouts(&raw) {
+                         *self.kb_layout_current.borrow_mut() = norm.clone();
+                         if let Some(dd) = self.kb_layout_dd.get() {
+-                            let mut layouts = self.kb_layouts.borrow_mut();
+-                            if let Some(pos) = layouts.iter().position(|l| l == &norm) {
+-                                dd.set_selected(pos as u32);
+-                            } else {
+-                                layouts.insert(0, norm);
+-                                let labels: Vec<String> = layouts
+-                                    .iter()
+-                                    .map(|l| crate::pages_core::kb_layout_display_label(l))
+-                                    .collect();
+-                                crate::widgets::set_dropdown_items(dd, &labels, Some(0));
++                            let update = {
++                                let mut layouts = self.kb_layouts.borrow_mut();
++                                if let Some(pos) = layouts.iter().position(|l| l == &norm) {
++                                    Ok(pos as u32)
++                                } else {
++                                    layouts.insert(0, norm);
++                                    Err(layouts
++                                        .iter()
++                                        .map(|l| crate::pages_core::kb_layout_display_label(l))
++                                        .collect::<Vec<String>>())
++                                }
++                            };
++                            match update {
++                                Ok(pos) => dd.set_selected(pos),
++                                Err(labels) => {
++                                    crate::widgets::set_dropdown_items(dd, &labels, Some(0));
++                                }
+                             }
+                         }
+                     }

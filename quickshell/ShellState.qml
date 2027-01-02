@@ -71,8 +71,8 @@ Item {
     property bool finderOpen: false
 
     // ---- user preferences (mirrored into PersistentProperties by shell.qml) --
-    property int dockIconSize: 32        // 24..40
-    property int toastCount: 4           // 2..8 cards in the notification stack
+    property int dockIconSize: 32        // 20..48
+    property int toastCount: 4           // 1..10 cards in the notification stack
     property bool use24h: true           // clock format in the dock / lock screen
     property string uiFont: "Inter"      // interface font family
     property string monoFont: "JetBrains Mono"
@@ -175,6 +175,7 @@ Item {
     // Emitted before an explicit shell reload so shell.qml flushes any debounced
     // settings write to disk synchronously before the QML tree tears down.
     signal flushSettingsRequested()
+    signal touchpadBatchRequested(var batch)
 
     // True whenever any dismissible overlay popover is visible (used by MenuCatcher).
     readonly property bool anyPopoverOpen:

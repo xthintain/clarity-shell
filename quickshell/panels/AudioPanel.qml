@@ -16,10 +16,12 @@ PanelWindow {
     WlrLayershell.layer: WlrLayer.Overlay
     WlrLayershell.keyboardFocus: WlrKeyboardFocus.OnDemand
 
+    readonly property real screenH: panel.screen ? panel.screen.height : 1200
     anchors { bottom: true; right: true }
-    margins { bottom: 64; right: 16 }
+    margins { bottom: Theme.dockHeight + 16; right: 16 }
     implicitWidth: 360
-    implicitHeight: Math.min(540, Math.max(360, bodyCol.implicitHeight + 92))
+    implicitHeight: Math.min(Math.min(540, Math.max(360, bodyCol.implicitHeight + 92)),
+                             Math.max(240, panel.screenH - Theme.dockHeight - 32))
     color: "transparent"
 
     readonly property var streamNodes: AudioState.streamNodes

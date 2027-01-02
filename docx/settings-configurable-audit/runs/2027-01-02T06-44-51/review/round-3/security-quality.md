@@ -1,0 +1,74 @@
+- **VERDICT**: `ISSUES_FOUND`
+- **LENS**: `Security, Reliability & Quality`
+- **FILES_INSPECTED**:
+  - `/home/xthintain/gitRepo/clarity-shell/docx/settings-configurable-audit/runs/2027-01-02T06-44-51/review/round-2/FINDINGS.md`
+  - `/home/xthintain/gitRepo/clarity-shell/docx/settings-configurable-audit/runs/2027-01-02T06-44-51/review/round-3/delta.patch`
+  - `/home/xthintain/gitRepo/clarity-shell/docx/settings-configurable-audit/runs/2027-01-02T06-44-51/review/round-3/diff.patch` (partial header/top hunks)
+  - `/home/xthintain/gitRepo/clarity-shell/apps/clarity-settings/src/prefs.rs`
+  - `/home/xthintain/gitRepo/clarity-shell/apps/clarity-settings/src/pages_core.rs` (lines 1500–1700, 2000–2300, 2860–3160, 3340–3750, 4320–4815)
+  - `/home/xthintain/gitRepo/clarity-shell/apps/clarity-settings/src/window.rs` (lines 1310–1620, 1780–1922)
+  - `/home/xthintain/gitRepo/clarity-settings/src/async_util.rs`
+  - `/home/xthintain/gitRepo/clarity-shell/apps/clarity-common/src/env.rs`
+  - `/home/xthintain/gitRepo/clarity-shell/apps/clarity-common/src/proc_util.rs` (lines 1–800)
+  - `/home/xthintain/gitRepo/clarity-shell/hypr/scripts/refresh-cycle.sh` (plus read-only `sh -n` and `awk` edge-case checks)
+  - `/home/xthintain/gitRepo/clarity-shell/quickshell/Ipc.qml` (lines 1–420)
+  - `/home/xthintain/gitRepo/clarity-shell/quickshell/ShellState.qml` (lines 150–250)
+  - `/home/xthintain/gitRepo/clarity-shell/quickshell/shell.qml` (lines 1–878)
+  - `/home/xthintain/gitRepo/clarity-shell/quickshell/Theme.qml` (lines 1–100)
+  - `/home/xthintain/gitRepo/clarity-shell/quickshell/panels/PowerPanel.qml` (lines 1–100)
+  - `/home/xthintain/gitRepo/clarity-shell/quickshell/panels/AudioPanel.qml` (lines 1–100)
+  - `/home/xthintain/gitRepo/clarity-shell/quickshell/panels/MediaCard.qml` (lines 1–100)
+  - `git diff ee77eef -- apps/clarity-settings/src/pages_managers.rs apps/clarity-settings/src/widgets.rs` (top hunks)
+
+- **PRIOR_FINDINGS_CHECK**:
+  - `R2-01`: `VERIFIED_FIXED` (`MonitorsDropinState.min_reset_gen` + `fence_reset` + `floor_for` in `prefs.rs:601-628, 747-759`, covered by `min_reset_gen_fences_unseen_output_after_reset`)
+  - `R2-02`: `VERIFIED_FIXED` (`apply_and_persist_monitor_dropin` serializes fence check, `hyprctl eval`, and `write_monitor_dropin_merged_locked` under `MONITORS_DROPIN_STATE`; `pages_core.rs:2065-2130` ignores `Stale` and suppresses stale UI updates/refreshes. Note main-thread close blocking trade-off in `SQ-03`.)
+  - `R2-03`: `VERIFIED_FIXED` (atomic `settings.applyTouchpad` JSON IPC with strict allowlist/type validation + `ShellState.touchpadBatchRequested` + single-shot `_restoringSettings` apply/save in `shell.qml` + `PrefQueueItem::TouchpadBatch` coalescing & `write_settings_disk_batch` fallback + `tp_initialized`/dirty tracking in `pages_core.rs`. Also `PREF_WORKER_ONCE` cleanly spawns outside `OnceLock::get_or_init`.)
+  - `R2-04`: `STILL_OPEN` (mask/unmask and `busctl ReloadConfig` stderr logging are implemented, but see `SQ-02` for case-sensitivity mismatch and `SQ-04` for silent skip when `systemctl --user list-units` fails.)
+  - `R2-05`: `STILL_OPEN` (`fonts_changed` syncs properly, but the newly added `"keyboard"` and `"touchpad"` sync branches in `on_settings_file_changed` unconditionally overwrite live Hyprland UI values on unrelated `settings.json` writes — see `SQ-01`.)
+  - `R2-06`: `VERIFIED_FIXED` (`refresh-cycle.sh` single-pass Lua scanner handles `--[=[ ... ]=]`, `--` comments, short strings with escapes, long-bracket strings, unterminated constructs, and skips strings when matching `hl.monitor(`. Verified via `sh -n` and 15 `awk` edge-case inputs; all loops strictly advance or terminate.)
+  - `R2-07`: `VERIFIED_FIXED` (`window.rs:1360-1384` delegates to `apply_and_persist_monitor_dropin`, gating persistence on `hyprctl eval` success and logging `HyprFailed`/`SaveFailed` to stderr.)
+  - `R2-08`: `VERIFIED_FIXED` (`prefs.rs:191-219` uses `OpenOptions::new().write(true).create_new(true)` refusing existing files and live/dangling symlinks atomically, writes + `sync_all`, removes partial file on error, covered by `backup_unmanaged_file_refuses_symlink_target`.)
+  - `R2-09`: `VERIFIED_FIXED` (`kb_rate_dirty` / `kb_delay_dirty` cleared in `flush_key_repeat_apply` at `pages_core.rs:3001-3008`.)
+  - `R2-10`: `VERIFIED_FIXED` (`set_default_file_manager` guards `done` with `if st.dock_gen.get() != seq { return; }` at `pages_core.rs:1601-1603`.)
+  - `R2-11`: `VERIFIED_FIXED` (`refresh_language` prefers in-memory `st.settings["use24h"]` over disk `lr.use24h` at `pages_core.rs:4373-4380`.)
+  - `R2-12`: `VERIFIED_FIXED` (`Ipc.qml:42-59` and `shell.qml:618-633` split on `,`, trim & drop empty segments, validate `/^[A-Za-z0-9_+-]+$/`, and `Ipc.qml` rejects non-empty inputs yielding zero segments. Also all 7 bool keys in `Ipc.qml` `applyPref` now use `_parseStrictBool`.)
+  - `R2-13`: `VERIFIED_FIXED` (`PowerPanel.qml`, `AudioPanel.qml`, and `MediaCard.qml` bind `margins.bottom` to `Theme.dockHeight + 16` / `+ 48`, with `screenH - Theme.dockHeight - 32` cap on `PowerPanel`/`AudioPanel`. Note `PowerPanel` scrolling caveat in `INFO_NOTES`.)
+
+- **FINDINGS**:
+  - `TEMP_ID`: `SQ-01`
+    - `SEVERITY`: `MEDIUM`
+    - `LOCATION`: `/home/xthintain/gitRepo/clarity-shell/apps/clarity-settings/src/window.rs:1512-1586` (related: `/home/xthintain/gitRepo/clarity-shell/quickshell/shell.qml:185-218`, `/home/xthintain/gitRepo/clarity-shell/apps/clarity-settings/src/pages_core.rs:3448-3485, 3604-3607`)
+    - `TITLE`: `on_settings_file_changed` unconditionally syncs `keyboard` and `touchpad` controls on unrelated `settings.json` writes, clobbering live Hyprland values
+    - `EVIDENCE`: Unlike `fonts_changed` (`window.rs:1427-1429`) and `wp_changed` (`window.rs:1596-1598`), the `"keyboard"` and `"touchpad"` branches in `on_settings_file_changed` do not check `prev.get(k) != merged.get(k)` or `hasCustomKeyRepeat`/`hasCustomTouchpad`. Meanwhile `shell.qml:185-218` (`buildSettingsPayload`) writes *all* keys (including default `touchpadNaturalScroll: true`, `touchpadTapToClick: true`, `touchpadDisableWhileTyping: true`, `pointerSensitivity: 0.0`, `keyRepeatRate: 25`, `keyRepeatDelay: 600`) whenever any unrelated preference is saved. If a user has customized `input.lua` directly (with `hasCustomTouchpad: false`) and e.g. toggles DND or theme externally while the Touchpad page is visible, `on_settings_file_changed` resets the touchpad switches/slider to Quickshell defaults. On the user's very next toggle of any single touchpad switch, `apply_touchpad_bool` reads `current_touchpad_values()` from those overwritten widgets and pushes all 4 values with `hasCustomTouchpad: true`, permanently clobbering the untouched Hyprland settings.
+    - `RECOMMENDED_FIX`: Gate each control update inside `"keyboard"` and `"touchpad"` on `prev.get(key) != merged.get(key)` (and for `keyRepeatRate`/`keyRepeatDelay` and the 4 touchpad keys, skip disk-to-UI sync when `hasCustomKeyRepeat` / `hasCustomTouchpad` is `false` so live Hyprland remains authoritative).
+
+  - `TEMP_ID`: `SQ-02`
+    - `SEVERITY`: `LOW`
+    - `LOCATION`: `/home/xthintain/gitRepo/clarity-shell/apps/clarity-settings/src/prefs.rs:873, 962-972, 2149`
+    - `TITLE`: Case-sensitivity mismatch between `sync_file_manager_dbus_service_at` and `classify_thunar_mask_action` for `io.clarity.Files.desktop`
+    - `EVIDENCE`: `sync_file_manager_dbus_service_at` (`prefs.rs:873`) checks `desktop_id.trim() == "io.clarity.Files.desktop"` (case-sensitive), whereas `classify_thunar_mask_action` (`prefs.rs:964`) uses `id.eq_ignore_ascii_case("io.clarity.Files.desktop")` (explicitly tested with `"IO.CLARITY.FILES.DESKTOP"` at `prefs.rs:2149`). Passing `"IO.CLARITY.FILES.DESKTOP"` causes `sync_file_manager_dbus_service` to remove Clarity's `org.freedesktop.FileManager1.service` override *and* mask `thunar.service`, leaving `org.freedesktop.FileManager1` unactivatable.
+    - `RECOMMENDED_FIX`: Use exact case-sensitive matching (`id == "io.clarity.Files.desktop"`) in `classify_thunar_mask_action` to match Linux desktop ID semantics and `sync_file_manager_dbus_service_at` (and update the unit test to assert `Noop` for wrong case, or reject wrong case explicitly).
+
+  - `TEMP_ID`: `SQ-03`
+    - `SEVERITY`: `LOW`
+    - `LOCATION`: `/home/xthintain/gitRepo/clarity-shell/apps/clarity-settings/src/window.rs:1344-1384`, `/home/xthintain/gitRepo/clarity-shell/apps/clarity-settings/src/prefs.rs:713-743`, `/home/xthintain/gitRepo/clarity-shell/apps/clarity-settings/src/pages_core.rs:3487-3504`
+    - `TITLE`: Window-close flush can stall the GTK main thread waiting on `MONITORS_DROPIN_STATE` (held across `hyprctl eval`) and sequential Hyprland queries
+    - `EVIDENCE`: `apply_and_persist_monitor_dropin` (`prefs.rs:719-726`) holds `MONITORS_DROPIN_STATE` across `run_cmd_timeout(&["hyprctl", "eval", ...], hypr_timeout_ms, None)` (4000 ms on background thread). During window close, `flush_and_cancel_timers` (`window.rs:1361-1366`) calls it synchronously on the GTK main thread for each pending monitor entry (2000 ms each). Similarly, `flush_pointer_sensitivity_sync` (`pages_core.rs:3487-3504`) runs `query_live_touchpad_options()` (4 × 2500 ms timeouts) + `hyprctl eval` (2000 ms) synchronously on the main thread if closed while `!tp_initialized` and `tp_sens_timer` is active. If Hyprland IPC is hung or slow, close stalls the main thread for up to `12 s` + `4 s + 2 s * N`.
+    - `RECOMMENDED_FIX`: Use tighter bounded timeouts on close (e.g. 500–1000 ms) and/or dispatch monitor/touchpad close flushes on a short-lived worker thread with a bounded join deadline so a stalled compositor cannot hang window close indefinitely.
+
+  - `TEMP_ID`: `SQ-04`
+    - `SEVERITY`: `LOW`
+    - `LOCATION`: `/home/xthintain/gitRepo/clarity-shell/apps/clarity-settings/src/prefs.rs:1031-1079`
+    - `TITLE`: `sync_file_manager_dbus_service` silently skips `thunar.service` mask/unmask when `systemctl --user list-units` fails
+    - `EVIDENCE`: At `prefs.rs:1032-1034`, if `run_cmd_timeout(&["systemctl", "--user", "list-units"], 3000, None).success()` is `false` (e.g. degraded/busy user systemd bus), the function skips both `Mask` and `Unmask` and returns `Ok(())` without logging or returning a warning, leaving a stale `~/.config/systemd/user/thunar.service -> /dev/null` mask when switching to Thunar.
+    - `RECOMMENDED_FIX`: Return an error or log a clear stderr warning (or check/unlink the user mask symlink directly when unmasking if appropriate) when `systemctl --user list-units` fails while `thunar.service` is masked or needs masking.
+
+- **INFO_NOTES**:
+  - `prefs.rs:1493-1494`: `pref_worker_loop()` calls `pref_queue()`, which enters `PREF_WORKER_ONCE.call_once(...)` from inside the thread spawned by that `call_once`. This cannot deadlock (the spawner returns immediately after `spawn()` without joining), but passing `pq: &'static PrefQueue` directly or reading `PREF_QUEUE.get()` avoids transient blocking on the `Once`.
+  - `pages_core.rs:3368, 3373`: `query_live_touchpad_options` and `merge_live_touchpad_into_untouched` do not normalize `-0.0` to `0.0` (unlike `normalize_sensitivity` in `prefs.rs`), so `format!("{sens:+.2}")` could display `"-0.00"` if Hyprland returns `-0.001`.
+  - `pages_core.rs:3638` & `3542`: When an older `hyprctl eval` fails (`!res.success()` and `st.tp_gen.get() != seq`), the status bar still displays the stale failure message, which can overwrite a newer edit's success message.
+  - `quickshell/panels/PowerPanel.qml:25-26, 46-48`: `implicitHeight` is now capped to `screenH - Theme.dockHeight - 32`, but `bodyCol` is not wrapped in a `Flickable` (unlike `AudioPanel.qml`), so very short screens could clip the bottom rows.
+  - Test coverage gaps: `Ipc.qml` `applyTouchpad` JSON validation, `apply_and_persist_monitor_dropin` stale-before-eval short-circuit, and `refresh-cycle.sh` Lua scanner have no automated in-repo tests (though `refresh-cycle.sh` was verified manually via `awk` in this review, and `cargo test` was not run to remain strictly read-only).
+  - `shell.qml:705-708`: Calling `flushSettingsDetached()` while `settingsWriter.running` avoids losing pending saves on teardown, though if the old `settingsWriter` child finishes *after* the detached writer acquires `flock`, the older payload could theoretically win the final rename (narrow teardown race; file stays valid JSON due to `flock`).
+  - `prefs.rs:413-536`: `extract_hl_monitor_tables` only handles `--[[ ... ]]` without `=` levels (unlike `refresh-cycle.sh`). Currently benign because `write_monitor_dropin_merged_locked` only parses files containing `CLARITY_MANAGED_MARKER`, which Clarity itself writes as single-line calls.

@@ -16,7 +16,10 @@ use libadwaita as adw;
 use libadwaita::prelude::AdwApplicationWindowExt;
 use serde_json::Value;
 
-use crate::prefs::{read_settings, settings_file};
+use crate::prefs::{
+    flush_pref_queue, is_pref_in_flight_or_recent, json_bool, json_i64, read_settings,
+    read_settings_result, settings_file,
+};
 use crate::sound::SoundState;
 
 pub const APP_ID: &str = "io.clarity.Settings";
@@ -565,8 +568,6 @@ fn build_css(name: &str, ui_font: &str, mono_font: &str, cjk_font: &str) -> Stri
         "monospace",
     );
     let mut css = CSS_TEMPLATE
-        .replace("@UI_FONT_STACK@", &ui_stack)
-        .replace("@MONO_FONT_STACK@", &mono_stack)
         .replace("@BG@", t.bg)
         .replace("@SIDEBAR@", t.sidebar)
         .replace("@SURFACE_ALT@", t.surface_alt)
@@ -585,7 +586,9 @@ fn build_css(name: &str, ui_font: &str, mono_font: &str, cjk_font: &str) -> Stri
         .replace("@SUCCESS_SOFT@", t.success_soft)
         .replace("@SUCCESS@", t.success)
         .replace("@DANGER_SOFT@", t.danger_soft)
-        .replace("@DANGER@", t.danger);
+        .replace("@DANGER@", t.danger)
+        .replace("@UI_FONT_STACK@", &ui_stack)
+        .replace("@MONO_FONT_STACK@", &mono_stack);
     for (key, bg_hex, accent_hex) in [
         ("dark", "#11151e", "#5b9bf8"),
         ("light", "#f7f9fc", "#2f6feb"),
@@ -671,6 +674,8 @@ pub(crate) struct SettingsWindow {
     // Dock
     pub(crate) dock_sz_scale: OnceCell<gtk::Scale>,
     pub(crate) dock_sz_lbl: OnceCell<gtk::Label>,
+    pub(crate) dock_sz_timer: RefCell<Option<(glib::SourceId, i64)>>,
+    pub(crate) dock_gen: Cell<u64>,
     pub(crate) fm_dd: OnceCell<gtk::DropDown>,
     pub(crate) fm_ids: RefCell<Vec<String>>,
     pub(crate) fm_current: RefCell<String>,
@@ -742,7 +747,8 @@ pub(crate) struct SettingsWindow {
     pub(crate) disp_status_bar: OnceCell<gtk::Box>,
     pub(crate) disp_status_lbl: OnceCell<gtk::Label>,
     pub(crate) disp_reset_btn: OnceCell<gtk::Button>,
-    pub(crate) disp_scale_timer: RefCell<Option<glib::SourceId>>,
+    pub(crate) disp_scale_timers: RefCell<HashMap<String, (glib::SourceId, crate::prefs::MonitorDropinEntry)>>,
+    pub(crate) disp_gen: Cell<u64>,
     pub(crate) disp_monitors_cache: RefCell<Vec<crate::prefs::MonitorDropinEntry>>,
 
     // Power
@@ -758,6 +764,7 @@ pub(crate) struct SettingsWindow {
     pub(crate) notif_dnd_sw: OnceCell<gtk::Switch>,
     pub(crate) notif_tc_scale: OnceCell<gtk::Scale>,
     pub(crate) notif_tc_lbl: OnceCell<gtk::Label>,
+    pub(crate) notif_tc_timer: RefCell<Option<(glib::SourceId, i64)>>,
 
     // Sound
     pub(crate) snd_summary_lbl: OnceCell<gtk::Label>,
@@ -803,6 +810,10 @@ pub(crate) struct SettingsWindow {
     pub(crate) kb_delay_scale: OnceCell<gtk::Scale>,
     pub(crate) kb_delay_lbl: OnceCell<gtk::Label>,
     pub(crate) kb_repeat_timer: RefCell<Option<glib::SourceId>>,
+    pub(crate) kb_rate_dirty: Cell<bool>,
+    pub(crate) kb_delay_dirty: Cell<bool>,
+    pub(crate) kb_initialized: Cell<bool>,
+    pub(crate) kb_gen: Cell<u64>,
     pub(crate) kb_page_status_bar: OnceCell<gtk::Box>,
     pub(crate) kb_page_status_lbl: OnceCell<gtk::Label>,
 
@@ -814,6 +825,12 @@ pub(crate) struct SettingsWindow {
     pub(crate) tp_sens_scale: OnceCell<gtk::Scale>,
     pub(crate) tp_sens_lbl: OnceCell<gtk::Label>,
     pub(crate) tp_sens_timer: RefCell<Option<glib::SourceId>>,
+    pub(crate) tp_initialized: Cell<bool>,
+    pub(crate) tp_nat_dirty: Cell<bool>,
+    pub(crate) tp_tap_dirty: Cell<bool>,
+    pub(crate) tp_dwt_dirty: Cell<bool>,
+    pub(crate) tp_sens_dirty: Cell<bool>,
+    pub(crate) tp_gen: Cell<u64>,
     pub(crate) tp_status_bar: OnceCell<gtk::Box>,
     pub(crate) tp_status_lbl: OnceCell<gtk::Label>,
 
@@ -829,6 +846,7 @@ pub(crate) struct SettingsWindow {
     pub(crate) font_cjk_cur: RefCell<String>,
     pub(crate) font_status_bar: OnceCell<gtk::Box>,
     pub(crate) font_status_lbl: OnceCell<gtk::Label>,
+    pub(crate) fonts_gen: Cell<u64>,
 
     // Language & Region
     pub(crate) lang_dd: OnceCell<gtk::DropDown>,
@@ -842,6 +860,7 @@ pub(crate) struct SettingsWindow {
     pub(crate) lang_status_bar: OnceCell<gtk::Box>,
     pub(crate) lang_status_lbl: OnceCell<gtk::Label>,
     pub(crate) lang_busy: Cell<bool>,
+    pub(crate) lang_gen: Cell<u64>,
 
     // Updates
     pub(crate) upd_summary_pill: OnceCell<gtk::Label>,
@@ -914,6 +933,8 @@ impl SettingsWindow {
             wp_flow: OnceCell::new(),
             dock_sz_scale: OnceCell::new(),
             dock_sz_lbl: OnceCell::new(),
+            dock_sz_timer: RefCell::new(None),
+            dock_gen: Cell::new(0),
             fm_dd: OnceCell::new(),
             fm_ids: RefCell::new(Vec::new()),
             fm_current: RefCell::new(String::new()),
@@ -979,7 +1000,8 @@ impl SettingsWindow {
             disp_status_bar: OnceCell::new(),
             disp_status_lbl: OnceCell::new(),
             disp_reset_btn: OnceCell::new(),
-            disp_scale_timer: RefCell::new(None),
+            disp_scale_timers: RefCell::new(HashMap::new()),
+            disp_gen: Cell::new(0),
             disp_monitors_cache: RefCell::new(Vec::new()),
             pwr_status_pill: OnceCell::new(),
             pwr_profile_box: OnceCell::new(),
@@ -991,6 +1013,7 @@ impl SettingsWindow {
             notif_dnd_sw: OnceCell::new(),
             notif_tc_scale: OnceCell::new(),
             notif_tc_lbl: OnceCell::new(),
+            notif_tc_timer: RefCell::new(None),
             snd_summary_lbl: OnceCell::new(),
             snd_sink_card: OnceCell::new(),
             snd_source_card: OnceCell::new(),
@@ -1030,6 +1053,10 @@ impl SettingsWindow {
             kb_delay_scale: OnceCell::new(),
             kb_delay_lbl: OnceCell::new(),
             kb_repeat_timer: RefCell::new(None),
+            kb_rate_dirty: Cell::new(false),
+            kb_delay_dirty: Cell::new(false),
+            kb_initialized: Cell::new(false),
+            kb_gen: Cell::new(0),
             kb_page_status_bar: OnceCell::new(),
             kb_page_status_lbl: OnceCell::new(),
             tp_sw: OnceCell::new(),
@@ -1039,6 +1066,12 @@ impl SettingsWindow {
             tp_sens_scale: OnceCell::new(),
             tp_sens_lbl: OnceCell::new(),
             tp_sens_timer: RefCell::new(None),
+            tp_initialized: Cell::new(false),
+            tp_nat_dirty: Cell::new(false),
+            tp_tap_dirty: Cell::new(false),
+            tp_dwt_dirty: Cell::new(false),
+            tp_sens_dirty: Cell::new(false),
+            tp_gen: Cell::new(0),
             tp_status_bar: OnceCell::new(),
             tp_status_lbl: OnceCell::new(),
             font_ui_dd: OnceCell::new(),
@@ -1052,6 +1085,7 @@ impl SettingsWindow {
             font_cjk_cur: RefCell::new(String::new()),
             font_status_bar: OnceCell::new(),
             font_status_lbl: OnceCell::new(),
+            fonts_gen: Cell::new(0),
             lang_dd: OnceCell::new(),
             lang_codes: RefCell::new(Vec::new()),
             lang_current: RefCell::new(String::new()),
@@ -1063,6 +1097,7 @@ impl SettingsWindow {
             lang_status_bar: OnceCell::new(),
             lang_status_lbl: OnceCell::new(),
             lang_busy: Cell::new(false),
+            lang_gen: Cell::new(0),
             upd_summary_pill: OnceCell::new(),
             upd_checked_lbl: OnceCell::new(),
             upd_action_bar: OnceCell::new(),
@@ -1086,6 +1121,7 @@ impl SettingsWindow {
 
         let st_close = st.clone();
         st.window.connect_close_request(move |_| {
+            st_close.flush_and_cancel_timers();
             st_close.sound_stop_monitors();
             glib::Propagation::Proceed
         });
@@ -1288,25 +1324,366 @@ impl SettingsWindow {
         }
     }
 
-    fn on_settings_file_changed(&self) {
+    fn flush_and_cancel_timers(self: &Rc<Self>) {
+        let mut flushed_prefs = false;
+        if let Some((id, val)) = self.dock_sz_timer.borrow_mut().take() {
+            id.remove();
+            crate::prefs::push_shell_pref("dockIconSize", serde_json::json!(val));
+            flushed_prefs = true;
+        }
+        if let Some((id, val)) = self.notif_tc_timer.borrow_mut().take() {
+            id.remove();
+            crate::prefs::push_shell_pref("toastCount", serde_json::json!(val));
+            flushed_prefs = true;
+        }
+        if let Some(id) = self.kb_repeat_timer.borrow_mut().take() {
+            id.remove();
+            self.flush_key_repeat_apply();
+            flushed_prefs = true;
+        }
+        let had_sens_timer = if let Some(id) = self.tp_sens_timer.borrow_mut().take() {
+            id.remove();
+            true
+        } else {
+            false
+        };
+        let any_tp_dirty = self.tp_nat_dirty.get()
+            || self.tp_tap_dirty.get()
+            || self.tp_dwt_dirty.get()
+            || self.tp_sens_dirty.get();
+        if had_sens_timer || any_tp_dirty {
+            self.flush_touchpad_on_close(had_sens_timer);
+            flushed_prefs = true;
+        }
+        let pending_disp: Vec<(crate::prefs::MonitorDropinEntry, u64)> = self
+            .disp_scale_timers
+            .borrow_mut()
+            .drain()
+            .map(|(_, (id, entry))| {
+                id.remove();
+                (entry, crate::prefs::next_monitors_write_gen())
+            })
+            .collect();
+        if !pending_disp.is_empty() {
+            let snap = self.disp_monitors_cache.borrow().clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let deadline =
+                    std::time::Instant::now() + std::time::Duration::from_millis(1300);
+                for (entry, write_gen) in pending_disp {
+                    let Some(rem) = deadline.checked_duration_since(std::time::Instant::now())
+                    else {
+                        eprintln!(
+                            "clarity-settings: close flush for displays exhausted 1300ms budget before {}",
+                            entry.output
+                        );
+                        break;
+                    };
+                    let remaining_ms = rem.as_millis() as u64;
+                    if remaining_ms == 0 {
+                        eprintln!(
+                            "clarity-settings: close flush for displays exhausted 1300ms budget before {}",
+                            entry.output
+                        );
+                        break;
+                    }
+                    let timeout_ms = remaining_ms.clamp(100, 700);
+                    match crate::prefs::apply_and_persist_monitor_dropin(
+                        &entry,
+                        &snap,
+                        write_gen,
+                        timeout_ms,
+                    ) {
+                        crate::prefs::MonitorApplyResult::Applied { .. }
+                        | crate::prefs::MonitorApplyResult::Stale => {}
+                        crate::prefs::MonitorApplyResult::HyprFailed(rc) => {
+                            eprintln!(
+                                "clarity-settings: close flush hyprctl eval failed for {} (code={}): {}",
+                                entry.output,
+                                rc.code,
+                                rc.stderr.trim()
+                            );
+                        }
+                        crate::prefs::MonitorApplyResult::SaveFailed { err } => {
+                            eprintln!(
+                                "clarity-settings: close flush failed to save monitors.lua for {}: {err}",
+                                entry.output
+                            );
+                        }
+                    }
+                }
+                let _ = tx.send(());
+            });
+            if rx
+                .recv_timeout(std::time::Duration::from_millis(1500))
+                .is_err()
+            {
+                eprintln!("clarity-settings: close flush for displays timed out after 1500ms");
+            }
+        }
+        if flushed_prefs {
+            flush_pref_queue(std::time::Duration::from_millis(1200));
+        } else {
+            flush_pref_queue(std::time::Duration::from_millis(500));
+        }
+    }
+
+    fn on_settings_file_changed(self: &Rc<Self>) {
+        let incoming = match read_settings_result() {
+            Ok(val) => val,
+            Err(reason) => {
+                eprintln!("clarity-settings: ignoring settings.json reload error: {reason}");
+                return;
+            }
+        };
+        let grace = std::time::Duration::from_millis(600);
         let prev = self.settings.borrow().clone();
-        let settings = read_settings();
-        *self.settings.borrow_mut() = settings.clone();
-        let nxt = settings
+        let mut merged = incoming.clone();
+        if let (Some(merged_obj), Some(prev_obj)) = (merged.as_object_mut(), prev.as_object()) {
+            // Preserve local values for keys still in flight or recently pushed so
+            // external/debounced disk snapshots cannot clobber in-progress edits.
+            for (k, v) in prev_obj {
+                let locally_pending = is_pref_in_flight_or_recent(k, grace)
+                    || (k == "dockIconSize" && self.dock_sz_timer.borrow().is_some())
+                    || (k == "toastCount" && self.notif_tc_timer.borrow().is_some())
+                    || ((k == "keyRepeatRate" || k == "keyRepeatDelay")
+                        && self.kb_repeat_timer.borrow().is_some())
+                    || (k == "keyRepeatRate" && self.kb_rate_dirty.get())
+                    || (k == "keyRepeatDelay" && self.kb_delay_dirty.get())
+                    || (k == "pointerSensitivity"
+                        && (self.tp_sens_timer.borrow().is_some() || self.tp_sens_dirty.get()))
+                    || (k == "touchpadNaturalScroll" && self.tp_nat_dirty.get())
+                    || (k == "touchpadTapToClick" && self.tp_tap_dirty.get())
+                    || (k == "touchpadDisableWhileTyping" && self.tp_dwt_dirty.get());
+                if locally_pending {
+                    merged_obj.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        *self.settings.borrow_mut() = merged.clone();
+        let nxt = merged
             .get("themeVariant")
             .and_then(Value::as_str)
             .unwrap_or("dark")
             .to_lowercase();
         let theme_changed = matches!(nxt.as_str(), "dark" | "light" | "warm")
             && nxt != self.theme_name.borrow().as_str();
-        let fonts_changed = prev.get("uiFont") != settings.get("uiFont")
-            || prev.get("monoFont") != settings.get("monoFont")
-            || prev.get("cjkFont") != settings.get("cjkFont");
+        let fonts_changed = prev.get("uiFont") != merged.get("uiFont")
+            || prev.get("monoFont") != merged.get("monoFont")
+            || prev.get("cjkFont") != merged.get("cjkFont");
         if theme_changed {
             self.apply_theme(&nxt);
         } else if fonts_changed {
             self.reload_css();
         }
+
+        if fonts_changed {
+            let ui_f = {
+                let v = crate::prefs::json_str(&merged, "uiFont", "Inter");
+                if v.trim().is_empty() {
+                    "Inter".to_string()
+                } else {
+                    v
+                }
+            };
+            let mono_f = {
+                let v = crate::prefs::json_str(&merged, "monoFont", "JetBrains Mono");
+                if v.trim().is_empty() {
+                    "JetBrains Mono".to_string()
+                } else {
+                    v
+                }
+            };
+            let cjk_f = crate::prefs::json_string_or_empty(&merged, "cjkFont")
+                .trim()
+                .to_string();
+            *self.font_ui_cur.borrow_mut() = ui_f.clone();
+            *self.font_mono_cur.borrow_mut() = mono_f.clone();
+            *self.font_cjk_cur.borrow_mut() = cjk_f.clone();
+            let prev_sync = self.syncing_controls.replace(true);
+            if !self.font_ui_list.borrow().is_empty() {
+                if let Some(dd) = self.font_ui_dd.get() {
+                    Self::sync_font_dropdown_value(dd, &self.font_ui_list, &ui_f, None);
+                }
+            }
+            if !self.font_mono_list.borrow().is_empty() {
+                if let Some(dd) = self.font_mono_dd.get() {
+                    Self::sync_font_dropdown_value(dd, &self.font_mono_list, &mono_f, None);
+                }
+            }
+            if !self.font_cjk_list.borrow().is_empty() {
+                if let Some(dd) = self.font_cjk_dd.get() {
+                    Self::sync_font_dropdown_value(
+                        dd,
+                        &self.font_cjk_list,
+                        &cjk_f,
+                        Some("系统默认 (Fontconfig)"),
+                    );
+                }
+            }
+            self.syncing_controls.set(prev_sync);
+        }
+
+        // Sync visible-page lightweight controls on external changes.
+        let page = self.current_page.borrow().clone();
+        let prev_sync = self.syncing_controls.replace(true);
+        match page.as_str() {
+            "notifications" => {
+                if let Some(sw) = self.notif_dnd_sw.get() {
+                    sw.set_active(json_bool(&merged, "dndEnabled", false));
+                }
+                if self.notif_tc_timer.borrow().is_none() {
+                    let tc = json_i64(&merged, "toastCount", 4).clamp(1, 10);
+                    if let Some(sc) = self.notif_tc_scale.get() {
+                        sc.set_value(tc as f64);
+                    }
+                    if let Some(lbl) = self.notif_tc_lbl.get() {
+                        lbl.set_text(&format!("{tc} 条"));
+                    }
+                }
+            }
+            "dock" => {
+                if self.dock_sz_timer.borrow().is_none() {
+                    let sz = json_i64(&merged, "dockIconSize", 32).clamp(20, 48);
+                    if let Some(sc) = self.dock_sz_scale.get() {
+                        sc.set_value(sz as f64);
+                    }
+                    if let Some(lbl) = self.dock_sz_lbl.get() {
+                        lbl.set_text(&format!("{sz} px"));
+                    }
+                }
+            }
+            "keyboard" => {
+                if prev.get("kbLayout") != merged.get("kbLayout")
+                    && !is_pref_in_flight_or_recent("kbLayout", grace)
+                {
+                    let raw = crate::prefs::json_string_or_empty(&merged, "kbLayout");
+                    if let Some(norm) = crate::pages_core::normalize_xkb_layouts(&raw) {
+                        *self.kb_layout_current.borrow_mut() = norm.clone();
+                        if let Some(dd) = self.kb_layout_dd.get() {
+                            let update = {
+                                let mut layouts = self.kb_layouts.borrow_mut();
+                                if let Some(pos) = layouts.iter().position(|l| l == &norm) {
+                                    Ok(pos as u32)
+                                } else {
+                                    layouts.insert(0, norm);
+                                    Err(layouts
+                                        .iter()
+                                        .map(|l| crate::pages_core::kb_layout_display_label(l))
+                                        .collect::<Vec<String>>())
+                                }
+                            };
+                            match update {
+                                Ok(pos) => dd.set_selected(pos),
+                                Err(labels) => {
+                                    crate::widgets::set_dropdown_items(dd, &labels, Some(0));
+                                }
+                            }
+                        }
+                    }
+                }
+                let has_custom_repeat = json_bool(&merged, "hasCustomKeyRepeat", false);
+                let prev_custom_repeat = json_bool(&prev, "hasCustomKeyRepeat", false);
+                if has_custom_repeat && self.kb_repeat_timer.borrow().is_none() {
+                    if (prev.get("keyRepeatRate") != merged.get("keyRepeatRate")
+                        || !prev_custom_repeat)
+                        && !is_pref_in_flight_or_recent("keyRepeatRate", grace)
+                        && !self.kb_rate_dirty.get()
+                    {
+                        let rate = json_i64(&merged, "keyRepeatRate", 25).clamp(10, 80);
+                        if let Some(sc) = self.kb_rate_scale.get() {
+                            sc.set_value(rate as f64);
+                        }
+                        if let Some(lbl) = self.kb_rate_lbl.get() {
+                            lbl.set_text(&format!("{rate} 次/秒"));
+                        }
+                    }
+                    if (prev.get("keyRepeatDelay") != merged.get("keyRepeatDelay")
+                        || !prev_custom_repeat)
+                        && !is_pref_in_flight_or_recent("keyRepeatDelay", grace)
+                        && !self.kb_delay_dirty.get()
+                    {
+                        let delay = json_i64(&merged, "keyRepeatDelay", 600).clamp(100, 1000);
+                        if let Some(sc) = self.kb_delay_scale.get() {
+                            sc.set_value(delay as f64);
+                        }
+                        if let Some(lbl) = self.kb_delay_lbl.get() {
+                            lbl.set_text(&format!("{delay} ms"));
+                        }
+                    }
+                }
+            }
+            "touchpad" => {
+                let has_custom_tp = json_bool(&merged, "hasCustomTouchpad", false);
+                let prev_custom_tp = json_bool(&prev, "hasCustomTouchpad", false);
+                if has_custom_tp {
+                    if (prev.get("touchpadNaturalScroll") != merged.get("touchpadNaturalScroll")
+                        || !prev_custom_tp)
+                        && !is_pref_in_flight_or_recent("touchpadNaturalScroll", grace)
+                        && !self.tp_nat_dirty.get()
+                    {
+                        if let Some(sw) = self.tp_nat_scroll_sw.get() {
+                            sw.set_active(json_bool(&merged, "touchpadNaturalScroll", true));
+                        }
+                    }
+                    if (prev.get("touchpadTapToClick") != merged.get("touchpadTapToClick")
+                        || !prev_custom_tp)
+                        && !is_pref_in_flight_or_recent("touchpadTapToClick", grace)
+                        && !self.tp_tap_dirty.get()
+                    {
+                        if let Some(sw) = self.tp_tap_sw.get() {
+                            sw.set_active(json_bool(&merged, "touchpadTapToClick", true));
+                        }
+                    }
+                    if (prev.get("touchpadDisableWhileTyping")
+                        != merged.get("touchpadDisableWhileTyping")
+                        || !prev_custom_tp)
+                        && !is_pref_in_flight_or_recent("touchpadDisableWhileTyping", grace)
+                        && !self.tp_dwt_dirty.get()
+                    {
+                        if let Some(sw) = self.tp_dwt_sw.get() {
+                            sw.set_active(json_bool(&merged, "touchpadDisableWhileTyping", true));
+                        }
+                    }
+                    if (prev.get("pointerSensitivity") != merged.get("pointerSensitivity")
+                        || !prev_custom_tp)
+                        && self.tp_sens_timer.borrow().is_none()
+                        && !is_pref_in_flight_or_recent("pointerSensitivity", grace)
+                        && !self.tp_sens_dirty.get()
+                    {
+                        let sens = crate::prefs::json_f64(&merged, "pointerSensitivity", 0.0)
+                            .clamp(-1.0, 1.0);
+                        let sens = (sens * 100.0).round() / 100.0;
+                        let sens = if sens == 0.0 { 0.0 } else { sens };
+                        if let Some(sc) = self.tp_sens_scale.get() {
+                            sc.set_value(sens);
+                        }
+                        if let Some(lbl) = self.tp_sens_lbl.get() {
+                            lbl.set_text(&format!("{sens:+.2}"));
+                        }
+                    }
+                }
+            }
+            "fonts" => {
+                // Font dropdowns and font_*_cur are synced above whenever fonts_changed is true.
+            }
+            "language" => {
+                if let Some(sw) = self.use24h_sw.get() {
+                    sw.set_active(json_bool(&merged, "use24h", true));
+                }
+            }
+            "wallpaper" => {
+                let wp_changed = prev.get("wallpaperDir") != merged.get("wallpaperDir")
+                    || prev.get("wallpaperPath") != merged.get("wallpaperPath");
+                if wp_changed {
+                    self.syncing_controls.set(prev_sync);
+                    self.refresh_wallpaper();
+                    return;
+                }
+            }
+            _ => {}
+        }
+        self.syncing_controls.set(prev_sync);
     }
 
     pub(crate) fn reload_css(&self) {
@@ -1589,5 +1966,37 @@ fn toggle_maximize_window(window: &adw::ApplicationWindow) {
         window.unmaximize();
     } else {
         window.maximize();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_css_replaces_theme_tokens_before_font_stacks() {
+        let css = build_css("dark", "Font@BG@Name", "Mono@ACCENT@Name", "");
+        assert!(
+            css.contains("Font@BG@Name"),
+            "literal @BG@ inside font name must not be expanded into a theme color"
+        );
+        assert!(
+            css.contains("Mono@ACCENT@Name"),
+            "literal @ACCENT@ inside font name must not be expanded into a theme color"
+        );
+        assert!(
+            !css.contains(format!("Font{}Name", theme_tokens("dark").bg).as_str()),
+            "font name must not contain expanded @BG@ color"
+        );
+    }
+
+    #[test]
+    fn sanitize_css_font_strips_quotes_semicolons_braces_and_control_chars() {
+        assert_eq!(
+            sanitize_css_font("  \"Noto' Sans; {color:red}\\ \x00\x07\x1b\n\tCJK\"  "),
+            "Noto Sans color:red CJK"
+        );
+        assert_eq!(sanitize_css_font("\"\';{}\\\x01\x7f"), "");
+        assert_eq!(sanitize_css_font("JetBrains Mono"), "JetBrains Mono");
     }
 }

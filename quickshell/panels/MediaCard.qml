@@ -41,7 +41,7 @@ PanelWindow {
     WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
 
     anchors { bottom: true; right: true }
-    margins { bottom: 96; right: 16 }
+    margins { bottom: Theme.dockHeight + 48; right: 16 }
     implicitWidth: 320
     implicitHeight: 76
     color: "transparent"

@@ -1833,6 +1833,11 @@ impl SettingsWindow {
     }
 
     fn as_add_item(self: &Rc<Self>) {
+        if let Some(sp) = self.as_delay_spin.get() {
+            sp.update();
+            let v = (sp.value().round() as i64).clamp(0, 300);
+            self.as_delay.set(v);
+        }
         let name = self
             .as_name_entry
             .get()

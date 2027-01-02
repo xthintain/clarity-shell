@@ -30,6 +30,34 @@ Item {
         return isFinite(n) ? n : NaN;
     }
 
+    function _parseStrictBool(s) {
+        var t = String(s === undefined || s === null ? "" : s).trim();
+        if (t === "true" || t === "1")
+            return true;
+        if (t === "false" || t === "0")
+            return false;
+        return null;
+    }
+
+    function _normalizeKbLayout(raw) {
+        var text = String(raw === undefined || raw === null ? "" : raw).trim();
+        if (text === "")
+            return "";
+        var parts = text.split(",");
+        var out = [];
+        for (var i = 0; i < parts.length; i++) {
+            var seg = parts[i].trim();
+            if (seg === "")
+                continue;
+            if (!/^[A-Za-z0-9_+-]+$/.test(seg))
+                return null;
+            out.push(seg);
+        }
+        if (out.length === 0)
+            return null;
+        return out.join(",");
+    }
+
     // Format pactl output like wpctl ("Volume: 0.XX [MUTED]") so the OSD
     // parser works on both WirePlumber (wpctl) and PulseAudio/pipewire-pulse (pactl).
     function _pactlRead(kind) {
@@ -206,11 +234,15 @@ Item {
                 return "ok";
             }
             if (k === "dndEnabled") {
-                ShellState.dndEnabled = (v === "true" || v === "1");
+                var dnd = ipcRoot._parseStrictBool(v);
+                if (dnd === null) return "invalid";
+                ShellState.dndEnabled = dnd;
                 return "ok";
             }
             if (k === "use24h") {
-                ShellState.use24h = (v === "true" || v === "1");
+                var u24 = ipcRoot._parseStrictBool(v);
+                if (u24 === null) return "invalid";
+                ShellState.use24h = u24;
                 return "ok";
             }
             if (k === "dockIconSize") {
@@ -225,12 +257,18 @@ Item {
                 ShellState.toastCount = Math.max(1, Math.min(10, Math.round(tc)));
                 return "ok";
             }
-            if (k === "uiFont" && v !== "") {
-                ShellState.uiFont = v;
+            if (k === "uiFont") {
+                var uf = v.trim();
+                if (uf === "")
+                    return "invalid";
+                ShellState.uiFont = uf;
                 return "ok";
             }
-            if (k === "monoFont" && v !== "") {
-                ShellState.monoFont = v;
+            if (k === "monoFont") {
+                var mf = v.trim();
+                if (mf === "")
+                    return "invalid";
+                ShellState.monoFont = mf;
                 return "ok";
             }
             if (k === "cjkFont") {
@@ -246,24 +284,30 @@ Item {
                 return "ok";
             }
             if (k === "kbLayout") {
-                var kb = v.trim();
-                if (kb !== "" && !/^[A-Za-z0-9,_+-]+$/.test(kb))
+                var kb = ipcRoot._normalizeKbLayout(v);
+                if (kb === null)
                     return "invalid";
                 ShellState.kbLayout = kb;
                 return "ok";
             }
             if (k === "touchpadNaturalScroll") {
-                ShellState.touchpadNaturalScroll = (v === "true" || v === "1");
+                var nat = ipcRoot._parseStrictBool(v);
+                if (nat === null) return "invalid";
+                ShellState.touchpadNaturalScroll = nat;
                 ShellState.hasCustomTouchpad = true;
                 return "ok";
             }
             if (k === "touchpadTapToClick") {
-                ShellState.touchpadTapToClick = (v === "true" || v === "1");
+                var tap = ipcRoot._parseStrictBool(v);
+                if (tap === null) return "invalid";
+                ShellState.touchpadTapToClick = tap;
                 ShellState.hasCustomTouchpad = true;
                 return "ok";
             }
             if (k === "touchpadDisableWhileTyping") {
-                ShellState.touchpadDisableWhileTyping = (v === "true" || v === "1");
+                var dwt = ipcRoot._parseStrictBool(v);
+                if (dwt === null) return "invalid";
+                ShellState.touchpadDisableWhileTyping = dwt;
                 ShellState.hasCustomTouchpad = true;
                 return "ok";
             }
@@ -289,11 +333,15 @@ Item {
                 return "ok";
             }
             if (k === "idleEnabled") {
-                ShellState.idleEnabled = (v === "true" || v === "1");
+                var ie = ipcRoot._parseStrictBool(v);
+                if (ie === null) return "invalid";
+                ShellState.idleEnabled = ie;
                 return "ok";
             }
             if (k === "idleSuspendOnAc") {
-                ShellState.idleSuspendOnAc = (v === "true" || v === "1");
+                var isac = ipcRoot._parseStrictBool(v);
+                if (isac === null) return "invalid";
+                ShellState.idleSuspendOnAc = isac;
                 return "ok";
             }
             if (k === "idleDimTimeout" || k === "idleLockTimeout"
@@ -308,6 +356,39 @@ Item {
                 return "ok";
             }
             return "unknown-key:" + k;
+        }
+
+        function applyTouchpad(rawJson: string): string {
+            var obj = null;
+            try {
+                obj = JSON.parse(String(rawJson === undefined || rawJson === null ? "" : rawJson));
+            } catch (e) {
+                return "invalid";
+            }
+            if (!obj || typeof obj !== "object" || Array.isArray(obj))
+                return "invalid";
+            var keys = Object.keys(obj);
+            if (keys.length === 0)
+                return "invalid";
+            var clean = {};
+            for (var i = 0; i < keys.length; i++) {
+                var key = keys[i];
+                if (key === "touchpadNaturalScroll"
+                        || key === "touchpadTapToClick"
+                        || key === "touchpadDisableWhileTyping") {
+                    if (typeof obj[key] !== "boolean")
+                        return "invalid";
+                    clean[key] = obj[key];
+                } else if (key === "pointerSensitivity") {
+                    if (typeof obj[key] !== "number" || !isFinite(obj[key]))
+                        return "invalid";
+                    clean[key] = Math.round(Math.max(-1.0, Math.min(1.0, obj[key])) * 100) / 100;
+                } else {
+                    return "invalid";
+                }
+            }
+            ShellState.touchpadBatchRequested(clean);
+            return "ok";
         }
 
         function pinApp(name: string, desktopId: string, binaryPath: string, iconPath: string, wmClass: string): bool {

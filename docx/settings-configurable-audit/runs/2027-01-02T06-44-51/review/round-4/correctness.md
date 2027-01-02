@@ -1,0 +1,42 @@
+- `VERDICT`: `ISSUES_FOUND`
+- `LENS`: `Correctness & Edge Cases`
+- `FILES_INSPECTED`:
+  - `/home/xthintain/gitRepo/clarity-shell/docx/settings-configurable-audit/runs/2027-01-02T06-44-51/review/round-4/delta.patch`
+  - `/home/xthintain/gitRepo/clarity-shell/docx/settings-configurable-audit/runs/2027-01-02T06-44-51/review/round-3/FINDINGS.md`
+  - `/home/xthintain/gitRepo/clarity-shell/docx/settings-configurable-audit/plan/SPEC.md`
+  - `/home/xthintain/gitRepo/clarity-shell/docx/settings-configurable-audit/plan/PLAN.md`
+  - `/home/xthintain/gitRepo/clarity-shell/apps/clarity-settings/src/pages_core.rs`
+  - `/home/xthintain/gitRepo/clarity-shell/apps/clarity-settings/src/prefs.rs`
+  - `/home/xthintain/gitRepo/clarity-shell/apps/clarity-settings/src/window.rs`
+  - `/home/xthintain/gitRepo/clarity-shell/apps/clarity-settings/src/widgets.rs`
+  - `/home/xthintain/gitRepo/clarity-shell/quickshell/panels/PowerPanel.qml`
+  - `/home/xthintain/gitRepo/clarity-shell/quickshell/panels/ControlCenter.qml`
+  - `/home/xthintain/gitRepo/clarity-shell/quickshell/Ipc.qml`
+  - `/home/xthintain/gitRepo/clarity-shell/hypr/scripts/refresh-cycle.sh`
+- `PRIOR_FINDINGS_CHECK`:
+  - `R3-01`: `VERIFIED_FIXED`
+  - `R3-02`: `STILL_OPEN` (core pre-init close-flush path is wired, but 4×400 ms live queries can exceed the 1200 ms wait and drop `push_touchpad_prefs_batch`; see `TEMP-02`)
+  - `R3-03`: `STILL_OPEN` (delete + `fence_reset` + eval loop are now serialized under `MONITORS_DROPIN_STATE` and `done` checks `disp_gen == ui_gen`, but `reset_gen` is still allocated inside the worker lock instead of on the UI thread, so a stale reset can still clobber a newer edit; see `TEMP-01`)
+  - `R3-04`: `VERIFIED_FIXED`
+  - `R3-05`: `VERIFIED_FIXED`
+  - `R3-06`: `VERIFIED_FIXED`
+  - `R3-07`: `VERIFIED_FIXED`
+  - `R3-08`: `VERIFIED_FIXED` (close-time waits are now strictly bounded on worker threads; timeout budget mismatch tracked in `TEMP-02`)
+  - `R3-09`: `VERIFIED_FIXED`
+  - `R3-10`: `VERIFIED_FIXED`
+- `FINDINGS`:
+  1. `TEMP_ID`: `TEMP-01`
+     - `SEVERITY`: `MEDIUM`
+     - `LOCATION`: `/home/xthintain/gitRepo/clarity-shell/apps/clarity-settings/src/pages_core.rs:2141-2166`, `/home/xthintain/gitRepo/clarity-shell/apps/clarity-settings/src/prefs.rs:769-797`
+     - `TITLE`: `reset_displays()` allocates `reset_gen` inside the worker lock, allowing a stale reset to clobber a newer concurrent monitor edit
+     - `EVIDENCE`: `apply_monitor_entry()` allocates `write_gen = next_monitors_write_gen()` on the UI thread (`pages_core.rs:2048`), whereas `reset_displays()` does not allocate a generation on the UI thread (`pages_core.rs:2141-2166`) and `reset_and_remove_monitors_dropin()` calls `let reset_gen = next_monitors_write_gen();` only after acquiring `MONITORS_DROPIN_STATE` (`prefs.rs:779`), without comparing against `state.min_reset_gen` or `state.output_gen`. Because `spawn_async` runs independent threads, if the user clicks Reset (`ui_gen=N`) and rapidly clicks Apply (`ui_gen=N+1`, `write_gen=W`), Apply can acquire the lock first, persist `monitors.lua`, apply live, and show success in the UI (`disp_gen == N+1`). Reset's older thread then acquires the lock, deletes `monitors.lua`, mints `reset_gen = W+1`, resets Hyprland back to defaults, and its `done` callback silently returns early because `st.disp_gen.get() != ui_gen`. Note `reset_btn` is also not disabled while busy (`pages_core.rs:1671-1679`).
+     - `RECOMMENDED_FIX`: Allocate `let reset_gen = next_monitors_write_gen();` on the UI thread in `reset_displays()` and pass it into `reset_and_remove_monitors_dropin(&outputs, reset_gen, 4000)`. Under `MONITORS_DROPIN_STATE`, compute `let max_gen = state.output_gen.values().copied().fold(state.min_reset_gen, u64::max);` and return a `Stale` result without removing `monitors.lua` or calling `hyprctl eval` when `reset_gen < max_gen`. Add a unit test covering stale reset short-circuiting.
+  2. `TEMP_ID`: `TEMP-02`
+     - `SEVERITY`: `MEDIUM`
+     - `LOCATION`: `/home/xthintain/gitRepo/clarity-shell/apps/clarity-settings/src/pages_core.rs:3522-3554`
+     - `TITLE`: Uninitialized `flush_touchpad_on_close()` can time out at 1200 ms before calling `push_touchpad_prefs_batch()`
+     - `EVIDENCE`: When `!self.tp_initialized.get()`, the close-flush worker calls `Self::query_live_touchpad_options_timeout(400)` (`pages_core.rs:3532`), which performs 4 sequential `hyprctl getoption` calls of up to 400 ms each (worst case **1600 ms**), even for options whose `*_dirty` flag is already `true`. `push_touchpad_prefs_batch(nat, tap, dwt, sens)` (`pages_core.rs:3539`) is not called until all 4 queries finish, while the main thread only waits `rx.recv_timeout(Duration::from_millis(1200))` (`pages_core.rs:3552`). If Hyprland stalls ~300 ms+ per call or hangs, `recv_timeout` expires before anything is enqueued, `window.rs:1404` (`flush_pref_queue(1200ms)`) returns immediately on an empty queue, and the process exits with the dirty touchpad edits lost.
+     - `RECOMMENDED_FIX`: Skip live `hyprctl getoption` queries for any option whose `*_dirty` flag is already `true`, and run the remaining queries under a single shared deadline (e.g., ~700 ms total, passing remaining ms to `query_hypr_option_timeout` and falling back to `settings.json` once exhausted) so `push_touchpad_prefs_batch()` is guaranteed to execute before the 1200 ms close wait expires.
+- `INFO_NOTES`:
+  - `prefs.rs:1015-1028` (`classify_thunar_mask_state`): If both a persistent `/dev/null` symlink and a runtime `/dev/null` symlink exist simultaneously, `MaskedPersistent` wins and only `systemctl --user unmask thunar.service` is invoked, leaving the runtime mask symlink in place (`masked-runtime`).
+  - `window.rs:1367-1402` (`pending_disp` close flush): With multiple monitors queued, `apply_and_persist_monitor_dropin` runs sequentially with an 800 ms `hyprctl` timeout each under a single 1500 ms `recv_timeout`, so a slow first monitor can exhaust the deadline before subsequent monitors are processed.

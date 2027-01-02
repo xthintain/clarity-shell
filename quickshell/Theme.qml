@@ -381,7 +381,7 @@ QtObject {
     readonly property int fontXl:         15
 
     // ---- Dock geometry ------------------------------------------------------
-    readonly property int dockHeight:     48
+    readonly property int dockHeight:     Math.max(48, dockIconSize + 16)
     // Gap between the dock and the screen bottom. Every consumer that needs
     // the dock's exclusive zone (dockHeight + dockMargin) must use this token.
     readonly property int dockMargin:     4

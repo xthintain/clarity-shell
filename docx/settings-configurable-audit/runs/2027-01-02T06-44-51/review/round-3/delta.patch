@@ -1,0 +1,2106 @@
+# Delta Diff Snapshot (Round 2 -> Round 3) — Wave 3 Remediation
+--- a/apps/clarity-settings/src/pages_core.rs (round-2)
++++ b/apps/clarity-settings/src/pages_core.rs (round-3)
+@@ -15,12 +15,12 @@
+ 
+ use crate::async_util::{spawn_async, spawn_bg};
+ use crate::prefs::{
+-    default_wallpaper_dir, format_monitor_lua_call, json_bool, json_f64, json_i64, json_str,
+-    json_string_or_empty, monitors_dropin_file, next_monitors_write_gen, push_shell_pref,
+-    read_monitors_dropin_vrr, read_settings, read_user_locale_env, remove_monitors_dropin,
+-    settings_file, str_args, sync_file_manager_dbus_service, touchpad_script, touchpad_state,
+-    wallpaper_dir, write_cjk_fontconfig, write_monitor_dropin_merged, write_user_locale_env,
+-    MonitorDropinEntry,
++    apply_and_persist_monitor_dropin, default_wallpaper_dir, format_monitor_lua_call, json_bool,
++    json_f64, json_i64, json_str, json_string_or_empty, monitors_dropin_file,
++    next_monitors_write_gen, push_shell_pref, push_touchpad_prefs_batch, read_monitors_dropin_vrr,
++    read_settings, read_user_locale_env, remove_monitors_dropin, settings_file, str_args,
++    sync_file_manager_dbus_service, touchpad_script, touchpad_state, wallpaper_dir,
++    write_cjk_fontconfig, write_user_locale_env, MonitorApplyResult, MonitorDropinEntry,
+ };
+ use crate::widgets::{
+     add_divider, clear_box, clear_flow, make_card, make_row, make_row_full, make_row_w,
+@@ -1598,6 +1598,9 @@
+                 (ok_dir, primary_err, warnings)
+             },
+             move |(ok_dir, primary_err, warnings)| {
++                if st.dock_gen.get() != seq {
++                    return;
++                }
+                 if ok_dir {
+                     *st.fm_current.borrow_mut() = desktop_id.clone();
+                     if let (Some(bar), Some(lbl)) =
+@@ -2048,7 +2051,6 @@
+         }
+         *self.disp_monitors_cache.borrow_mut() = all.clone();
+ 
+-        let lua_call = format_monitor_lua_call(&entry);
+         if let (Some(bar), Some(lbl)) = (self.disp_status_bar.get(), self.disp_status_lbl.get()) {
+             set_status_bar(
+                 bar,
+@@ -2060,33 +2062,38 @@
+         let st = self.clone();
+         let out_name = entry.output.clone();
+         spawn_async(
+-            move || {
+-                let rc = run_cmd_timeout(&["hyprctl", "eval", &lua_call], 4000, None);
+-                let save_res = if rc.success() {
+-                    write_monitor_dropin_merged(&entry, &all, write_gen).map_err(|e| e.to_string())
+-                } else {
+-                    Ok((false, None))
+-                };
+-                (rc, save_res)
+-            },
+-            move |(rc, save_res)| {
++            move || apply_and_persist_monitor_dropin(&entry, &all, write_gen, 4000),
++            move |result| {
++                if matches!(result, MonitorApplyResult::Stale) {
++                    return;
++                }
++                let mut should_refresh = true;
+                 if let (Some(bar), Some(lbl)) =
+                     (st.disp_status_bar.get(), st.disp_status_lbl.get())
+                 {
+-                    if !rc.success() {
+-                        let err = summarize_cmd_err(&rc, "hyprctl 应用显示器配置失败");
+-                        set_status_bar(bar, lbl, "error", &format!("{out_name} 设置失败：{err}"));
+-                    } else {
+-                        match save_res {
+-                            Err(err) => {
+-                                set_status_bar(
+-                                    bar,
+-                                    lbl,
+-                                    "error",
+-                                    &format!("已实时生效，但写入 monitors.lua 失败：{err}"),
+-                                );
+-                            }
+-                            Ok((_written, Some(bak))) => {
++                    match result {
++                        MonitorApplyResult::Stale => return,
++                        MonitorApplyResult::HyprFailed(ref rc) => {
++                            let err = summarize_cmd_err(rc, "hyprctl 应用显示器配置失败");
++                            set_status_bar(
++                                bar,
++                                lbl,
++                                "error",
++                                &format!("{out_name} 设置失败：{err}"),
++                            );
++                        }
++                        MonitorApplyResult::SaveFailed { ref err } => {
++                            set_status_bar(
++                                bar,
++                                lbl,
++                                "error",
++                                &format!("已实时生效，但写入 monitors.lua 失败：{err}"),
++                            );
++                        }
++                        MonitorApplyResult::Applied {
++                            backup: Some(ref bak),
++                        } => {
++                            if st.disp_gen.get() == ui_gen {
+                                 set_status_bar(
+                                     bar,
+                                     lbl,
+@@ -2096,19 +2103,31 @@
+                                         bak.display()
+                                     ),
+                                 );
++                            } else {
++                                should_refresh = false;
+                             }
+-                            Ok((_written, None)) => {
++                        }
++                        MonitorApplyResult::Applied { backup: None } => {
++                            if st.disp_gen.get() == ui_gen {
+                                 set_status_bar(
+                                     bar,
+                                     lbl,
+                                     "success",
+                                     &format!("已应用并保存 {out_name} 的显示器配置"),
+                                 );
++                            } else {
++                                should_refresh = false;
+                             }
+                         }
+                     }
++                } else if matches!(result, MonitorApplyResult::Applied { .. })
++                    && st.disp_gen.get() != ui_gen
++                {
++                    should_refresh = false;
++                }
++                if should_refresh {
++                    st.refresh_displays();
+                 }
+-                st.refresh_displays();
+             },
+         );
+     }
+@@ -2980,9 +2999,11 @@
+             }
+         }
+         if send_rate {
++            self.kb_rate_dirty.set(false);
+             push_shell_pref("keyRepeatRate", json!(rate));
+         }
+         if send_delay {
++            self.kb_delay_dirty.set(false);
+             push_shell_pref("keyRepeatDelay", json!(delay));
+         }
+         let arg = format!("hl.config({{input={{{}}}}})", lua_fields.join(","));
+@@ -3327,6 +3348,83 @@
+         box_
+     }
+ 
++    fn query_live_touchpad_options() -> (bool, bool, bool, f64) {
++        let s = read_settings();
++        let natural_scroll = hypr_opt_bool(
++            query_hypr_option("input:touchpad:natural_scroll").as_ref(),
++        )
++        .unwrap_or_else(|| json_bool(&s, "touchpadNaturalScroll", true));
++        let tap_to_click = hypr_opt_bool(
++            query_hypr_option("input:touchpad:tap-to-click").as_ref(),
++        )
++        .unwrap_or_else(|| json_bool(&s, "touchpadTapToClick", true));
++        let disable_while_typing = hypr_opt_bool(
++            query_hypr_option("input:touchpad:disable_while_typing").as_ref(),
++        )
++        .unwrap_or_else(|| json_bool(&s, "touchpadDisableWhileTyping", true));
++        let sensitivity = hypr_opt_f64(query_hypr_option("input:sensitivity").as_ref())
++            .unwrap_or_else(|| json_f64(&s, "pointerSensitivity", 0.0))
++            .clamp(-1.0, 1.0);
++        let sensitivity = (sensitivity * 100.0).round() / 100.0;
++        (natural_scroll, tap_to_click, disable_while_typing, sensitivity)
++    }
++
++    fn merge_live_touchpad_into_untouched(&self, nat: bool, tap: bool, dwt: bool, sens: f64) {
++        let sens = (sens.clamp(-1.0, 1.0) * 100.0).round() / 100.0;
++        let nat_dirty = self.tp_nat_dirty.get();
++        let tap_dirty = self.tp_tap_dirty.get();
++        let dwt_dirty = self.tp_dwt_dirty.get();
++        let sens_dirty = self.tp_sens_dirty.get();
++
++        let prev = self.syncing_controls.replace(true);
++        if !nat_dirty {
++            if let Some(sw) = self.tp_nat_scroll_sw.get() {
++                sw.set_active(nat);
++            }
++        }
++        if !tap_dirty {
++            if let Some(sw) = self.tp_tap_sw.get() {
++                sw.set_active(tap);
++            }
++        }
++        if !dwt_dirty {
++            if let Some(sw) = self.tp_dwt_sw.get() {
++                sw.set_active(dwt);
++            }
++        }
++        if !sens_dirty {
++            if let Some(sc) = self.tp_sens_scale.get() {
++                sc.set_value(sens);
++            }
++            if let Some(lbl) = self.tp_sens_lbl.get() {
++                lbl.set_text(&format!("{sens:+.2}"));
++            }
++        }
++        self.syncing_controls.set(prev);
++
++        if let Some(obj) = self.settings.borrow_mut().as_object_mut() {
++            if !nat_dirty {
++                obj.insert("touchpadNaturalScroll".to_string(), Value::Bool(nat));
++            }
++            if !tap_dirty {
++                obj.insert("touchpadTapToClick".to_string(), Value::Bool(tap));
++            }
++            if !dwt_dirty {
++                obj.insert("touchpadDisableWhileTyping".to_string(), Value::Bool(dwt));
++            }
++            if !sens_dirty {
++                obj.insert("pointerSensitivity".to_string(), json!(sens));
++            }
++        }
++    }
++
++    fn clear_touchpad_dirty(&self) {
++        self.tp_nat_dirty.set(false);
++        self.tp_tap_dirty.set(false);
++        self.tp_dwt_dirty.set(false);
++        self.tp_sens_dirty.set(false);
++    }
++
+     fn push_all_touchpad_prefs(
+         &self,
+         nat_scroll: bool,
+@@ -3335,19 +3433,22 @@
+         sens: f64,
+     ) {
+         let sens = (sens.clamp(-1.0, 1.0) * 100.0).round() / 100.0;
++        let sens = if sens == 0.0 { 0.0 } else { sens };
+         if let Some(obj) = self.settings.borrow_mut().as_object_mut() {
+             obj.insert("touchpadNaturalScroll".to_string(), Value::Bool(nat_scroll));
+             obj.insert("touchpadTapToClick".to_string(), Value::Bool(tap));
+             obj.insert("touchpadDisableWhileTyping".to_string(), Value::Bool(dwt));
+             obj.insert("pointerSensitivity".to_string(), json!(sens));
++            obj.insert("hasCustomTouchpad".to_string(), Value::Bool(true));
+         }
+-        push_shell_pref("touchpadNaturalScroll", Value::Bool(nat_scroll));
+-        push_shell_pref("touchpadTapToClick", Value::Bool(tap));
+-        push_shell_pref("touchpadDisableWhileTyping", Value::Bool(dwt));
+-        push_shell_pref("pointerSensitivity", json!(sens));
++        push_touchpad_prefs_batch(nat_scroll, tap, dwt, sens);
+     }
+ 
+-    fn current_touchpad_values(&self, override_key: Option<(&str, bool)>, override_sens: Option<f64>) -> (bool, bool, bool, f64) {
++    fn current_touchpad_values(
++        &self,
++        override_key: Option<(&str, bool)>,
++        override_sens: Option<f64>,
++    ) -> (bool, bool, bool, f64) {
+         let s = self.settings.borrow();
+         let mut nat = self
+             .tp_nat_scroll_sw
+@@ -3379,37 +3480,85 @@
+             }
+         }
+         let sens = (sens.clamp(-1.0, 1.0) * 100.0).round() / 100.0;
++        let sens = if sens == 0.0 { 0.0 } else { sens };
+         (nat, tap, dwt, sens)
+     }
+ 
+-    pub(crate) fn flush_pointer_sensitivity_apply(self: &Rc<Self>) {
++    pub(crate) fn flush_pointer_sensitivity_sync(self: &Rc<Self>) {
++        if !self.tp_initialized.get() {
++            let (live_nat, live_tap, live_dwt, live_sens) = Self::query_live_touchpad_options();
++            self.merge_live_touchpad_into_untouched(live_nat, live_tap, live_dwt, live_sens);
++            self.tp_initialized.set(true);
++        }
+         let (nat, tap, dwt, val) = self.current_touchpad_values(None, None);
++        self.clear_touchpad_dirty();
+         self.push_all_touchpad_prefs(nat, tap, dwt, val);
++        let arg = format!("hl.config({{input={{sensitivity={val:.2}}}}})");
++        let res = run_cmd_timeout(&["hyprctl", "eval", &arg], 2000, None);
++        if !res.success() {
++            eprintln!(
++                "clarity-settings: close flush pointer sensitivity failed: {}",
++                summarize_cmd_err(&res, "hyprctl eval failed")
++            );
++        }
++    }
++
++    fn flush_pointer_sensitivity_apply(self: &Rc<Self>) {
++        let seq = self.tp_gen.get().wrapping_add(1);
++        self.tp_gen.set(seq);
++        let initialized = self.tp_initialized.get();
++        let (_, _, _, val) = self.current_touchpad_values(None, None);
++        if initialized {
++            self.clear_touchpad_dirty();
++            let (nat, tap, dwt, sens) = self.current_touchpad_values(None, Some(val));
++            self.push_all_touchpad_prefs(nat, tap, dwt, sens);
++        }
+         let st = self.clone();
+         spawn_async(
+             move || {
++                let live = if initialized {
++                    None
++                } else {
++                    Some(Self::query_live_touchpad_options())
++                };
+                 let arg = format!("hl.config({{input={{sensitivity={val:.2}}}}})");
+-                run_cmd_timeout(&["hyprctl", "eval", &arg], 2500, None)
++                let res = run_cmd_timeout(&["hyprctl", "eval", &arg], 2500, None);
++                (live, res)
+             },
+-            move |res| {
+-                if let (Some(bar), Some(slbl)) =
+-                    (st.tp_status_bar.get(), st.tp_status_lbl.get())
+-                {
+-                    if res.success() {
+-                        set_status_bar(
+-                            bar,
+-                            slbl,
+-                            "success",
+-                            &format!("已将指针灵敏度调整为 {val:+.2}"),
+-                        );
+-                    } else {
+-                        let err = summarize_cmd_err(&res, "无法实时应用指针灵敏度");
+-                        set_status_bar(
+-                            bar,
+-                            slbl,
+-                            "error",
+-                            &format!("已保存偏好，但 Hyprland 实时应用失败：{err}"),
++            move |(live, res)| {
++                if let Some((live_nat, live_tap, live_dwt, live_sens)) = live {
++                    if !st.tp_initialized.get() {
++                        st.merge_live_touchpad_into_untouched(
++                            live_nat, live_tap, live_dwt, live_sens,
+                         );
++                        st.tp_initialized.set(true);
++                    }
++                    if st.tp_gen.get() == seq {
++                        let (nat, tap, dwt, sens) = st.current_touchpad_values(None, None);
++                        st.clear_touchpad_dirty();
++                        st.push_all_touchpad_prefs(nat, tap, dwt, sens);
++                    }
++                }
++                if st.tp_gen.get() == seq || !res.success() {
++                    if let (Some(bar), Some(slbl)) =
++                        (st.tp_status_bar.get(), st.tp_status_lbl.get())
++                    {
++                        if res.success() {
++                            set_status_bar(
++                                bar,
++                                slbl,
++                                "success",
++                                &format!("已将指针灵敏度调整为 {val:+.2}"),
++                            );
++                        } else {
++                            let err = summarize_cmd_err(&res, "无法实时应用指针灵敏度");
++                            set_status_bar(
++                                bar,
++                                slbl,
++                                "error",
++                                &format!("已保存偏好，但 Hyprland 实时应用失败：{err}"),
++                            );
++                        }
+                     }
+                 }
+             },
+@@ -3417,6 +3566,7 @@
+     }
+ 
+     fn schedule_pointer_sensitivity_apply(self: &Rc<Self>, val: f64) {
++        self.tp_sens_dirty.set(true);
+         self.tp_gen.set(self.tp_gen.get().wrapping_add(1));
+         if let Some(obj) = self.settings.borrow_mut().as_object_mut() {
+             obj.insert("pointerSensitivity".to_string(), json!(val));
+@@ -3439,30 +3589,67 @@
+         state: bool,
+         msg: &str,
+     ) {
+-        self.tp_gen.set(self.tp_gen.get().wrapping_add(1));
+-        let (nat, tap, dwt, sens) = self.current_touchpad_values(Some((pref_key, state)), None);
+-        self.push_all_touchpad_prefs(nat, tap, dwt, sens);
++        match pref_key {
++            "touchpadNaturalScroll" => self.tp_nat_dirty.set(true),
++            "touchpadTapToClick" => self.tp_tap_dirty.set(true),
++            "touchpadDisableWhileTyping" => self.tp_dwt_dirty.set(true),
++            _ => {}
++        }
++        let seq = self.tp_gen.get().wrapping_add(1);
++        self.tp_gen.set(seq);
++        let initialized = self.tp_initialized.get();
++        if let Some(obj) = self.settings.borrow_mut().as_object_mut() {
++            obj.insert(pref_key.to_string(), Value::Bool(state));
++        }
++        if initialized {
++            let (nat, tap, dwt, sens) = self.current_touchpad_values(Some((pref_key, state)), None);
++            self.clear_touchpad_dirty();
++            self.push_all_touchpad_prefs(nat, tap, dwt, sens);
++        }
+         let field = lua_field.to_string();
+         let val_s = if state { "true" } else { "false" };
+         let msg_ok = msg.to_string();
+         let st = self.clone();
+         spawn_async(
+             move || {
++                let live = if initialized {
++                    None
++                } else {
++                    Some(Self::query_live_touchpad_options())
++                };
+                 let arg = format!("hl.config({{input={{touchpad={{{field}={val_s}}}}}}})");
+-                run_cmd_timeout(&["hyprctl", "eval", &arg], 2500, None)
++                let res = run_cmd_timeout(&["hyprctl", "eval", &arg], 2500, None);
++                (live, res)
+             },
+-            move |res| {
+-                if let (Some(bar), Some(lbl)) = (st.tp_status_bar.get(), st.tp_status_lbl.get()) {
+-                    if res.success() {
+-                        set_status_bar(bar, lbl, "success", &msg_ok);
+-                    } else {
+-                        let err = summarize_cmd_err(&res, "无法实时应用触摸板设置");
+-                        set_status_bar(
+-                            bar,
+-                            lbl,
+-                            "error",
+-                            &format!("已保存偏好，但 Hyprland 实时应用失败：{err}"),
++            move |(live, res)| {
++                if let Some((live_nat, live_tap, live_dwt, live_sens)) = live {
++                    if !st.tp_initialized.get() {
++                        st.merge_live_touchpad_into_untouched(
++                            live_nat, live_tap, live_dwt, live_sens,
+                         );
++                        st.tp_initialized.set(true);
++                    }
++                    if st.tp_gen.get() == seq {
++                        let (nat, tap, dwt, sens) = st.current_touchpad_values(None, None);
++                        st.clear_touchpad_dirty();
++                        st.push_all_touchpad_prefs(nat, tap, dwt, sens);
++                    }
++                }
++                if st.tp_gen.get() == seq || !res.success() {
++                    if let (Some(bar), Some(lbl)) =
++                        (st.tp_status_bar.get(), st.tp_status_lbl.get())
++                    {
++                        if res.success() {
++                            set_status_bar(bar, lbl, "success", &msg_ok);
++                        } else {
++                            let err = summarize_cmd_err(&res, "无法实时应用触摸板设置");
++                            set_status_bar(
++                                bar,
++                                lbl,
++                                "error",
++                                &format!("已保存偏好，但 Hyprland 实时应用失败：{err}"),
++                            );
++                        }
+                     }
+                 }
+             },
+@@ -3481,22 +3668,8 @@
+                         enabled = false;
+                     }
+                 }
+-                let s = read_settings();
+-                let natural_scroll = hypr_opt_bool(
+-                    query_hypr_option("input:touchpad:natural_scroll").as_ref(),
+-                )
+-                .unwrap_or_else(|| json_bool(&s, "touchpadNaturalScroll", true));
+-                let tap_to_click = hypr_opt_bool(
+-                    query_hypr_option("input:touchpad:tap-to-click").as_ref(),
+-                )
+-                .unwrap_or_else(|| json_bool(&s, "touchpadTapToClick", true));
+-                let disable_while_typing = hypr_opt_bool(
+-                    query_hypr_option("input:touchpad:disable_while_typing").as_ref(),
+-                )
+-                .unwrap_or_else(|| json_bool(&s, "touchpadDisableWhileTyping", true));
+-                let sensitivity = hypr_opt_f64(query_hypr_option("input:sensitivity").as_ref())
+-                    .unwrap_or_else(|| json_f64(&s, "pointerSensitivity", 0.0))
+-                    .clamp(-1.0, 1.0);
++                let (natural_scroll, tap_to_click, disable_while_typing, sensitivity) =
++                    Self::query_live_touchpad_options();
+                 TouchpadRefresh {
+                     enabled,
+                     natural_scroll,
+@@ -3513,22 +3686,14 @@
+                 if let Some(sw) = st.tp_sw.get() {
+                     sw.set_active(tr.enabled);
+                 }
+-                if let Some(sw) = st.tp_nat_scroll_sw.get() {
+-                    sw.set_active(tr.natural_scroll);
+-                }
+-                if let Some(sw) = st.tp_tap_sw.get() {
+-                    sw.set_active(tr.tap_to_click);
+-                }
+-                if let Some(sw) = st.tp_dwt_sw.get() {
+-                    sw.set_active(tr.disable_while_typing);
+-                }
+-                if let Some(sc) = st.tp_sens_scale.get() {
+-                    sc.set_value(tr.sensitivity);
+-                }
+-                if let Some(lbl) = st.tp_sens_lbl.get() {
+-                    lbl.set_text(&format!("{:+.2}", tr.sensitivity));
+-                }
+                 st.syncing_controls.set(prev);
++                st.merge_live_touchpad_into_untouched(
++                    tr.natural_scroll,
++                    tr.tap_to_click,
++                    tr.disable_while_typing,
++                    tr.sensitivity,
++                );
++                st.tp_initialized.set(true);
+             },
+         );
+     }
+@@ -3853,7 +4018,7 @@
+         }
+     }
+ 
+-    fn sync_font_dropdown_value(
++    pub(crate) fn sync_font_dropdown_value(
+         dd: &gtk::DropDown,
+         list_cell: &std::cell::RefCell<Vec<String>>,
+         target: &str,
+@@ -4205,8 +4370,14 @@
+                 if let Some(sw) = st.ntp_sw.get() {
+                     sw.set_active(lr.ntp_enabled);
+                 }
++                let use24h = st
++                    .settings
++                    .borrow()
++                    .get("use24h")
++                    .and_then(Value::as_bool)
++                    .unwrap_or(lr.use24h);
+                 if let Some(sw) = st.use24h_sw.get() {
+-                    sw.set_active(lr.use24h);
++                    sw.set_active(use24h);
+                 }
+                 st.syncing_controls.set(prev);
+             },
+--- a/apps/clarity-settings/src/prefs.rs (round-2)
++++ b/apps/clarity-settings/src/prefs.rs (round-3)
+@@ -3,11 +3,11 @@
+ use std::collections::{HashMap, VecDeque};
+ use std::path::{Path, PathBuf};
+ use std::sync::atomic::{AtomicU64, Ordering};
+-use std::sync::{Condvar, Mutex, OnceLock};
++use std::sync::{Condvar, Mutex, Once, OnceLock};
+ use std::time::{Duration, Instant};
+ 
+ use clarity_common::env::{self, write_text_atomic};
+-use clarity_common::proc_util::{run_cmd_timeout, run_python_helper_json, which};
++use clarity_common::proc_util::{run_cmd_timeout, run_python_helper_json, which, CmdResult};
+ use serde_json::{json, Value};
+ 
+ pub const CLARITY_MANAGED_MARKER: &str = "clarity-settings-managed";
+@@ -189,6 +189,7 @@
+ /// one-time backup at `<path>.bak.pre-clarity` (without overwriting an existing
+ /// backup). Returns `Ok(Some(bak_path))` only when a new backup was created.
+ fn backup_unmanaged_file(path: &Path) -> std::io::Result<Option<PathBuf>> {
++    use std::io::Write;
+     let text = match std::fs::read_to_string(path) {
+         Ok(t) => t,
+         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+@@ -198,10 +199,22 @@
+         return Ok(None);
+     }
+     let bak = backup_path_for(path);
+-    if bak.exists() {
+-        return Ok(None);
++    let mut file = match std::fs::OpenOptions::new()
++        .write(true)
++        .create_new(true)
++        .open(&bak)
++    {
++        Ok(f) => f,
++        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => return Ok(None),
++        Err(err) => return Err(err),
++    };
++    if let Err(err) = file
++        .write_all(text.as_bytes())
++        .and_then(|()| file.sync_all())
++    {
++        let _ = std::fs::remove_file(&bak);
++        return Err(err);
+     }
+-    std::fs::copy(path, &bak)?;
+     Ok(Some(bak))
+ }
+ 
+@@ -587,17 +600,45 @@
+ 
+ struct MonitorsDropinState {
+     output_gen: HashMap<String, u64>,
++    min_reset_gen: u64,
++}
++
++impl MonitorsDropinState {
++    fn new() -> Self {
++        Self {
++            output_gen: HashMap::new(),
++            min_reset_gen: 0,
++        }
++    }
++
++    fn fence_reset(&mut self, reset_gen: u64) {
++        self.min_reset_gen = self.min_reset_gen.max(reset_gen);
++        for v in self.output_gen.values_mut() {
++            *v = (*v).max(reset_gen);
++        }
++    }
++
++    fn floor_for(&self, output: &str) -> u64 {
++        self.output_gen
++            .get(output)
++            .copied()
++            .unwrap_or(0)
++            .max(self.min_reset_gen)
++    }
++}
++
++pub enum MonitorApplyResult {
++    Applied { backup: Option<PathBuf> },
++    Stale,
++    HyprFailed(CmdResult),
++    SaveFailed { err: String },
+ }
+ 
+ static MONITORS_DROPIN_STATE: OnceLock<Mutex<MonitorsDropinState>> = OnceLock::new();
+ static MONITORS_WRITE_GEN: AtomicU64 = AtomicU64::new(1);
+ 
+ fn monitors_dropin_state() -> &'static Mutex<MonitorsDropinState> {
+-    MONITORS_DROPIN_STATE.get_or_init(|| {
+-        Mutex::new(MonitorsDropinState {
+-            output_gen: HashMap::new(),
+-        })
+-    })
++    MONITORS_DROPIN_STATE.get_or_init(|| Mutex::new(MonitorsDropinState::new()))
+ }
+ 
+ pub fn next_monitors_write_gen() -> u64 {
+@@ -615,17 +656,14 @@
+     Ok(backup)
+ }
+ 
+-pub fn write_monitor_dropin_merged_at(
++fn write_monitor_dropin_merged_locked(
++    state: &mut MonitorsDropinState,
+     path: &Path,
+     changed: &MonitorDropinEntry,
+     connected_snapshot: &[MonitorDropinEntry],
+     seq: u64,
+ ) -> std::io::Result<(bool, Option<PathBuf>)> {
+-    let mut state = monitors_dropin_state()
+-        .lock()
+-        .unwrap_or_else(|e| e.into_inner());
+-    let prev_gen = state.output_gen.get(&changed.output).copied().unwrap_or(0);
+-    if seq < prev_gen {
++    if seq < state.floor_for(&changed.output) {
+         return Ok((false, None));
+     }
+     let existing_text = match std::fs::read_to_string(path) {
+@@ -656,12 +694,52 @@
+     Ok((true, backup))
+ }
+ 
+-pub fn write_monitor_dropin_merged(
++#[cfg(test)]
++pub fn write_monitor_dropin_merged_at(
++    path: &Path,
+     changed: &MonitorDropinEntry,
+     connected_snapshot: &[MonitorDropinEntry],
+     seq: u64,
+ ) -> std::io::Result<(bool, Option<PathBuf>)> {
+-    write_monitor_dropin_merged_at(&monitors_dropin_file(), changed, connected_snapshot, seq)
++    let mut state = monitors_dropin_state()
++        .lock()
++        .unwrap_or_else(|e| e.into_inner());
++    write_monitor_dropin_merged_locked(&mut state, path, changed, connected_snapshot, seq)
++}
++
++/// Serialize the generation fence check, live `hyprctl eval`, and atomic
++/// `monitors.lua` merge under `MONITORS_DROPIN_STATE` so overlapping edits or
++/// resets cannot apply out of order or persist rejected configurations.
++pub fn apply_and_persist_monitor_dropin(
++    entry: &MonitorDropinEntry,
++    connected_snapshot: &[MonitorDropinEntry],
++    seq: u64,
++    hypr_timeout_ms: u64,
++) -> MonitorApplyResult {
++    let mut state = monitors_dropin_state()
++        .lock()
++        .unwrap_or_else(|e| e.into_inner());
++    if seq < state.floor_for(&entry.output) {
++        return MonitorApplyResult::Stale;
++    }
++    let lua_call = format_monitor_lua_call(entry);
++    let rc = run_cmd_timeout(&["hyprctl", "eval", &lua_call], hypr_timeout_ms, None);
++    if !rc.success() {
++        return MonitorApplyResult::HyprFailed(rc);
++    }
++    match write_monitor_dropin_merged_locked(
++        &mut state,
++        &monitors_dropin_file(),
++        entry,
++        connected_snapshot,
++        seq,
++    ) {
++        Ok((true, backup)) => MonitorApplyResult::Applied { backup },
++        Ok((false, _)) => MonitorApplyResult::Stale,
++        Err(err) => MonitorApplyResult::SaveFailed {
++            err: err.to_string(),
++        },
++    }
+ }
+ 
+ pub fn remove_monitors_dropin_at(path: &Path) -> std::io::Result<()> {
+@@ -675,9 +753,7 @@
+     let res = remove_monitors_dropin_at(&monitors_dropin_file());
+     if res.is_ok() {
+         let reset_gen = next_monitors_write_gen();
+-        for v in state.output_gen.values_mut() {
+-            *v = (*v).max(reset_gen);
+-        }
++        state.fence_reset(reset_gen);
+     }
+     res
+ }
+@@ -876,6 +952,66 @@
+     Ok(changed)
+ }
+ 
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum ThunarMaskAction {
++    Mask,
++    Unmask,
++    Noop,
++}
++
++pub fn classify_thunar_mask_action(desktop_id: &str) -> ThunarMaskAction {
++    let id = desktop_id.trim();
++    if id.eq_ignore_ascii_case("io.clarity.Files.desktop") {
++        ThunarMaskAction::Mask
++    } else if id.eq_ignore_ascii_case("thunar.desktop")
++        || id.eq_ignore_ascii_case("org.xfce.Thunar.desktop")
++    {
++        ThunarMaskAction::Unmask
++    } else {
++        ThunarMaskAction::Noop
++    }
++}
++
++fn format_cmd_failure(res: &CmdResult) -> String {
++    if res.timed_out {
++        return "timed out".to_string();
++    }
++    let stderr = res.stderr.trim();
++    if !stderr.is_empty() {
++        return stderr.lines().next().unwrap_or(stderr).to_string();
++    }
++    let stdout = res.stdout.trim();
++    if !stdout.is_empty() {
++        return stdout.lines().next().unwrap_or(stdout).to_string();
++    }
++    format!("exit code {}", res.code)
++}
++
++fn unit_files_contains_thunar(stdout: &str) -> bool {
++    stdout.lines().any(|line| {
++        line.split_whitespace()
++            .next()
++            .is_some_and(|unit| unit == "thunar.service")
++    })
++}
++
++fn is_thunar_service_masked() -> bool {
++    let enabled = run_cmd_timeout(
++        &["systemctl", "--user", "is-enabled", "thunar.service"],
++        3000,
++        None,
++    );
++    let state = enabled.stdout.trim();
++    if state == "masked" || state == "masked-runtime" {
++        return true;
++    }
++    let link = env::config_dir()
++        .join("systemd")
++        .join("user")
++        .join("thunar.service");
++    std::fs::read_link(link).is_ok_and(|target| target == Path::new("/dev/null"))
++}
++
+ pub fn sync_file_manager_dbus_service(desktop_id: &str) -> std::io::Result<()> {
+     let dbus_svc = env::data_dir()
+         .join("dbus-1")
+@@ -884,15 +1020,65 @@
+     let xfce_helpers = env::config_dir().join("xfce4").join("helpers.rc");
+     let clarity_files_bin = local_bin("clarity-files");
+     let create_xfce = which("exo-open").is_some();
+-    let changed = sync_file_manager_dbus_service_at(
++    let mut changed = sync_file_manager_dbus_service_at(
+         desktop_id,
+         &dbus_svc,
+         &xfce_helpers,
+         &clarity_files_bin,
+         create_xfce,
+     )?;
++    let mask_action = classify_thunar_mask_action(desktop_id);
++    if mask_action != ThunarMaskAction::Noop && which("systemctl").is_some() {
++        let user_bus_ok =
++            run_cmd_timeout(&["systemctl", "--user", "list-units"], 3000, None).success();
++        if user_bus_ok {
++            match mask_action {
++                ThunarMaskAction::Mask => {
++                    let list = run_cmd_timeout(
++                        &["systemctl", "--user", "list-unit-files", "thunar.service"],
++                        3000,
++                        None,
++                    );
++                    if list.success() && unit_files_contains_thunar(&list.stdout) {
++                        let was_masked = is_thunar_service_masked();
++                        let res = run_cmd_timeout(
++                            &["systemctl", "--user", "mask", "--now", "thunar.service"],
++                            5000,
++                            None,
++                        );
++                        if !res.success() {
++                            return Err(std::io::Error::other(format!(
++                                "mask thunar.service 失败：{}",
++                                format_cmd_failure(&res)
++                            )));
++                        }
++                        if !was_masked {
++                            changed = true;
++                        }
++                    }
++                }
++                ThunarMaskAction::Unmask => {
++                    if is_thunar_service_masked() {
++                        let res = run_cmd_timeout(
++                            &["systemctl", "--user", "unmask", "thunar.service"],
++                            5000,
++                            None,
++                        );
++                        if !res.success() {
++                            return Err(std::io::Error::other(format!(
++                                "unmask thunar.service 失败：{}",
++                                format_cmd_failure(&res)
++                            )));
++                        }
++                        changed = true;
++                    }
++                }
++                ThunarMaskAction::Noop => {}
++            }
++        }
++    }
+     if changed && which("busctl").is_some() {
+-        let _ = run_cmd_timeout(
++        let res = run_cmd_timeout(
+             &[
+                 "busctl",
+                 "--user",
+@@ -905,6 +1091,12 @@
+             3000,
+             None,
+         );
++        if !res.success() {
++            eprintln!(
++                "clarity-settings: busctl ReloadConfig failed: {}",
++                format_cmd_failure(&res)
++            );
++        }
+     }
+     Ok(())
+ }
+@@ -1017,7 +1209,10 @@
+     }
+ }
+ 
+-fn write_setting_disk_at(path: &Path, key: &str, value: &Value) {
++fn write_settings_disk_batch_at(path: &Path, entries: &[(&str, Value)]) {
++    if entries.is_empty() {
++        return;
++    }
+     let _guard = SETTINGS_DISK_LOCK
+         .lock()
+         .unwrap_or_else(|e| e.into_inner());
+@@ -1044,7 +1239,9 @@
+     let Some(obj) = data.as_object_mut() else {
+         return;
+     };
+-    obj.insert(key.to_string(), value.clone());
++    for (k, v) in entries {
++        obj.insert((*k).to_string(), v.clone());
++    }
+     let content = match serde_json::to_string_pretty(&data) {
+         Ok(text) => format!("{text}\n"),
+         Err(_) => return,
+@@ -1052,8 +1249,17 @@
+     let _ = write_text_atomic(path, &content);
+ }
+ 
++#[cfg(test)]
++fn write_setting_disk_at(path: &Path, key: &str, value: &Value) {
++    write_settings_disk_batch_at(path, &[(key, value.clone())]);
++}
++
++pub fn write_settings_disk_batch(entries: &[(&str, Value)]) {
++    write_settings_disk_batch_at(&settings_file(), entries);
++}
++
+ pub fn write_setting_disk(key: &str, value: &Value) {
+-    write_setting_disk_at(&settings_file(), key, value);
++    write_settings_disk_batch(&[(key, value.clone())]);
+ }
+ 
+ fn pref_raw(value: &Value) -> String {
+@@ -1093,8 +1299,54 @@
+     }
+ }
+ 
++const TOUCHPAD_BATCH_KEYS: &[&str] = &[
++    "touchpadNaturalScroll",
++    "touchpadTapToClick",
++    "touchpadDisableWhileTyping",
++    "pointerSensitivity",
++    "hasCustomTouchpad",
++];
++
++fn normalize_sensitivity(sens: f64) -> f64 {
++    let clamped = if sens.is_finite() {
++        sens.clamp(-1.0, 1.0)
++    } else {
++        0.0
++    };
++    let rounded = (clamped * 100.0).round() / 100.0;
++    if rounded == 0.0 {
++        0.0
++    } else {
++        rounded
++    }
++}
++
++#[derive(Debug, Clone, PartialEq)]
++enum PrefQueueItem {
++    Single(String, Value),
++    TouchpadBatch {
++        nat: bool,
++        tap: bool,
++        dwt: bool,
++        sens: f64,
++    },
++}
++
++impl PrefQueueItem {
++    fn for_each_key(&self, mut f: impl FnMut(&str)) {
++        match self {
++            PrefQueueItem::Single(key, _) => f(key),
++            PrefQueueItem::TouchpadBatch { .. } => {
++                for key in TOUCHPAD_BATCH_KEYS {
++                    f(key);
++                }
++            }
++        }
++    }
++}
++
+ struct PrefQueueState {
+-    queue: VecDeque<(String, Value)>,
++    queue: VecDeque<PrefQueueItem>,
+     pending_counts: HashMap<String, usize>,
+     last_completed_at: HashMap<String, Instant>,
+ }
+@@ -1105,34 +1357,65 @@
+ }
+ 
+ static PREF_QUEUE: OnceLock<PrefQueue> = OnceLock::new();
++static PREF_WORKER_ONCE: Once = Once::new();
+ 
+ fn pref_queue() -> &'static PrefQueue {
+-    PREF_QUEUE.get_or_init(|| {
+-        let pq = PrefQueue {
+-            state: Mutex::new(PrefQueueState {
+-                queue: VecDeque::new(),
+-                pending_counts: HashMap::new(),
+-                last_completed_at: HashMap::new(),
+-            }),
+-            cv: Condvar::new(),
+-        };
++    let pq = PREF_QUEUE.get_or_init(|| PrefQueue {
++        state: Mutex::new(PrefQueueState {
++            queue: VecDeque::new(),
++            pending_counts: HashMap::new(),
++            last_completed_at: HashMap::new(),
++        }),
++        cv: Condvar::new(),
++    });
++    PREF_WORKER_ONCE.call_once(|| {
+         std::thread::Builder::new()
+             .name("clarity-pref-ipc".to_string())
+             .spawn(pref_worker_loop)
+             .expect("spawn pref IPC worker");
+-        pq
+-    })
++    });
++    pq
+ }
+ 
+-fn enqueue_pref_item(state: &mut PrefQueueState, key: String, value: Value) {
+-    if let Some((back_key, back_val)) = state.queue.back_mut() {
+-        if *back_key == key {
+-            *back_val = value;
+-            return;
++fn enqueue_pref_queue_item(state: &mut PrefQueueState, item: PrefQueueItem) {
++    if let Some(back) = state.queue.back_mut() {
++        match (back, &item) {
++            (PrefQueueItem::Single(bk, bv), PrefQueueItem::Single(ik, iv)) if bk == ik => {
++                *bv = iv.clone();
++                return;
++            }
++            (
++                PrefQueueItem::TouchpadBatch {
++                    nat: bn,
++                    tap: bt,
++                    dwt: bd,
++                    sens: bs,
++                },
++                PrefQueueItem::TouchpadBatch {
++                    nat,
++                    tap,
++                    dwt,
++                    sens,
++                },
++            ) => {
++                *bn = *nat;
++                *bt = *tap;
++                *bd = *dwt;
++                *bs = *sens;
++                return;
++            }
++            _ => {}
+         }
+     }
+-    *state.pending_counts.entry(key.clone()).or_insert(0) += 1;
+-    state.queue.push_back((key, value));
++    item.for_each_key(|k| {
++        *state.pending_counts.entry(k.to_string()).or_insert(0) += 1;
++    });
++    state.queue.push_back(item);
++}
++
++#[cfg(test)]
++fn enqueue_pref_item(state: &mut PrefQueueState, key: String, value: Value) {
++    enqueue_pref_queue_item(state, PrefQueueItem::Single(key, value));
+ }
+ 
+ fn apply_pref_item(key: &str, value: &Value) {
+@@ -1165,27 +1448,82 @@
+     }
+ }
+ 
++fn apply_touchpad_batch_item(nat: bool, tap: bool, dwt: bool, sens: f64) {
++    let sens = normalize_sensitivity(sens);
++    let payload = json!({
++        "touchpadNaturalScroll": nat,
++        "touchpadTapToClick": tap,
++        "touchpadDisableWhileTyping": dwt,
++        "pointerSensitivity": sens,
++    })
++    .to_string();
++    let outcome = if let Some(qs_path) = which("qs") {
++        let qs = qs_path.to_string_lossy().into_owned();
++        let argv = vec![
++            qs,
++            "-c".to_string(),
++            "clarity-shell".to_string(),
++            "ipc".to_string(),
++            "call".to_string(),
++            "settings".to_string(),
++            "applyTouchpad".to_string(),
++            payload.clone(),
++        ];
++        let result = run_cmd_timeout(&argv, 3000, None);
++        let outcome = classify_ipc_pref_result(result.success(), &result.stdout);
++        if outcome == IpcPrefOutcome::Rejected {
++            let out = result.stdout.trim().trim_matches('"');
++            eprintln!("clarity-settings: IPC rejected applyTouchpad {payload}: {out}");
++        }
++        outcome
++    } else {
++        IpcPrefOutcome::TransportError
++    };
++    if outcome == IpcPrefOutcome::TransportError {
++        write_settings_disk_batch(&[
++            ("touchpadNaturalScroll", Value::Bool(nat)),
++            ("touchpadTapToClick", Value::Bool(tap)),
++            ("touchpadDisableWhileTyping", Value::Bool(dwt)),
++            ("pointerSensitivity", json!(sens)),
++            ("hasCustomTouchpad", Value::Bool(true)),
++        ]);
++    }
++}
++
+ fn pref_worker_loop() {
+     let pq = pref_queue();
+     loop {
+-        let (key, value) = {
++        let item = {
+             let mut state = pq.state.lock().unwrap_or_else(|e| e.into_inner());
+             while state.queue.is_empty() {
+                 state = pq.cv.wait(state).unwrap_or_else(|e| e.into_inner());
+             }
+             state.queue.pop_front().expect("non-empty queue")
+         };
+-        apply_pref_item(&key, &value);
++        match item {
++            PrefQueueItem::Single(ref key, ref value) => apply_pref_item(key, value),
++            PrefQueueItem::TouchpadBatch {
++                nat,
++                tap,
++                dwt,
++                sens,
++            } => {
++                apply_touchpad_batch_item(nat, tap, dwt, sens);
++            }
++        }
+         {
+             let mut state = pq.state.lock().unwrap_or_else(|e| e.into_inner());
+-            if let Some(cnt) = state.pending_counts.get_mut(&key) {
+-                if *cnt <= 1 {
+-                    state.pending_counts.remove(&key);
+-                } else {
+-                    *cnt -= 1;
++            let now = Instant::now();
++            item.for_each_key(|k| {
++                if let Some(cnt) = state.pending_counts.get_mut(k) {
++                    if *cnt <= 1 {
++                        state.pending_counts.remove(k);
++                    } else {
++                        *cnt -= 1;
++                    }
+                 }
+-            }
+-            state.last_completed_at.insert(key, Instant::now());
++                state.last_completed_at.insert(k.to_string(), now);
++            });
+             pq.cv.notify_all();
+         }
+     }
+@@ -1232,7 +1570,26 @@
+ pub fn push_shell_pref(key: &str, value: Value) {
+     let pq = pref_queue();
+     let mut state = pq.state.lock().unwrap_or_else(|e| e.into_inner());
+-    enqueue_pref_item(&mut state, key.to_string(), value);
++    enqueue_pref_queue_item(&mut state, PrefQueueItem::Single(key.to_string(), value));
++    pq.cv.notify_one();
++}
++
++/// Atomically push all 4 touchpad/pointer settings in a single IPC call
++/// (`settings.applyTouchpad`) so Quickshell's apply timer cannot observe a
++/// partial batch. Falls back to a single locked multi-key disk write (including
++/// `hasCustomTouchpad: true`) only on IPC transport error.
++pub fn push_touchpad_prefs_batch(nat: bool, tap: bool, dwt: bool, sens: f64) {
++    let pq = pref_queue();
++    let mut state = pq.state.lock().unwrap_or_else(|e| e.into_inner());
++    enqueue_pref_queue_item(
++        &mut state,
++        PrefQueueItem::TouchpadBatch {
++            nat,
++            tap,
++            dwt,
++            sens: normalize_sensitivity(sens),
++        },
++    );
+     pq.cv.notify_one();
+ }
+ 
+@@ -1638,14 +1995,181 @@
+         enqueue_pref_item(&mut st, "toastCount".to_string(), json!(5));
+         enqueue_pref_item(&mut st, "dockIconSize".to_string(), json!(40));
+         assert_eq!(st.queue.len(), 3);
+-        assert_eq!(st.queue[0], ("dockIconSize".to_string(), json!(32)));
+-        assert_eq!(st.queue[1], ("toastCount".to_string(), json!(5)));
+-        assert_eq!(st.queue[2], ("dockIconSize".to_string(), json!(40)));
++        assert_eq!(
++            st.queue[0],
++            PrefQueueItem::Single("dockIconSize".to_string(), json!(32))
++        );
++        assert_eq!(
++            st.queue[1],
++            PrefQueueItem::Single("toastCount".to_string(), json!(5))
++        );
++        assert_eq!(
++            st.queue[2],
++            PrefQueueItem::Single("dockIconSize".to_string(), json!(40))
++        );
+         assert_eq!(st.pending_counts.get("dockIconSize"), Some(&2));
+         assert_eq!(st.pending_counts.get("toastCount"), Some(&1));
+     }
+ 
+     #[test]
++    fn touchpad_batch_coalesces_and_disk_batch_writes_all_keys_atomically() {
++        let mut st = PrefQueueState {
++            queue: VecDeque::new(),
++            pending_counts: HashMap::new(),
++            last_completed_at: HashMap::new(),
++        };
++        enqueue_pref_queue_item(
++            &mut st,
++            PrefQueueItem::TouchpadBatch {
++                nat: true,
++                tap: false,
++                dwt: true,
++                sens: 0.25,
++            },
++        );
++        enqueue_pref_queue_item(
++            &mut st,
++            PrefQueueItem::TouchpadBatch {
++                nat: false,
++                tap: true,
++                dwt: false,
++                sens: -0.5,
++            },
++        );
++        assert_eq!(st.queue.len(), 1);
++        assert_eq!(
++            st.queue[0],
++            PrefQueueItem::TouchpadBatch {
++                nat: false,
++                tap: true,
++                dwt: false,
++                sens: -0.5,
++            }
++        );
++        for k in TOUCHPAD_BATCH_KEYS {
++            assert_eq!(st.pending_counts.get(*k), Some(&1));
++        }
++
++        let dir = temp_dir("disk-batch");
++        let path = dir.join("settings.json");
++        write_settings_disk_batch_at(
++            &path,
++            &[
++                ("touchpadNaturalScroll", Value::Bool(false)),
++                ("touchpadTapToClick", Value::Bool(true)),
++                ("touchpadDisableWhileTyping", Value::Bool(false)),
++                ("pointerSensitivity", json!(-0.5)),
++                ("hasCustomTouchpad", Value::Bool(true)),
++            ],
++        );
++        let data = read_settings_at(&path);
++        assert_eq!(data["touchpadNaturalScroll"], json!(false));
++        assert_eq!(data["touchpadTapToClick"], json!(true));
++        assert_eq!(data["touchpadDisableWhileTyping"], json!(false));
++        assert_eq!(data["pointerSensitivity"], json!(-0.5));
++        assert_eq!(data["hasCustomTouchpad"], json!(true));
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++
++    #[test]
++    fn min_reset_gen_fences_unseen_output_after_reset() {
++        let dir = temp_dir("reset-floor");
++        let path = dir.join("monitors.lua");
++        let mut state = MonitorsDropinState::new();
++        // Simulate Reset completing with generation 10 before any edit for HDMI-A-1.
++        state.fence_reset(10);
++        let unseen = MonitorDropinEntry {
++            output: "HDMI-A-1".to_string(),
++            mode: "1920x1080@60.00".to_string(),
++            position: "auto".to_string(),
++            scale: 1.0,
++            transform: 0,
++            vrr: None,
++        };
++        let (written, bak) = write_monitor_dropin_merged_locked(
++            &mut state,
++            &path,
++            &unseen,
++            std::slice::from_ref(&unseen),
++            1,
++        )
++        .expect("fence check succeeds");
++        assert!(!written);
++        assert!(bak.is_none());
++        assert!(!path.exists(), "stale unseen output must not recreate monitors.lua");
++
++        // A newer edit at gen >= 10 is allowed.
++        let (written2, _) = write_monitor_dropin_merged_locked(
++            &mut state,
++            &path,
++            &unseen,
++            std::slice::from_ref(&unseen),
++            10,
++        )
++        .expect("new write succeeds");
++        assert!(written2);
++        assert!(path.exists());
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++
++    #[cfg(unix)]
++    #[test]
++    fn backup_unmanaged_file_refuses_symlink_target() {
++        use std::os::unix::fs::symlink;
++        let dir = temp_dir("backup-symlink");
++        let target = dir.join("monitors.lua");
++        let victim = dir.join("victim.txt");
++        let bak = backup_path_for(&target);
++        std::fs::write(&target, "-- unmanaged user config\n").expect("write target");
++        std::fs::write(&victim, "DO NOT OVERWRITE").expect("write victim");
++        symlink(&victim, &bak).expect("create symlink at backup path");
++
++        let res = backup_unmanaged_file(&target).expect("backup returns Ok(None)");
++        assert!(res.is_none());
++        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "DO NOT OVERWRITE");
++
++        // Also test dangling symlink target.
++        let missing = dir.join("never_created.txt");
++        let _ = std::fs::remove_file(&bak);
++        symlink(&missing, &bak).expect("create dangling symlink at backup path");
++        let res2 = backup_unmanaged_file(&target).expect("backup returns Ok(None)");
++        assert!(res2.is_none());
++        assert!(!missing.exists(), "must not follow dangling symlink");
++
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++
++    #[test]
++    fn classify_thunar_mask_action_covers_all_manager_classes() {
++        assert_eq!(
++            classify_thunar_mask_action("io.clarity.Files.desktop"),
++            ThunarMaskAction::Mask
++        );
++        assert_eq!(
++            classify_thunar_mask_action("IO.CLARITY.FILES.DESKTOP"),
++            ThunarMaskAction::Mask
++        );
++        assert_eq!(
++            classify_thunar_mask_action("thunar.desktop"),
++            ThunarMaskAction::Unmask
++        );
++        assert_eq!(
++            classify_thunar_mask_action("org.xfce.Thunar.desktop"),
++            ThunarMaskAction::Unmask
++        );
++        assert_eq!(
++            classify_thunar_mask_action("org.gnome.Nautilus.desktop"),
++            ThunarMaskAction::Noop
++        );
++        assert_eq!(
++            classify_thunar_mask_action("org.kde.dolphin.desktop"),
++            ThunarMaskAction::Noop
++        );
++        assert!(unit_files_contains_thunar("thunar.service   enabled\n"));
++        assert!(!unit_files_contains_thunar("my-thunar.service   enabled\n"));
++    }
++
++    #[test]
+     fn escaping_strips_all_control_characters() {
+         let evil = "Font\x00\x01\x07\x1b\x7fName\"\\&<>\n\r\t";
+         let lua = lua_escape_str(evil);
+--- a/apps/clarity-settings/src/window.rs (round-2)
++++ b/apps/clarity-settings/src/window.rs (round-3)
+@@ -825,6 +825,11 @@
+     pub(crate) tp_sens_scale: OnceCell<gtk::Scale>,
+     pub(crate) tp_sens_lbl: OnceCell<gtk::Label>,
+     pub(crate) tp_sens_timer: RefCell<Option<glib::SourceId>>,
++    pub(crate) tp_initialized: Cell<bool>,
++    pub(crate) tp_nat_dirty: Cell<bool>,
++    pub(crate) tp_tap_dirty: Cell<bool>,
++    pub(crate) tp_dwt_dirty: Cell<bool>,
++    pub(crate) tp_sens_dirty: Cell<bool>,
+     pub(crate) tp_gen: Cell<u64>,
+     pub(crate) tp_status_bar: OnceCell<gtk::Box>,
+     pub(crate) tp_status_lbl: OnceCell<gtk::Label>,
+@@ -1061,6 +1066,11 @@
+             tp_sens_scale: OnceCell::new(),
+             tp_sens_lbl: OnceCell::new(),
+             tp_sens_timer: RefCell::new(None),
++            tp_initialized: Cell::new(false),
++            tp_nat_dirty: Cell::new(false),
++            tp_tap_dirty: Cell::new(false),
++            tp_dwt_dirty: Cell::new(false),
++            tp_sens_dirty: Cell::new(false),
+             tp_gen: Cell::new(0),
+             tp_status_bar: OnceCell::new(),
+             tp_status_lbl: OnceCell::new(),
+@@ -1333,7 +1343,7 @@
+         }
+         if let Some(id) = self.tp_sens_timer.borrow_mut().take() {
+             id.remove();
+-            self.flush_pointer_sensitivity_apply();
++            self.flush_pointer_sensitivity_sync();
+             flushed_prefs = true;
+         }
+         let pending_disp: Vec<crate::prefs::MonitorDropinEntry> = self
+@@ -1348,13 +1358,29 @@
+         if !pending_disp.is_empty() {
+             let snap = self.disp_monitors_cache.borrow().clone();
+             for entry in pending_disp {
+-                let lua = crate::prefs::format_monitor_lua_call(&entry);
+-                let _ = run_cmd_timeout(&["hyprctl", "eval", &lua], 2000, None);
+-                let _ = crate::prefs::write_monitor_dropin_merged(
++                match crate::prefs::apply_and_persist_monitor_dropin(
+                     &entry,
+                     &snap,
+                     crate::prefs::next_monitors_write_gen(),
+-                );
++                    2000,
++                ) {
++                    crate::prefs::MonitorApplyResult::Applied { .. }
++                    | crate::prefs::MonitorApplyResult::Stale => {}
++                    crate::prefs::MonitorApplyResult::HyprFailed(rc) => {
++                        eprintln!(
++                            "clarity-settings: close flush hyprctl eval failed for {} (code={}): {}",
++                            entry.output,
++                            rc.code,
++                            rc.stderr.trim()
++                        );
++                    }
++                    crate::prefs::MonitorApplyResult::SaveFailed { err } => {
++                        eprintln!(
++                            "clarity-settings: close flush failed to save monitors.lua for {}: {err}",
++                            entry.output
++                        );
++                    }
++                }
+             }
+         }
+         if flushed_prefs {
+@@ -1407,6 +1433,53 @@
+             self.reload_css();
+         }
+ 
++        if fonts_changed {
++            let ui_f = {
++                let v = crate::prefs::json_str(&merged, "uiFont", "Inter");
++                if v.trim().is_empty() {
++                    "Inter".to_string()
++                } else {
++                    v
++                }
++            };
++            let mono_f = {
++                let v = crate::prefs::json_str(&merged, "monoFont", "JetBrains Mono");
++                if v.trim().is_empty() {
++                    "JetBrains Mono".to_string()
++                } else {
++                    v
++                }
++            };
++            let cjk_f = crate::prefs::json_string_or_empty(&merged, "cjkFont")
++                .trim()
++                .to_string();
++            *self.font_ui_cur.borrow_mut() = ui_f.clone();
++            *self.font_mono_cur.borrow_mut() = mono_f.clone();
++            *self.font_cjk_cur.borrow_mut() = cjk_f.clone();
++            let prev_sync = self.syncing_controls.replace(true);
++            if !self.font_ui_list.borrow().is_empty() {
++                if let Some(dd) = self.font_ui_dd.get() {
++                    Self::sync_font_dropdown_value(dd, &self.font_ui_list, &ui_f, None);
++                }
++            }
++            if !self.font_mono_list.borrow().is_empty() {
++                if let Some(dd) = self.font_mono_dd.get() {
++                    Self::sync_font_dropdown_value(dd, &self.font_mono_list, &mono_f, None);
++                }
++            }
++            if !self.font_cjk_list.borrow().is_empty() {
++                if let Some(dd) = self.font_cjk_dd.get() {
++                    Self::sync_font_dropdown_value(
++                        dd,
++                        &self.font_cjk_list,
++                        &cjk_f,
++                        Some("系统默认 (Fontconfig)"),
++                    );
++                }
++            }
++            self.syncing_controls.set(prev_sync);
++        }
++
+         // Sync visible-page lightweight controls on external changes.
+         let page = self.current_page.borrow().clone();
+         let prev_sync = self.syncing_controls.replace(true);
+@@ -1436,6 +1509,84 @@
+                     }
+                 }
+             }
++            "keyboard" => {
++                if !is_pref_in_flight_or_recent("kbLayout", grace) {
++                    let raw = crate::prefs::json_string_or_empty(&merged, "kbLayout");
++                    if let Some(norm) = crate::pages_core::normalize_xkb_layouts(&raw) {
++                        *self.kb_layout_current.borrow_mut() = norm.clone();
++                        if let Some(dd) = self.kb_layout_dd.get() {
++                            if let Some(pos) =
++                                self.kb_layouts.borrow().iter().position(|l| l == &norm)
++                            {
++                                dd.set_selected(pos as u32);
++                            }
++                        }
++                    }
++                }
++                if self.kb_repeat_timer.borrow().is_none() {
++                    if !is_pref_in_flight_or_recent("keyRepeatRate", grace)
++                        && !self.kb_rate_dirty.get()
++                    {
++                        let rate = json_i64(&merged, "keyRepeatRate", 25).clamp(10, 80);
++                        if let Some(sc) = self.kb_rate_scale.get() {
++                            sc.set_value(rate as f64);
++                        }
++                        if let Some(lbl) = self.kb_rate_lbl.get() {
++                            lbl.set_text(&format!("{rate} 次/秒"));
++                        }
++                    }
++                    if !is_pref_in_flight_or_recent("keyRepeatDelay", grace)
++                        && !self.kb_delay_dirty.get()
++                    {
++                        let delay = json_i64(&merged, "keyRepeatDelay", 600).clamp(100, 1000);
++                        if let Some(sc) = self.kb_delay_scale.get() {
++                            sc.set_value(delay as f64);
++                        }
++                        if let Some(lbl) = self.kb_delay_lbl.get() {
++                            lbl.set_text(&format!("{delay} ms"));
++                        }
++                    }
++                }
++            }
++            "touchpad" => {
++                if !is_pref_in_flight_or_recent("touchpadNaturalScroll", grace)
++                    && !self.tp_nat_dirty.get()
++                {
++                    if let Some(sw) = self.tp_nat_scroll_sw.get() {
++                        sw.set_active(json_bool(&merged, "touchpadNaturalScroll", true));
++                    }
++                }
++                if !is_pref_in_flight_or_recent("touchpadTapToClick", grace)
++                    && !self.tp_tap_dirty.get()
++                {
++                    if let Some(sw) = self.tp_tap_sw.get() {
++                        sw.set_active(json_bool(&merged, "touchpadTapToClick", true));
++                    }
++                }
++                if !is_pref_in_flight_or_recent("touchpadDisableWhileTyping", grace)
++                    && !self.tp_dwt_dirty.get()
++                {
++                    if let Some(sw) = self.tp_dwt_sw.get() {
++                        sw.set_active(json_bool(&merged, "touchpadDisableWhileTyping", true));
++                    }
++                }
++                if self.tp_sens_timer.borrow().is_none()
++                    && !is_pref_in_flight_or_recent("pointerSensitivity", grace)
++                    && !self.tp_sens_dirty.get()
++                {
++                    let sens =
++                        crate::prefs::json_f64(&merged, "pointerSensitivity", 0.0).clamp(-1.0, 1.0);
++                    if let Some(sc) = self.tp_sens_scale.get() {
++                        sc.set_value(sens);
++                    }
++                    if let Some(lbl) = self.tp_sens_lbl.get() {
++                        lbl.set_text(&format!("{sens:+.2}"));
++                    }
++                }
++            }
++            "fonts" => {
++                // Font dropdowns and font_*_cur are synced above whenever fonts_changed is true.
++            }
+             "language" => {
+                 if let Some(sw) = self.use24h_sw.get() {
+                     sw.set_active(json_bool(&merged, "use24h", true));
+@@ -1758,4 +1909,14 @@
+             "font name must not contain expanded @BG@ color"
+         );
+     }
++
++    #[test]
++    fn sanitize_css_font_strips_quotes_semicolons_braces_and_control_chars() {
++        assert_eq!(
++            sanitize_css_font("  \"Noto' Sans; {color:red}\\ \x00\x07\x1b\n\tCJK\"  "),
++            "Noto Sans color:red CJK"
++        );
++        assert_eq!(sanitize_css_font("\"\';{}\\\x01\x7f"), "");
++        assert_eq!(sanitize_css_font("JetBrains Mono"), "JetBrains Mono");
++    }
+ }
+--- a/quickshell/ShellState.qml (round-2)
++++ b/quickshell/ShellState.qml (round-3)
+@@ -175,6 +175,7 @@
+     // Emitted before an explicit shell reload so shell.qml flushes any debounced
+     // settings write to disk synchronously before the QML tree tears down.
+     signal flushSettingsRequested()
++    signal touchpadBatchRequested(var batch)
+ 
+     // True whenever any dismissible overlay popover is visible (used by MenuCatcher).
+     readonly property bool anyPopoverOpen:
+--- a/quickshell/Ipc.qml (round-2)
++++ b/quickshell/Ipc.qml (round-3)
+@@ -39,6 +39,25 @@
+         return null;
+     }
+ 
++    function _normalizeKbLayout(raw) {
++        var text = String(raw === undefined || raw === null ? "" : raw).trim();
++        if (text === "")
++            return "";
++        var parts = text.split(",");
++        var out = [];
++        for (var i = 0; i < parts.length; i++) {
++            var seg = parts[i].trim();
++            if (seg === "")
++                continue;
++            if (!/^[A-Za-z0-9_+-]+$/.test(seg))
++                return null;
++            out.push(seg);
++        }
++        if (out.length === 0)
++            return null;
++        return out.join(",");
++    }
++
+     // Format pactl output like wpctl ("Volume: 0.XX [MUTED]") so the OSD
+     // parser works on both WirePlumber (wpctl) and PulseAudio/pipewire-pulse (pactl).
+     function _pactlRead(kind) {
+@@ -215,11 +234,15 @@
+                 return "ok";
+             }
+             if (k === "dndEnabled") {
+-                ShellState.dndEnabled = (v === "true" || v === "1");
++                var dnd = ipcRoot._parseStrictBool(v);
++                if (dnd === null) return "invalid";
++                ShellState.dndEnabled = dnd;
+                 return "ok";
+             }
+             if (k === "use24h") {
+-                ShellState.use24h = (v === "true" || v === "1");
++                var u24 = ipcRoot._parseStrictBool(v);
++                if (u24 === null) return "invalid";
++                ShellState.use24h = u24;
+                 return "ok";
+             }
+             if (k === "dockIconSize") {
+@@ -261,8 +284,8 @@
+                 return "ok";
+             }
+             if (k === "kbLayout") {
+-                var kb = v.trim().replace(/[ \t]*,[ \t]*/g, ",");
+-                if (kb !== "" && !/^[A-Za-z0-9,_+-]+$/.test(kb))
++                var kb = ipcRoot._normalizeKbLayout(v);
++                if (kb === null)
+                     return "invalid";
+                 ShellState.kbLayout = kb;
+                 return "ok";
+@@ -310,11 +333,15 @@
+                 return "ok";
+             }
+             if (k === "idleEnabled") {
+-                ShellState.idleEnabled = (v === "true" || v === "1");
++                var ie = ipcRoot._parseStrictBool(v);
++                if (ie === null) return "invalid";
++                ShellState.idleEnabled = ie;
+                 return "ok";
+             }
+             if (k === "idleSuspendOnAc") {
+-                ShellState.idleSuspendOnAc = (v === "true" || v === "1");
++                var isac = ipcRoot._parseStrictBool(v);
++                if (isac === null) return "invalid";
++                ShellState.idleSuspendOnAc = isac;
+                 return "ok";
+             }
+             if (k === "idleDimTimeout" || k === "idleLockTimeout"
+@@ -331,6 +358,39 @@
+             return "unknown-key:" + k;
+         }
+ 
++        function applyTouchpad(rawJson: string): string {
++            var obj = null;
++            try {
++                obj = JSON.parse(String(rawJson === undefined || rawJson === null ? "" : rawJson));
++            } catch (e) {
++                return "invalid";
++            }
++            if (!obj || typeof obj !== "object" || Array.isArray(obj))
++                return "invalid";
++            var keys = Object.keys(obj);
++            if (keys.length === 0)
++                return "invalid";
++            var clean = {};
++            for (var i = 0; i < keys.length; i++) {
++                var key = keys[i];
++                if (key === "touchpadNaturalScroll"
++                        || key === "touchpadTapToClick"
++                        || key === "touchpadDisableWhileTyping") {
++                    if (typeof obj[key] !== "boolean")
++                        return "invalid";
++                    clean[key] = obj[key];
++                } else if (key === "pointerSensitivity") {
++                    if (typeof obj[key] !== "number" || !isFinite(obj[key]))
++                        return "invalid";
++                    clean[key] = Math.round(Math.max(-1.0, Math.min(1.0, obj[key])) * 100) / 100;
++                } else {
++                    return "invalid";
++                }
++            }
++            ShellState.touchpadBatchRequested(clean);
++            return "ok";
++        }
++
+         function pinApp(name: string, desktopId: string, binaryPath: string, iconPath: string, wmClass: string): bool {
+             var id = String(desktopId || "").trim();
+             if (id === "")
+--- a/quickshell/shell.qml (round-2)
++++ b/quickshell/shell.qml (round-3)
+@@ -310,9 +310,7 @@
+         if (typeof data.hasCustomKeyRepeat === "boolean")
+             ShellState.hasCustomKeyRepeat = data.hasCustomKeyRepeat;
+         if (typeof data.kbLayout === "string") {
+-            var kb = root._normalizeKbLayout(data.kbLayout);
+-            if (/^[A-Za-z0-9,_+-]*$/.test(kb))
+-                ShellState.kbLayout = kb;
++            ShellState.kbLayout = root._normalizeKbLayout(data.kbLayout);
+         }
+         if (typeof data.hasCustomTouchpad === "boolean")
+             ShellState.hasCustomTouchpad = data.hasCustomTouchpad;
+@@ -425,6 +423,36 @@
+             }
+             root.scheduleSettingsSave();
+         }
++        function onTouchpadBatchRequested(batch) {
++            if (!batch || typeof batch !== "object")
++                return;
++            var prevRestoring = root._restoringSettings;
++            root._restoringSettings = true;
++            var changed = false;
++            if (Object.prototype.hasOwnProperty.call(batch, "touchpadNaturalScroll")) {
++                ShellState.touchpadNaturalScroll = batch.touchpadNaturalScroll;
++                changed = true;
++            }
++            if (Object.prototype.hasOwnProperty.call(batch, "touchpadTapToClick")) {
++                ShellState.touchpadTapToClick = batch.touchpadTapToClick;
++                changed = true;
++            }
++            if (Object.prototype.hasOwnProperty.call(batch, "touchpadDisableWhileTyping")) {
++                ShellState.touchpadDisableWhileTyping = batch.touchpadDisableWhileTyping;
++                changed = true;
++            }
++            if (Object.prototype.hasOwnProperty.call(batch, "pointerSensitivity")) {
++                ShellState.pointerSensitivity = batch.pointerSensitivity;
++                changed = true;
++            }
++            if (changed)
++                ShellState.hasCustomTouchpad = true;
++            root._restoringSettings = prevRestoring;
++            if (changed && !root._restoringSettings && root._diskLoaded) {
++                touchpadApplyTimer.restart();
++                root.saveSettingsNow();
++            }
++        }
+         function onFlushSettingsRequested() {
+             root.flushSettingsDetached();
+         }
+@@ -588,14 +616,25 @@
+     }
+ 
+     function _normalizeKbLayout(raw) {
+-        return String(raw === undefined || raw === null ? "" : raw)
+-            .trim()
+-            .replace(/[ \t]*,[ \t]*/g, ",");
++        var text = String(raw === undefined || raw === null ? "" : raw).trim();
++        if (text === "")
++            return "";
++        var parts = text.split(",");
++        var out = [];
++        for (var i = 0; i < parts.length; i++) {
++            var seg = parts[i].trim();
++            if (seg === "")
++                continue;
++            if (!/^[A-Za-z0-9_+-]+$/.test(seg))
++                return "";
++            out.push(seg);
++        }
++        return out.join(",");
+     }
+ 
+     function applyKbLayout() {
+         var kb = root._normalizeKbLayout(ShellState.kbLayout);
+-        if (kb === "" || !/^[A-Za-z0-9,_+-]+$/.test(kb))
++        if (kb === "")
+             return;
+         Quickshell.execDetached(["hyprctl", "eval",
+             "hl.config({input={kb_layout=\"" + kb + "\"}})"]);
+@@ -664,7 +703,7 @@
+     }
+ 
+     Component.onDestruction: {
+-        if (settingsSaveTimer.running || root._settingsSaveDirty)
++        if (settingsSaveTimer.running || settingsWriter.running || root._settingsSaveDirty)
+             root.flushSettingsDetached();
+     }
+ 
+--- a/quickshell/panels/PowerPanel.qml (round-2)
++++ b/quickshell/panels/PowerPanel.qml (round-3)
+@@ -18,10 +18,12 @@
+     WlrLayershell.layer: WlrLayer.Overlay
+     WlrLayershell.keyboardFocus: WlrKeyboardFocus.OnDemand
+ 
++    readonly property real screenH: panel.screen ? panel.screen.height : 1200
+     anchors { bottom: true; right: true }
+-    margins { bottom: 64; right: 16 }
++    margins { bottom: Theme.dockHeight + 16; right: 16 }
+     implicitWidth: 340
+-    implicitHeight: bodyCol.implicitHeight + Theme.spaceLg * 2
++    implicitHeight: Math.min(bodyCol.implicitHeight + Theme.spaceLg * 2,
++                             Math.max(240, panel.screenH - Theme.dockHeight - 32))
+     color: "transparent"
+ 
+     function close() {
+--- a/quickshell/panels/AudioPanel.qml (round-2)
++++ b/quickshell/panels/AudioPanel.qml (round-3)
+@@ -16,10 +16,12 @@
+     WlrLayershell.layer: WlrLayer.Overlay
+     WlrLayershell.keyboardFocus: WlrKeyboardFocus.OnDemand
+ 
++    readonly property real screenH: panel.screen ? panel.screen.height : 1200
+     anchors { bottom: true; right: true }
+-    margins { bottom: 64; right: 16 }
++    margins { bottom: Theme.dockHeight + 16; right: 16 }
+     implicitWidth: 360
+-    implicitHeight: Math.min(540, Math.max(360, bodyCol.implicitHeight + 92))
++    implicitHeight: Math.min(Math.min(540, Math.max(360, bodyCol.implicitHeight + 92)),
++                             Math.max(240, panel.screenH - Theme.dockHeight - 32))
+     color: "transparent"
+ 
+     readonly property var streamNodes: AudioState.streamNodes
+--- a/quickshell/panels/MediaCard.qml (round-2)
++++ b/quickshell/panels/MediaCard.qml (round-3)
+@@ -41,7 +41,7 @@
+     WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
+ 
+     anchors { bottom: true; right: true }
+-    margins { bottom: 96; right: 16 }
++    margins { bottom: Theme.dockHeight + 48; right: 16 }
+     implicitWidth: 320
+     implicitHeight: 76
+     color: "transparent"
+--- a/hypr/scripts/refresh-cycle.sh (round-2)
++++ b/hypr/scripts/refresh-cycle.sh (round-3)
+@@ -37,6 +37,75 @@
+ monitors_lua="${XDG_CONFIG_HOME:-$HOME/.config}/hypr/monitors.lua"
+ if [ -r "$monitors_lua" ] && command -v awk >/dev/null 2>&1; then
+     lua_vrr=$(TARGET_MON="$mon" awk '
++        function long_bracket_level(s, pos,    len, j, eqs) {
++            len = length(s)
++            if (substr(s, pos, 1) != "[") return -1
++            j = pos + 1
++            eqs = 0
++            while (j <= len && substr(s, j, 1) == "=") {
++                eqs++
++                j++
++            }
++            if (j <= len && substr(s, j, 1) == "[") return eqs
++            return -1
++        }
++
++        # Returns index of first char after matching ]=*], or 0 if unterminated.
++        function skip_long_bracket(s, pos, level,    len, k, closer, start, idx) {
++            len = length(s)
++            closer = "]"
++            for (k = 0; k < level; k++) closer = closer "="
++            closer = closer "]"
++            start = pos + level + 2
++            if (start > len) return 0
++            idx = index(substr(s, start), closer)
++            if (idx == 0) return 0
++            return start + idx + length(closer) - 1
++        }
++
++        # Returns index of first char after closing quote (or newline if unescaped), or len + 1 at EOF.
++        function skip_short_string(s, pos, q,    len, i, ch, esc) {
++            len = length(s)
++            esc = 0
++            for (i = pos + 1; i <= len; i++) {
++                ch = substr(s, i, 1)
++                if (esc) {
++                    esc = 0
++                } else if (ch == "\\") {
++                    esc = 1
++                } else if (ch == q) {
++                    return i + 1
++                } else if (ch == "\n") {
++                    return i
++                }
++            }
++            return len + 1
++        }
++
++        # Skips Lua comments and whitespace starting at pos; returns next index.
++        function skip_ws_and_comments(s, pos,    len, ch, lvl, nextp) {
++            len = length(s)
++            while (pos <= len) {
++                ch = substr(s, pos, 1)
++                if (ch == " " || ch == "\t" || ch == "\r" || ch == "\n" || ch == "\f" || ch == "\v") {
++                    pos++
++                } else if (ch == "-" && substr(s, pos + 1, 1) == "-") {
++                    lvl = long_bracket_level(s, pos + 2)
++                    if (lvl >= 0) {
++                        nextp = skip_long_bracket(s, pos + 2, lvl)
++                        if (nextp == 0) return len + 1
++                        pos = nextp
++                    } else {
++                        pos += 2
++                        while (pos <= len && substr(s, pos, 1) != "\n") pos++
++                    }
++                } else {
++                    break
++                }
++            }
++            return pos
++        }
++
+         function parse_lua_str(s, pos, q,    i, len, ch, val, esc) {
+             len = length(s)
+             val = ""
+@@ -58,30 +127,54 @@
+             return 0 SUBSEP ""
+         }
+ 
+-        function check_block(b,    i, len, ch, res, parts, endp, sval, clean, out_match, rest, seg, d) {
++        function check_block(b,    i, len, ch, lvl, nextp, res, parts, endp, sval, clean, out_match, rest, seg, d) {
+             len = length(b)
+             clean = ""
+             out_match = 0
+-            for (i = 1; i <= len; i++) {
++            i = 1
++            while (i <= len) {
+                 ch = substr(b, i, 1)
+-                if (ch == "\"" || ch == "\047") {
++                if (ch == "-" && substr(b, i + 1, 1) == "-") {
++                    lvl = long_bracket_level(b, i + 2)
++                    if (lvl >= 0) {
++                        nextp = skip_long_bracket(b, i + 2, lvl)
++                        if (nextp == 0) return
++                        i = nextp
++                    } else {
++                        i += 2
++                        while (i <= len && substr(b, i, 1) != "\n") i++
++                    }
++                    clean = clean " "
++                } else if (ch == "\"" || ch == "\047") {
+                     res = parse_lua_str(b, i, ch)
+                     split(res, parts, SUBSEP)
+                     endp = parts[1] + 0
+                     sval = parts[2]
+                     if (endp == 0) return
+-                    if (clean ~ /(^|[^A-Za-z0-9_])output[[:space:]]*=[[:space:]]*$/) {
++                    if (clean ~ /(^|[^A-Za-z0-9_.])output[[:space:]]*=[[:space:]]*$/) {
+                         out_match = (sval == target)
+                     }
+                     clean = clean ch ch
+-                    i = endp
++                    i = endp + 1
++                } else if (ch == "[" && (lvl = long_bracket_level(b, i)) >= 0) {
++                    nextp = skip_long_bracket(b, i, lvl)
++                    if (nextp == 0) return
++                    if (clean ~ /(^|[^A-Za-z0-9_.])output[[:space:]]*=[[:space:]]*$/) {
++                        sval = substr(b, i + lvl + 2, nextp - (i + lvl + 2) - (lvl + 2))
++                        if (substr(sval, 1, 2) == "\r\n") sval = substr(sval, 3)
++                        else if (substr(sval, 1, 1) == "\n") sval = substr(sval, 2)
++                        out_match = (sval == target)
++                    }
++                    clean = clean "\"\""
++                    i = nextp
+                 } else {
+                     clean = clean ch
++                    i++
+                 }
+             }
+             if (!out_match) return
+             rest = clean
+-            while (match(rest, /(^|[^A-Za-z0-9_])vrr[[:space:]]*=[[:space:]]*[0-3]([^A-Za-z0-9_]|$)/)) {
++            while (match(rest, /(^|[^A-Za-z0-9_.])vrr[[:space:]]*=[[:space:]]*[0-3]([^A-Za-z0-9_]|$)/)) {
+                 seg = substr(rest, RSTART, RLENGTH)
+                 sub(/^.*=[[:space:]]*/, "", seg)
+                 d = substr(seg, 1, 1)
+@@ -93,57 +186,79 @@
+         BEGIN {
+             target = ENVIRON["TARGET_MON"]
+             found_vrr = ""
+-            src = ""
++            raw = ""
+         }
+         {
+-            line = $0
+-            n = length(line)
+-            in_q = 0; q = ""; esc = 0
+-            out = ""
+-            for (i = 1; i <= n; i++) {
+-                c = substr(line, i, 1)
+-                if (in_q) {
+-                    out = out c
+-                    if (esc) esc = 0
+-                    else if (c == "\\") esc = 1
+-                    else if (c == q) in_q = 0
+-                } else {
+-                    if (c == "-" && substr(line, i + 1, 1) == "-") break
+-                    out = out c
+-                    if (c == "\"" || c == "\047") { in_q = 1; q = c }
+-                }
+-            }
+-            src = src out "\n"
++            raw = raw $0 "\n"
+         }
+         END {
+-            len = length(src)
+-            pos = 1
+-            while (pos <= len) {
+-                rest = substr(src, pos)
+-                if (!match(rest, /(^|[^A-Za-z0-9_])hl\.monitor[[:space:]]*\(/)) break
+-                open_idx = pos + RSTART + RLENGTH - 2
+-                depth = 1
+-                in_q = 0; q = ""; esc = 0
+-                j = open_idx + 1
+-                while (j <= len && depth > 0) {
+-                    c = substr(src, j, 1)
+-                    if (in_q) {
+-                        if (esc) esc = 0
+-                        else if (c == "\\") esc = 1
+-                        else if (c == q) in_q = 0
++            len = length(raw)
++            i = 1
++            while (i <= len) {
++                ch = substr(raw, i, 1)
++                if (ch == "-" && substr(raw, i + 1, 1) == "-") {
++                    lvl = long_bracket_level(raw, i + 2)
++                    if (lvl >= 0) {
++                        nextp = skip_long_bracket(raw, i + 2, lvl)
++                        if (nextp == 0) break
++                        i = nextp
+                     } else {
+-                        if (c == "\"" || c == "\047") { in_q = 1; q = c }
+-                        else if (c == "(") depth++
+-                        else if (c == ")") depth--
++                        i += 2
++                        while (i <= len && substr(raw, i, 1) != "\n") i++
++                    }
++                } else if (ch == "\"" || ch == "\047") {
++                    i = skip_short_string(raw, i, ch)
++                } else if (ch == "[" && (lvl = long_bracket_level(raw, i)) >= 0) {
++                    nextp = skip_long_bracket(raw, i, lvl)
++                    if (nextp == 0) break
++                    i = nextp
++                } else if (ch == "h" && substr(raw, i, 10) == "hl.monitor" &&
++                           (i == 1 || substr(raw, i - 1, 1) !~ /[A-Za-z0-9_.]/) &&
++                           substr(raw, i + 10, 1) !~ /[A-Za-z0-9_.]/) {
++                    open_idx = skip_ws_and_comments(raw, i + 10)
++                    if (open_idx <= len && substr(raw, open_idx, 1) == "(") {
++                        depth = 1
++                        j = open_idx + 1
++                        while (j <= len && depth > 0) {
++                            c = substr(raw, j, 1)
++                            if (c == "-" && substr(raw, j + 1, 1) == "-") {
++                                lvl = long_bracket_level(raw, j + 2)
++                                if (lvl >= 0) {
++                                    nextp = skip_long_bracket(raw, j + 2, lvl)
++                                    if (nextp == 0) { j = len + 1; break }
++                                    j = nextp
++                                } else {
++                                    j += 2
++                                    while (j <= len && substr(raw, j, 1) != "\n") j++
++                                }
++                            } else if (c == "\"" || c == "\047") {
++                                j = skip_short_string(raw, j, c)
++                            } else if (c == "[" && (lvl = long_bracket_level(raw, j)) >= 0) {
++                                nextp = skip_long_bracket(raw, j, lvl)
++                                if (nextp == 0) { j = len + 1; break }
++                                j = nextp
++                            } else if (c == "(") {
++                                depth++
++                                j++
++                            } else if (c == ")") {
++                                depth--
++                                j++
++                            } else {
++                                j++
++                            }
++                        }
++                        if (depth == 0) {
++                            block = substr(raw, open_idx + 1, j - open_idx - 2)
++                            check_block(block)
++                            i = j
++                        } else {
++                            break
++                        }
++                    } else {
++                        i += 10
+                     }
+-                    j++
+-                }
+-                if (depth == 0) {
+-                    block = substr(src, open_idx + 1, j - open_idx - 2)
+-                    check_block(block)
+-                    pos = j
+                 } else {
+-                    break
++                    i++
+                 }
+             }
+             if (found_vrr != "") print found_vrr
