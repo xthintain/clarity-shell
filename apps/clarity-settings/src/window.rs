@@ -206,6 +206,7 @@ const CSS_TEMPLATE: &str = r##"
         window.clarity-settings-win {
             background-color: @BG@;
             color: @TEXT@;
+            font-family: @UI_FONT_STACK@;
         }
         .cs-header {
             background-color: @BAR_BG@;
@@ -290,9 +291,19 @@ const CSS_TEMPLATE: &str = r##"
             color: @TEXT_MUTED@;
         }
         .cs-mono {
-            font-family: "JetBrains Mono", monospace;
+            font-family: @MONO_FONT_STACK@;
             font-size: 12px;
             color: @TEXT@;
+        }
+        .cs-preview-ui {
+            font-family: @UI_FONT_STACK@;
+            font-size: 14px;
+            color: @TEXT@;
+        }
+        .cs-preview-mono {
+            font-family: @MONO_FONT_STACK@;
+            font-size: 13px;
+            color: @TEXT_SEC@;
         }
         .cs-sep {
             background-color: @BAR_BORDER@;
@@ -440,7 +451,7 @@ const CSS_TEMPLATE: &str = r##"
             border-bottom-width: 2px;
             border-radius: 6px;
             padding: 2px 7px;
-            font-family: "JetBrains Mono", monospace;
+            font-family: @MONO_FONT_STACK@;
             font-size: 11px;
             font-weight: 600;
         }
@@ -511,9 +522,51 @@ const CSS_TEMPLATE: &str = r##"
         }
 "##;
 
-fn build_css(name: &str) -> String {
+fn sanitize_css_font(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control() && !matches!(c, '"' | '\'' | ';' | '{' | '}' | '\\'))
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn format_font_stack(primary: &str, cjk: &str, generic: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let p = sanitize_css_font(primary);
+    if !p.is_empty() {
+        parts.push(format!("\"{p}\""));
+    }
+    let c = sanitize_css_font(cjk);
+    if !c.is_empty() && c != p {
+        parts.push(format!("\"{c}\""));
+    }
+    parts.push(generic.to_string());
+    parts.join(", ")
+}
+
+fn build_css(name: &str, ui_font: &str, mono_font: &str, cjk_font: &str) -> String {
     let t = theme_tokens(name);
+    let ui_stack = format_font_stack(
+        if ui_font.trim().is_empty() {
+            "Inter"
+        } else {
+            ui_font
+        },
+        cjk_font,
+        "sans-serif",
+    );
+    let mono_stack = format_font_stack(
+        if mono_font.trim().is_empty() {
+            "JetBrains Mono"
+        } else {
+            mono_font
+        },
+        cjk_font,
+        "monospace",
+    );
     let mut css = CSS_TEMPLATE
+        .replace("@UI_FONT_STACK@", &ui_stack)
+        .replace("@MONO_FONT_STACK@", &mono_stack)
         .replace("@BG@", t.bg)
         .replace("@SIDEBAR@", t.sidebar)
         .replace("@SURFACE_ALT@", t.surface_alt)
@@ -611,11 +664,18 @@ pub(crate) struct SettingsWindow {
     pub(crate) theme_tiles: RefCell<HashMap<String, gtk::Button>>,
 
     // Wallpaper
+    pub(crate) wp_dir_lbl: OnceCell<gtk::Label>,
+    pub(crate) wp_reset_dir_btn: OnceCell<gtk::Button>,
     pub(crate) wp_flow: OnceCell<gtk::FlowBox>,
 
     // Dock
+    pub(crate) dock_sz_scale: OnceCell<gtk::Scale>,
     pub(crate) dock_sz_lbl: OnceCell<gtk::Label>,
-    pub(crate) fm_lbl: OnceCell<gtk::Label>,
+    pub(crate) fm_dd: OnceCell<gtk::DropDown>,
+    pub(crate) fm_ids: RefCell<Vec<String>>,
+    pub(crate) fm_current: RefCell<String>,
+    pub(crate) dock_status_bar: OnceCell<gtk::Box>,
+    pub(crate) dock_status_lbl: OnceCell<gtk::Label>,
 
     // Desktop app creator
     pub(crate) app_src_entry: OnceCell<gtk::Entry>,
@@ -663,6 +723,7 @@ pub(crate) struct SettingsWindow {
     pub(crate) as_name_entry: OnceCell<gtk::Entry>,
     pub(crate) as_exec_entry: OnceCell<gtk::Entry>,
     pub(crate) as_delay_buttons: RefCell<HashMap<i64, gtk::Button>>,
+    pub(crate) as_delay_spin: OnceCell<gtk::SpinButton>,
     pub(crate) as_delay: Cell<i64>,
     pub(crate) as_icon: RefCell<String>,
     pub(crate) as_restart_sw: OnceCell<gtk::Switch>,
@@ -678,6 +739,11 @@ pub(crate) struct SettingsWindow {
 
     // Displays
     pub(crate) disp_card: OnceCell<gtk::Box>,
+    pub(crate) disp_status_bar: OnceCell<gtk::Box>,
+    pub(crate) disp_status_lbl: OnceCell<gtk::Label>,
+    pub(crate) disp_reset_btn: OnceCell<gtk::Button>,
+    pub(crate) disp_scale_timer: RefCell<Option<glib::SourceId>>,
+    pub(crate) disp_monitors_cache: RefCell<Vec<crate::prefs::MonitorDropinEntry>>,
 
     // Power
     pub(crate) pwr_status_pill: OnceCell<gtk::Label>,
@@ -688,7 +754,10 @@ pub(crate) struct SettingsWindow {
     pub(crate) pwr_msg_lbl: OnceCell<gtk::Label>,
     pub(crate) pwr_stage_controls: RefCell<HashMap<String, PwrStage>>,
 
-    // Notifications: local controls only
+    // Notifications
+    pub(crate) notif_dnd_sw: OnceCell<gtk::Switch>,
+    pub(crate) notif_tc_scale: OnceCell<gtk::Scale>,
+    pub(crate) notif_tc_lbl: OnceCell<gtk::Label>,
 
     // Sound
     pub(crate) snd_summary_lbl: OnceCell<gtk::Label>,
@@ -725,14 +794,54 @@ pub(crate) struct SettingsWindow {
     pub(crate) kb_list_card: OnceCell<gtk::Box>,
     pub(crate) kb_items: RefCell<Vec<Value>>,
 
+    // Keyboard page
+    pub(crate) kb_layout_dd: OnceCell<gtk::DropDown>,
+    pub(crate) kb_layouts: RefCell<Vec<String>>,
+    pub(crate) kb_layout_current: RefCell<String>,
+    pub(crate) kb_rate_scale: OnceCell<gtk::Scale>,
+    pub(crate) kb_rate_lbl: OnceCell<gtk::Label>,
+    pub(crate) kb_delay_scale: OnceCell<gtk::Scale>,
+    pub(crate) kb_delay_lbl: OnceCell<gtk::Label>,
+    pub(crate) kb_repeat_timer: RefCell<Option<glib::SourceId>>,
+    pub(crate) kb_page_status_bar: OnceCell<gtk::Box>,
+    pub(crate) kb_page_status_lbl: OnceCell<gtk::Label>,
+
     // Touchpad
     pub(crate) tp_sw: OnceCell<gtk::Switch>,
+    pub(crate) tp_nat_scroll_sw: OnceCell<gtk::Switch>,
+    pub(crate) tp_tap_sw: OnceCell<gtk::Switch>,
+    pub(crate) tp_dwt_sw: OnceCell<gtk::Switch>,
+    pub(crate) tp_sens_scale: OnceCell<gtk::Scale>,
+    pub(crate) tp_sens_lbl: OnceCell<gtk::Label>,
+    pub(crate) tp_sens_timer: RefCell<Option<glib::SourceId>>,
+    pub(crate) tp_status_bar: OnceCell<gtk::Box>,
+    pub(crate) tp_status_lbl: OnceCell<gtk::Label>,
 
-    // Fonts: local controls only
+    // Fonts
+    pub(crate) font_ui_dd: OnceCell<gtk::DropDown>,
+    pub(crate) font_ui_list: RefCell<Vec<String>>,
+    pub(crate) font_ui_cur: RefCell<String>,
+    pub(crate) font_mono_dd: OnceCell<gtk::DropDown>,
+    pub(crate) font_mono_list: RefCell<Vec<String>>,
+    pub(crate) font_mono_cur: RefCell<String>,
+    pub(crate) font_cjk_dd: OnceCell<gtk::DropDown>,
+    pub(crate) font_cjk_list: RefCell<Vec<String>>,
+    pub(crate) font_cjk_cur: RefCell<String>,
+    pub(crate) font_status_bar: OnceCell<gtk::Box>,
+    pub(crate) font_status_lbl: OnceCell<gtk::Label>,
 
-    // Language
-    pub(crate) lang_lbl: OnceCell<gtk::Label>,
-    pub(crate) tz_lbl: OnceCell<gtk::Label>,
+    // Language & Region
+    pub(crate) lang_dd: OnceCell<gtk::DropDown>,
+    pub(crate) lang_codes: RefCell<Vec<String>>,
+    pub(crate) lang_current: RefCell<String>,
+    pub(crate) tz_dd: OnceCell<gtk::DropDown>,
+    pub(crate) tz_names: RefCell<Vec<String>>,
+    pub(crate) tz_current: RefCell<String>,
+    pub(crate) ntp_sw: OnceCell<gtk::Switch>,
+    pub(crate) use24h_sw: OnceCell<gtk::Switch>,
+    pub(crate) lang_status_bar: OnceCell<gtk::Box>,
+    pub(crate) lang_status_lbl: OnceCell<gtk::Label>,
+    pub(crate) lang_busy: Cell<bool>,
 
     // Updates
     pub(crate) upd_summary_pill: OnceCell<gtk::Label>,
@@ -800,9 +909,16 @@ impl SettingsWindow {
             bt_sw: OnceCell::new(),
             bt_list_card: OnceCell::new(),
             theme_tiles: RefCell::new(HashMap::new()),
+            wp_dir_lbl: OnceCell::new(),
+            wp_reset_dir_btn: OnceCell::new(),
             wp_flow: OnceCell::new(),
+            dock_sz_scale: OnceCell::new(),
             dock_sz_lbl: OnceCell::new(),
-            fm_lbl: OnceCell::new(),
+            fm_dd: OnceCell::new(),
+            fm_ids: RefCell::new(Vec::new()),
+            fm_current: RefCell::new(String::new()),
+            dock_status_bar: OnceCell::new(),
+            dock_status_lbl: OnceCell::new(),
             app_src_entry: OnceCell::new(),
             app_dst_entry: OnceCell::new(),
             app_name_entry: OnceCell::new(),
@@ -846,6 +962,7 @@ impl SettingsWindow {
             as_name_entry: OnceCell::new(),
             as_exec_entry: OnceCell::new(),
             as_delay_buttons: RefCell::new(HashMap::new()),
+            as_delay_spin: OnceCell::new(),
             as_delay: Cell::new(0),
             as_icon: RefCell::new("system-run-symbolic".to_string()),
             as_restart_sw: OnceCell::new(),
@@ -859,6 +976,11 @@ impl SettingsWindow {
             as_svc_card: OnceCell::new(),
             as_installed_apps: RefCell::new(Vec::new()),
             disp_card: OnceCell::new(),
+            disp_status_bar: OnceCell::new(),
+            disp_status_lbl: OnceCell::new(),
+            disp_reset_btn: OnceCell::new(),
+            disp_scale_timer: RefCell::new(None),
+            disp_monitors_cache: RefCell::new(Vec::new()),
             pwr_status_pill: OnceCell::new(),
             pwr_profile_box: OnceCell::new(),
             pwr_profile_buttons: RefCell::new(HashMap::new()),
@@ -866,6 +988,9 @@ impl SettingsWindow {
             pwr_ac_sw: OnceCell::new(),
             pwr_msg_lbl: OnceCell::new(),
             pwr_stage_controls: RefCell::new(HashMap::new()),
+            notif_dnd_sw: OnceCell::new(),
+            notif_tc_scale: OnceCell::new(),
+            notif_tc_lbl: OnceCell::new(),
             snd_summary_lbl: OnceCell::new(),
             snd_sink_card: OnceCell::new(),
             snd_source_card: OnceCell::new(),
@@ -897,9 +1022,47 @@ impl SettingsWindow {
             kb_force_btn: OnceCell::new(),
             kb_list_card: OnceCell::new(),
             kb_items: RefCell::new(Vec::new()),
+            kb_layout_dd: OnceCell::new(),
+            kb_layouts: RefCell::new(Vec::new()),
+            kb_layout_current: RefCell::new(String::new()),
+            kb_rate_scale: OnceCell::new(),
+            kb_rate_lbl: OnceCell::new(),
+            kb_delay_scale: OnceCell::new(),
+            kb_delay_lbl: OnceCell::new(),
+            kb_repeat_timer: RefCell::new(None),
+            kb_page_status_bar: OnceCell::new(),
+            kb_page_status_lbl: OnceCell::new(),
             tp_sw: OnceCell::new(),
-            lang_lbl: OnceCell::new(),
-            tz_lbl: OnceCell::new(),
+            tp_nat_scroll_sw: OnceCell::new(),
+            tp_tap_sw: OnceCell::new(),
+            tp_dwt_sw: OnceCell::new(),
+            tp_sens_scale: OnceCell::new(),
+            tp_sens_lbl: OnceCell::new(),
+            tp_sens_timer: RefCell::new(None),
+            tp_status_bar: OnceCell::new(),
+            tp_status_lbl: OnceCell::new(),
+            font_ui_dd: OnceCell::new(),
+            font_ui_list: RefCell::new(Vec::new()),
+            font_ui_cur: RefCell::new(String::new()),
+            font_mono_dd: OnceCell::new(),
+            font_mono_list: RefCell::new(Vec::new()),
+            font_mono_cur: RefCell::new(String::new()),
+            font_cjk_dd: OnceCell::new(),
+            font_cjk_list: RefCell::new(Vec::new()),
+            font_cjk_cur: RefCell::new(String::new()),
+            font_status_bar: OnceCell::new(),
+            font_status_lbl: OnceCell::new(),
+            lang_dd: OnceCell::new(),
+            lang_codes: RefCell::new(Vec::new()),
+            lang_current: RefCell::new(String::new()),
+            tz_dd: OnceCell::new(),
+            tz_names: RefCell::new(Vec::new()),
+            tz_current: RefCell::new(String::new()),
+            ntp_sw: OnceCell::new(),
+            use24h_sw: OnceCell::new(),
+            lang_status_bar: OnceCell::new(),
+            lang_status_lbl: OnceCell::new(),
+            lang_busy: Cell::new(false),
             upd_summary_pill: OnceCell::new(),
             upd_checked_lbl: OnceCell::new(),
             upd_action_bar: OnceCell::new(),
@@ -1126,6 +1289,7 @@ impl SettingsWindow {
     }
 
     fn on_settings_file_changed(&self) {
+        let prev = self.settings.borrow().clone();
         let settings = read_settings();
         *self.settings.borrow_mut() = settings.clone();
         let nxt = settings
@@ -1133,11 +1297,35 @@ impl SettingsWindow {
             .and_then(Value::as_str)
             .unwrap_or("dark")
             .to_lowercase();
-        if matches!(nxt.as_str(), "dark" | "light" | "warm")
-            && nxt != self.theme_name.borrow().as_str()
-        {
+        let theme_changed = matches!(nxt.as_str(), "dark" | "light" | "warm")
+            && nxt != self.theme_name.borrow().as_str();
+        let fonts_changed = prev.get("uiFont") != settings.get("uiFont")
+            || prev.get("monoFont") != settings.get("monoFont")
+            || prev.get("cjkFont") != settings.get("cjkFont");
+        if theme_changed {
             self.apply_theme(&nxt);
+        } else if fonts_changed {
+            self.reload_css();
         }
+    }
+
+    pub(crate) fn reload_css(&self) {
+        let name = self.theme_name.borrow().clone();
+        let settings = self.settings.borrow().clone();
+        let ui_font = settings
+            .get("uiFont")
+            .and_then(Value::as_str)
+            .unwrap_or("Inter");
+        let mono_font = settings
+            .get("monoFont")
+            .and_then(Value::as_str)
+            .unwrap_or("JetBrains Mono");
+        let cjk_font = settings
+            .get("cjkFont")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        self.css
+            .load_from_string(&build_css(&name, ui_font, mono_font, cjk_font));
     }
 
     pub(crate) fn apply_theme(&self, name: &str) {
@@ -1154,7 +1342,7 @@ impl SettingsWindow {
         } else {
             adw::ColorScheme::ForceLight
         });
-        self.css.load_from_string(&build_css(name));
+        self.reload_css();
     }
 
     fn install_shortcuts(self: &Rc<Self>) {
@@ -1367,12 +1555,12 @@ impl SettingsWindow {
             "updates" => self.upd_refresh_status(),
             "displays" => self.refresh_displays(),
             "power" => self.refresh_power(),
-            "notifications" => {}
+            "notifications" => self.refresh_notifications(),
             "sound" => self.refresh_sound(),
-            "keyboard" => {}
+            "keyboard" => self.refresh_keyboard(),
             "shortcuts" => self.kb_refresh(),
             "touchpad" => self.refresh_touchpad(),
-            "fonts" => {}
+            "fonts" => self.refresh_fonts(),
             "language" => self.refresh_language(),
             _ => {}
         }

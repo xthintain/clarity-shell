@@ -167,6 +167,74 @@ pub fn clear_flow(flow: &gtk::FlowBox) {
     flow.remove_all();
 }
 
+/// Build a GTK4 DropDown backed by a `gtk::StringList` with substring search
+/// enabled so long lists (locales, timezones, fonts, keyboard layouts) can be
+/// filtered interactively.
+pub fn make_searchable_dropdown(items: &[String], min_width: i32) -> gtk::DropDown {
+    let refs: Vec<&str> = items.iter().map(String::as_str).collect();
+    let model = gtk::StringList::new(&refs);
+    let expr = gtk::PropertyExpression::new(
+        gtk::StringObject::static_type(),
+        gtk::Expression::NONE,
+        "string",
+    );
+    let dd = gtk::DropDown::new(Some(model), Some(expr));
+    dd.set_enable_search(true);
+    dd.set_search_match_mode(gtk::StringFilterMatchMode::Substring);
+    if min_width > 0 {
+        dd.set_size_request(min_width, -1);
+    }
+    dd
+}
+
+/// Replace all options in a `gtk::DropDown` and optionally select an index.
+pub fn set_dropdown_items(dd: &gtk::DropDown, items: &[String], selected: Option<u32>) {
+    let refs: Vec<&str> = items.iter().map(String::as_str).collect();
+    let model = gtk::StringList::new(&refs);
+    dd.set_model(Some(&model));
+    if let Some(idx) = selected {
+        if (idx as usize) < items.len() {
+            dd.set_selected(idx);
+        }
+    }
+}
+
+/// Build a standard bottom action/status banner matching the Clarity style.
+pub fn make_status_bar(initial_text: &str) -> (gtk::Box, gtk::Label) {
+    let bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    bar.add_css_class("cs-action-bar");
+    let lbl = gtk::Label::new(Some(initial_text));
+    lbl.set_xalign(0.0);
+    lbl.set_hexpand(true);
+    lbl.set_ellipsize(pango::EllipsizeMode::End);
+    lbl.add_css_class("cs-muted");
+    bar.append(&lbl);
+    (bar, lbl)
+}
+
+/// Update status bar appearance (`"info"`, `"success"`, `"error"`).
+pub fn set_status_bar(bar: &gtk::Box, lbl: &gtk::Label, kind: &str, text: &str) {
+    bar.remove_css_class("success");
+    bar.remove_css_class("error");
+    lbl.remove_css_class("cs-muted");
+    lbl.remove_css_class("cs-ok-text");
+    lbl.remove_css_class("cs-err-text");
+    match kind {
+        "success" => {
+            bar.add_css_class("success");
+            lbl.add_css_class("cs-ok-text");
+        }
+        "error" => {
+            bar.add_css_class("error");
+            lbl.add_css_class("cs-err-text");
+        }
+        _ => {
+            lbl.add_css_class("cs-muted");
+        }
+    }
+    lbl.set_text(text);
+}
+
 /// File size formatter used by the desktop app creator:
 /// `B`/`KiB`/`MiB` matching the Python `format_size` helper.
 pub fn format_size(size_bytes: i64) -> String {

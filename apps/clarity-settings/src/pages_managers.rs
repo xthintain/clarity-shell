@@ -1460,9 +1460,27 @@ impl SettingsWindow {
                 .insert(sec, db.clone());
             delay_box.append(&db);
         }
+        let delay_spin = gtk::SpinButton::with_range(0.0, 300.0, 1.0);
+        delay_spin.set_value(self.as_delay.get() as f64);
+        delay_spin.set_tooltip_text(Some("自定义启动延迟秒数（0–300 秒）"));
+        delay_spin.set_size_request(86, -1);
+        {
+            let st = self.clone();
+            delay_spin.connect_value_changed(move |sp| {
+                if st.syncing_controls.get() {
+                    return;
+                }
+                st.as_set_delay(sp.value().round() as i64);
+            });
+        }
+        let _ = self.as_delay_spin.set(delay_spin.clone());
+        delay_box.append(&delay_spin);
+        let sec_unit = gtk::Label::new(Some("秒"));
+        sec_unit.add_css_class("cs-muted");
+        delay_box.append(&sec_unit);
         add_card.append(&make_row_w(
             "启动延迟",
-            "等待桌面与网络就绪后再启动（避免托盘或网络未初始化）",
+            "等待桌面与网络就绪后再启动（支持预设或自定义秒数）",
             &delay_box,
         ));
         add_divider(&add_card);
@@ -1550,7 +1568,15 @@ impl SettingsWindow {
     }
 
     fn as_set_delay(&self, sec: i64) {
+        let sec = sec.clamp(0, 300);
         self.as_delay.set(sec);
+        let prev = self.syncing_controls.replace(true);
+        if let Some(sp) = self.as_delay_spin.get() {
+            if (sp.value().round() as i64) != sec {
+                sp.set_value(sec as f64);
+            }
+        }
+        self.syncing_controls.set(prev);
         let btns: Vec<(i64, gtk::Button)> = self
             .as_delay_buttons
             .borrow()

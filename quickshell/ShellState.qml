@@ -76,13 +76,21 @@ Item {
     property bool use24h: true           // clock format in the dock / lock screen
     property string uiFont: "Inter"      // interface font family
     property string monoFont: "JetBrains Mono"
+    property string cjkFont: ""          // CJK fallback font family ("" = system default)
     property string wallpaperPath: ""    // last wallpaper picked in Settings
+    property string wallpaperDir: ""     // custom wallpaper directory ("" = default)
     property string finderPath: ""       // last directory browsed in Finder
     property string finderView: "grid"   // Finder view mode: "grid" | "list"
     property bool finderShowHidden: false
     property int keyRepeatRate: 25       // keys/sec
     property int keyRepeatDelay: 600     // ms before repeat starts
     property bool hasCustomKeyRepeat: false
+    property string kbLayout: ""         // XKB keyboard layout ("" = compositor default)
+    property bool hasCustomTouchpad: false
+    property bool touchpadNaturalScroll: true
+    property bool touchpadTapToClick: true
+    property bool touchpadDisableWhileTyping: true
+    property real pointerSensitivity: 0.0
     // Idle & sleep policy (seconds; 0 disables that stage)
     property bool idleEnabled: true
     property int idleDimTimeout: 1650

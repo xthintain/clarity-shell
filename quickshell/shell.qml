@@ -42,13 +42,21 @@ ShellRoot {
         property bool use24h: true
         property string uiFont: "Inter"
         property string monoFont: "JetBrains Mono"
+        property string cjkFont: ""
         property string wallpaperPath: ""
+        property string wallpaperDir: ""
         property string finderPath: ""
         property string finderView: "grid"
         property bool finderShowHidden: false
         property int keyRepeatRate: 25
         property int keyRepeatDelay: 600
         property bool hasCustomKeyRepeat: false
+        property string kbLayout: ""
+        property bool hasCustomTouchpad: false
+        property bool touchpadNaturalScroll: true
+        property bool touchpadTapToClick: true
+        property bool touchpadDisableWhileTyping: true
+        property real pointerSensitivity: 0.0
         property bool idleEnabled: true
         property int idleDimTimeout: 1650
         property int idleLockTimeout: 1770
@@ -82,13 +90,21 @@ ShellRoot {
     Binding { target: persist; property: "use24h";                  value: ShellState.use24h }
     Binding { target: persist; property: "uiFont";                  value: ShellState.uiFont }
     Binding { target: persist; property: "monoFont";                value: ShellState.monoFont }
+    Binding { target: persist; property: "cjkFont";                 value: ShellState.cjkFont }
     Binding { target: persist; property: "wallpaperPath";           value: ShellState.wallpaperPath }
+    Binding { target: persist; property: "wallpaperDir";            value: ShellState.wallpaperDir }
     Binding { target: persist; property: "finderPath";              value: ShellState.finderPath }
     Binding { target: persist; property: "finderView";              value: ShellState.finderView }
     Binding { target: persist; property: "finderShowHidden";        value: ShellState.finderShowHidden }
     Binding { target: persist; property: "keyRepeatRate";           value: ShellState.keyRepeatRate }
     Binding { target: persist; property: "keyRepeatDelay";          value: ShellState.keyRepeatDelay }
     Binding { target: persist; property: "hasCustomKeyRepeat";      value: ShellState.hasCustomKeyRepeat }
+    Binding { target: persist; property: "kbLayout";                value: ShellState.kbLayout }
+    Binding { target: persist; property: "hasCustomTouchpad";       value: ShellState.hasCustomTouchpad }
+    Binding { target: persist; property: "touchpadNaturalScroll";   value: ShellState.touchpadNaturalScroll }
+    Binding { target: persist; property: "touchpadTapToClick";      value: ShellState.touchpadTapToClick }
+    Binding { target: persist; property: "touchpadDisableWhileTyping"; value: ShellState.touchpadDisableWhileTyping }
+    Binding { target: persist; property: "pointerSensitivity";      value: ShellState.pointerSensitivity }
     Binding { target: persist; property: "idleEnabled";             value: ShellState.idleEnabled }
     Binding { target: persist; property: "idleDimTimeout";          value: ShellState.idleDimTimeout }
     Binding { target: persist; property: "idleLockTimeout";         value: ShellState.idleLockTimeout }
@@ -166,13 +182,21 @@ ShellRoot {
             use24h: ShellState.use24h,
             uiFont: ShellState.uiFont,
             monoFont: ShellState.monoFont,
+            cjkFont: ShellState.cjkFont,
             wallpaperPath: ShellState.wallpaperPath,
+            wallpaperDir: ShellState.wallpaperDir,
             finderPath: ShellState.finderPath,
             finderView: ShellState.finderView,
             finderShowHidden: ShellState.finderShowHidden,
             keyRepeatRate: ShellState.keyRepeatRate,
             keyRepeatDelay: ShellState.keyRepeatDelay,
             hasCustomKeyRepeat: ShellState.hasCustomKeyRepeat,
+            kbLayout: ShellState.kbLayout,
+            hasCustomTouchpad: ShellState.hasCustomTouchpad,
+            touchpadNaturalScroll: ShellState.touchpadNaturalScroll,
+            touchpadTapToClick: ShellState.touchpadTapToClick,
+            touchpadDisableWhileTyping: ShellState.touchpadDisableWhileTyping,
+            pointerSensitivity: ShellState.pointerSensitivity,
             idleEnabled: ShellState.idleEnabled,
             idleDimTimeout: ShellState.idleDimTimeout,
             idleLockTimeout: ShellState.idleLockTimeout,
@@ -250,8 +274,12 @@ ShellRoot {
             ShellState.uiFont = data.uiFont;
         if (typeof data.monoFont === "string" && data.monoFont !== "")
             ShellState.monoFont = data.monoFont;
+        if (typeof data.cjkFont === "string")
+            ShellState.cjkFont = data.cjkFont.trim();
         if (typeof data.wallpaperPath === "string")
             ShellState.wallpaperPath = data.wallpaperPath;
+        if (typeof data.wallpaperDir === "string")
+            ShellState.wallpaperDir = data.wallpaperDir.trim();
         if (typeof data.finderPath === "string")
             ShellState.finderPath = data.finderPath;
         if (data.finderView === "list" || data.finderView === "grid")
@@ -264,6 +292,18 @@ ShellRoot {
             ShellState.keyRepeatDelay = Math.max(100, Math.min(1000, Math.round(data.keyRepeatDelay)));
         if (typeof data.hasCustomKeyRepeat === "boolean")
             ShellState.hasCustomKeyRepeat = data.hasCustomKeyRepeat;
+        if (typeof data.kbLayout === "string" && /^[A-Za-z0-9,_+-]*$/.test(data.kbLayout.trim()))
+            ShellState.kbLayout = data.kbLayout.trim();
+        if (typeof data.hasCustomTouchpad === "boolean")
+            ShellState.hasCustomTouchpad = data.hasCustomTouchpad;
+        if (typeof data.touchpadNaturalScroll === "boolean")
+            ShellState.touchpadNaturalScroll = data.touchpadNaturalScroll;
+        if (typeof data.touchpadTapToClick === "boolean")
+            ShellState.touchpadTapToClick = data.touchpadTapToClick;
+        if (typeof data.touchpadDisableWhileTyping === "boolean")
+            ShellState.touchpadDisableWhileTyping = data.touchpadDisableWhileTyping;
+        if (typeof data.pointerSensitivity === "number" && isFinite(data.pointerSensitivity))
+            ShellState.pointerSensitivity = Math.round(Math.max(-1.0, Math.min(1.0, data.pointerSensitivity)) * 100) / 100;
         if (typeof data.idleEnabled === "boolean")
             ShellState.idleEnabled = data.idleEnabled;
         if (typeof data.idleDimTimeout === "number" && isFinite(data.idleDimTimeout))
@@ -285,6 +325,10 @@ ShellRoot {
         root.applyWallpaper();
         if (ShellState.hasCustomKeyRepeat)
             root.applyKeyRepeat();
+        if (ShellState.kbLayout !== "")
+            root.applyKbLayout();
+        if (ShellState.hasCustomTouchpad)
+            root.applyTouchpadPrefs();
         root.syncBarTheme();
     }
 
@@ -301,7 +345,9 @@ ShellRoot {
         function onUse24hChanged()           { root.saveSettingsNow(); }
         function onUiFontChanged()           { root.saveSettingsNow(); }
         function onMonoFontChanged()         { root.saveSettingsNow(); }
+        function onCjkFontChanged()          { root.saveSettingsNow(); }
         function onWallpaperPathChanged()    { root.saveSettingsNow(); }
+        function onWallpaperDirChanged()     { root.saveSettingsNow(); }
         function onFinderPathChanged()       { root.saveSettingsNow(); }
         function onFinderViewChanged()       { root.saveSettingsNow(); }
         function onFinderShowHiddenChanged() { root.saveSettingsNow(); }
@@ -313,13 +359,50 @@ ShellRoot {
         function onIdleSuspendTimeoutChanged() { root.applyIdlePolicy(); root.saveSettingsNow(); }
         function onIdleSuspendOnAcChanged()  { root.applyIdlePolicy(); root.saveSettingsNow(); }
         function onKeyRepeatRateChanged() {
-            if (!root._restoringSettings && root._diskLoaded)
+            if (!root._restoringSettings && root._diskLoaded) {
                 ShellState.hasCustomKeyRepeat = true;
+                keyRepeatApplyTimer.restart();
+            }
             root.scheduleSettingsSave();
         }
         function onKeyRepeatDelayChanged() {
-            if (!root._restoringSettings && root._diskLoaded)
+            if (!root._restoringSettings && root._diskLoaded) {
                 ShellState.hasCustomKeyRepeat = true;
+                keyRepeatApplyTimer.restart();
+            }
+            root.scheduleSettingsSave();
+        }
+        function onKbLayoutChanged() {
+            if (!root._restoringSettings && root._diskLoaded && ShellState.kbLayout !== "")
+                root.applyKbLayout();
+            root.saveSettingsNow();
+        }
+        function onTouchpadNaturalScrollChanged() {
+            if (!root._restoringSettings && root._diskLoaded) {
+                ShellState.hasCustomTouchpad = true;
+                touchpadApplyTimer.restart();
+            }
+            root.saveSettingsNow();
+        }
+        function onTouchpadTapToClickChanged() {
+            if (!root._restoringSettings && root._diskLoaded) {
+                ShellState.hasCustomTouchpad = true;
+                touchpadApplyTimer.restart();
+            }
+            root.saveSettingsNow();
+        }
+        function onTouchpadDisableWhileTypingChanged() {
+            if (!root._restoringSettings && root._diskLoaded) {
+                ShellState.hasCustomTouchpad = true;
+                touchpadApplyTimer.restart();
+            }
+            root.saveSettingsNow();
+        }
+        function onPointerSensitivityChanged() {
+            if (!root._restoringSettings && root._diskLoaded) {
+                ShellState.hasCustomTouchpad = true;
+                touchpadApplyTimer.restart();
+            }
             root.scheduleSettingsSave();
         }
         function onFlushSettingsRequested() {
@@ -363,10 +446,18 @@ ShellRoot {
         ShellState.use24h       = persist.use24h;
         if (persist.uiFont !== "")   ShellState.uiFont = persist.uiFont;
         if (persist.monoFont !== "") ShellState.monoFont = persist.monoFont;
+        ShellState.cjkFont = persist.cjkFont;
         ShellState.wallpaperPath = persist.wallpaperPath;
+        ShellState.wallpaperDir = persist.wallpaperDir;
         ShellState.keyRepeatRate  = Math.max(10, Math.min(80, persist.keyRepeatRate));
         ShellState.keyRepeatDelay = Math.max(100, Math.min(1000, persist.keyRepeatDelay));
         ShellState.hasCustomKeyRepeat = persist.hasCustomKeyRepeat;
+        ShellState.kbLayout = persist.kbLayout;
+        ShellState.hasCustomTouchpad = persist.hasCustomTouchpad;
+        ShellState.touchpadNaturalScroll = persist.touchpadNaturalScroll;
+        ShellState.touchpadTapToClick = persist.touchpadTapToClick;
+        ShellState.touchpadDisableWhileTyping = persist.touchpadDisableWhileTyping;
+        ShellState.pointerSensitivity = Math.round(Math.max(-1.0, Math.min(1.0, persist.pointerSensitivity)) * 100) / 100;
         ShellState.idleEnabled        = persist.idleEnabled;
         ShellState.idleDimTimeout     = Math.max(0, Math.min(86400, persist.idleDimTimeout));
         ShellState.idleLockTimeout    = Math.max(0, Math.min(86400, persist.idleLockTimeout));
@@ -381,6 +472,10 @@ ShellRoot {
         root.applyWallpaper();
         if (ShellState.hasCustomKeyRepeat)
             root.applyKeyRepeat();
+        if (ShellState.kbLayout !== "")
+            root.applyKbLayout();
+        if (ShellState.hasCustomTouchpad)
+            root.applyTouchpadPrefs();
         root.syncBarTheme();
         // After a soft reload, re-sync persisted RAM state to disk in case a
         // change happened right before reload and missed its timer.
@@ -459,10 +554,44 @@ ShellRoot {
     }
 
     // Keyboard repeat is a compositor setting; only pushed when customized.
+    Timer {
+        id: keyRepeatApplyTimer
+        interval: 80
+        repeat: false
+        onTriggered: root.applyKeyRepeat()
+    }
+
     function applyKeyRepeat() {
         Quickshell.execDetached(["hyprctl", "eval",
             "hl.config({input={repeat_rate=" + ShellState.keyRepeatRate
             + ",repeat_delay=" + ShellState.keyRepeatDelay + "}})"]);
+    }
+
+    function applyKbLayout() {
+        var kb = String(ShellState.kbLayout || "").trim();
+        if (kb === "" || !/^[A-Za-z0-9,_+-]+$/.test(kb))
+            return;
+        Quickshell.execDetached(["hyprctl", "eval",
+            "hl.config({input={kb_layout=\"" + kb + "\"}})"]);
+    }
+
+    Timer {
+        id: touchpadApplyTimer
+        interval: 80
+        repeat: false
+        onTriggered: root.applyTouchpadPrefs()
+    }
+
+    function applyTouchpadPrefs() {
+        var sens = Math.round(Math.max(-1.0, Math.min(1.0, ShellState.pointerSensitivity)) * 100) / 100;
+        var nat = ShellState.touchpadNaturalScroll ? "true" : "false";
+        var tap = ShellState.touchpadTapToClick ? "true" : "false";
+        var dwt = ShellState.touchpadDisableWhileTyping ? "true" : "false";
+        Quickshell.execDetached(["hyprctl", "eval",
+            "hl.config({input={sensitivity=" + sens
+            + ",touchpad={natural_scroll=" + nat
+            + ",tap_to_click=" + tap
+            + ",disable_while_typing=" + dwt + "}}})"]);
     }
 
     // ---- Native clarity-wm titlebar theme sync ------------------------------

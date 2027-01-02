@@ -1,5 +1,6 @@
 //! Settings persistence, Quickshell IPC bridge and Python helper invocation.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use clarity_common::env::{self, write_text_atomic};
@@ -10,8 +11,302 @@ pub fn settings_file() -> PathBuf {
     env::settings_file()
 }
 
-pub fn wallpaper_dir() -> PathBuf {
+pub fn default_wallpaper_dir() -> PathBuf {
     env::config_dir().join("hypr").join("wallpapers")
+}
+
+pub fn wallpaper_dir() -> PathBuf {
+    let custom = json_string_or_empty(&read_settings(), "wallpaperDir");
+    let trimmed = custom.trim();
+    if trimmed.is_empty() {
+        default_wallpaper_dir()
+    } else {
+        env::expand_user(trimmed)
+    }
+}
+
+pub fn user_locale_env_file() -> PathBuf {
+    env::config_dir().join("environment.d").join("99-locale.conf")
+}
+
+pub fn read_user_locale_env_at(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("LANG=") {
+            let val = rest.trim().trim_matches('"').trim_matches('\'').trim();
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn read_user_locale_env() -> Option<String> {
+    read_user_locale_env_at(&user_locale_env_file())
+}
+
+pub fn write_user_locale_env_at(path: &Path, locale: &str) -> std::io::Result<()> {
+    let loc = locale.trim();
+    if loc.is_empty()
+        || !loc
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '@'))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid locale identifier",
+        ));
+    }
+    let existing = std::fs::read_to_string(path).unwrap_or_default();
+    let mut lines: Vec<String> = Vec::new();
+    let mut replaced = false;
+    for line in existing.lines() {
+        if line.trim_start().starts_with("LANG=") {
+            if !replaced {
+                lines.push(format!("LANG={loc}"));
+                replaced = true;
+            }
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+    if !replaced {
+        lines.push(format!("LANG={loc}"));
+    }
+    let mut content = lines.join("\n");
+    content.push('\n');
+    write_text_atomic(path, &content)
+}
+
+pub fn write_user_locale_env(locale: &str) -> std::io::Result<()> {
+    write_user_locale_env_at(&user_locale_env_file(), locale)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MonitorDropinEntry {
+    pub output: String,
+    pub mode: String,
+    pub position: String,
+    pub scale: f64,
+    pub transform: i64,
+    pub vrr: Option<i64>,
+}
+
+pub fn monitors_dropin_file() -> PathBuf {
+    env::config_dir().join("hypr").join("monitors.lua")
+}
+
+fn lua_escape_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' | '\r' | '\0' => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+pub fn format_scale_lua(scale: f64) -> String {
+    let clamped = if scale.is_finite() {
+        scale.clamp(0.5, 4.0)
+    } else {
+        1.0
+    };
+    let s = format!("{clamped:.4}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s.is_empty() {
+        "1".to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+pub fn format_monitor_lua_call(entry: &MonitorDropinEntry) -> String {
+    let out = lua_escape_str(entry.output.trim());
+    let mode = lua_escape_str(if entry.mode.trim().is_empty() {
+        "preferred"
+    } else {
+        entry.mode.trim()
+    });
+    let pos = lua_escape_str(if entry.position.trim().is_empty() {
+        "auto"
+    } else {
+        entry.position.trim()
+    });
+    let scale = format_scale_lua(entry.scale);
+    let transform = entry.transform.clamp(0, 7);
+    let mut fields = vec![
+        format!("output=\"{out}\""),
+        format!("mode=\"{mode}\""),
+        format!("position=\"{pos}\""),
+        format!("scale={scale}"),
+        format!("transform={transform}"),
+    ];
+    if let Some(vrr) = entry.vrr {
+        fields.push(format!("vrr={}", vrr.clamp(0, 3)));
+    }
+    format!("hl.monitor({{{}}})", fields.join(", "))
+}
+
+pub fn format_monitors_lua(entries: &[MonitorDropinEntry]) -> String {
+    let mut out = String::from(
+        "-- clarity-settings-managed: display layout & scaling overrides\n",
+    );
+    for entry in entries {
+        if entry.output.trim().is_empty() {
+            continue;
+        }
+        out.push_str(&format_monitor_lua_call(entry));
+        out.push('\n');
+    }
+    out
+}
+
+pub fn parse_monitors_lua_vrr(content: &str) -> HashMap<String, i64> {
+    let mut map = HashMap::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("hl.monitor(") {
+            continue;
+        }
+        let Some(out_pos) = trimmed.find("output=\"") else {
+            continue;
+        };
+        let rest = &trimmed[out_pos + "output=\"".len()..];
+        let Some(end_q) = rest.find('"') else {
+            continue;
+        };
+        let output = &rest[..end_q];
+        if let Some(vrr_pos) = trimmed.find("vrr=") {
+            let vrest = &trimmed[vrr_pos + "vrr=".len()..];
+            let digits: String = vrest
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(v) = digits.parse::<i64>() {
+                map.insert(output.to_string(), v.clamp(0, 3));
+            }
+        }
+    }
+    map
+}
+
+pub fn read_monitors_dropin_vrr() -> HashMap<String, i64> {
+    std::fs::read_to_string(monitors_dropin_file())
+        .map(|text| parse_monitors_lua_vrr(&text))
+        .unwrap_or_default()
+}
+
+pub fn write_monitors_dropin(entries: &[MonitorDropinEntry]) -> std::io::Result<()> {
+    let content = format_monitors_lua(entries);
+    write_text_atomic(monitors_dropin_file(), &content)
+}
+
+pub fn remove_monitors_dropin() -> std::io::Result<()> {
+    match std::fs::remove_file(monitors_dropin_file()) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+pub fn cjk_fontconfig_file() -> PathBuf {
+    env::config_dir()
+        .join("fontconfig")
+        .join("conf.d")
+        .join("65-clarity-fonts.conf")
+}
+
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            '\n' | '\r' | '\0' => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+pub fn format_cjk_fontconfig_xml(ui_font: &str, mono_font: &str, cjk_font: &str) -> String {
+    let ui = xml_escape(if ui_font.trim().is_empty() {
+        "Inter"
+    } else {
+        ui_font.trim()
+    });
+    let mono = xml_escape(if mono_font.trim().is_empty() {
+        "JetBrains Mono"
+    } else {
+        mono_font.trim()
+    });
+    let cjk = xml_escape(cjk_font.trim());
+    format!(
+        "<?xml version=\"1.0\"?>\n\
+<!DOCTYPE fontconfig SYSTEM \"urn:fontconfig:fonts.dtd\">\n\
+<!-- clarity-settings-managed: CJK fallback font preference -->\n\
+<fontconfig>\n\
+  <match target=\"pattern\">\n\
+    <test qual=\"any\" name=\"family\">\n\
+      <string>sans-serif</string>\n\
+    </test>\n\
+    <edit name=\"family\" mode=\"prepend\" binding=\"strong\">\n\
+      <string>{ui}</string>\n\
+      <string>{cjk}</string>\n\
+    </edit>\n\
+  </match>\n\
+  <match target=\"pattern\">\n\
+    <test qual=\"any\" name=\"family\">\n\
+      <string>serif</string>\n\
+    </test>\n\
+    <edit name=\"family\" mode=\"prepend\" binding=\"strong\">\n\
+      <string>{cjk}</string>\n\
+    </edit>\n\
+  </match>\n\
+  <match target=\"pattern\">\n\
+    <test qual=\"any\" name=\"family\">\n\
+      <string>monospace</string>\n\
+    </test>\n\
+    <edit name=\"family\" mode=\"prepend\" binding=\"strong\">\n\
+      <string>{mono}</string>\n\
+      <string>{cjk}</string>\n\
+    </edit>\n\
+  </match>\n\
+</fontconfig>\n"
+    )
+}
+
+pub fn write_cjk_fontconfig_at(
+    path: &Path,
+    ui_font: &str,
+    mono_font: &str,
+    cjk_font: &str,
+) -> std::io::Result<()> {
+    if cjk_font.trim().is_empty() {
+        return match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        };
+    }
+    let xml = format_cjk_fontconfig_xml(ui_font, mono_font, cjk_font);
+    write_text_atomic(path, &xml)
+}
+
+pub fn write_cjk_fontconfig(ui_font: &str, mono_font: &str, cjk_font: &str) -> std::io::Result<()> {
+    write_cjk_fontconfig_at(&cjk_fontconfig_file(), ui_font, mono_font, cjk_font)
 }
 
 pub fn touchpad_script() -> PathBuf {
@@ -193,7 +488,8 @@ pub fn push_shell_pref(key: &str, value: Value) {
                 raw,
             ];
             let result = run_cmd_timeout(&argv, 3000, None);
-            ok = result.success();
+            let out = result.stdout.trim().trim_matches('"');
+            ok = result.success() && out == "ok";
         }
         if !ok {
             write_setting_disk(&key_owned, &value);
@@ -475,6 +771,88 @@ mod tests {
         let result = invoke_helper(&script, "nonexistent-helper", "missing", &[], 10_000);
         assert_eq!(result["ok"], json!(false));
         assert_eq!(result["error"], json!("boom"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn user_locale_env_read_write_preserves_other_lines_and_validates() {
+        let dir = temp_dir("locale-env");
+        let path = dir.join("99-locale.conf");
+
+        write_user_locale_env_at(&path, "zh_CN.UTF-8").expect("write locale");
+        assert_eq!(
+            read_user_locale_env_at(&path).as_deref(),
+            Some("zh_CN.UTF-8")
+        );
+
+        std::fs::write(&path, "# user comment\nLC_TIME=C.UTF-8\nLANG=zh_CN.UTF-8\n")
+            .expect("seed file");
+        write_user_locale_env_at(&path, "en_US.UTF-8").expect("update locale");
+        let text = std::fs::read_to_string(&path).expect("read back");
+        assert!(text.contains("# user comment\n"));
+        assert!(text.contains("LC_TIME=C.UTF-8\n"));
+        assert!(text.contains("LANG=en_US.UTF-8\n"));
+        assert!(!text.contains("zh_CN.UTF-8"));
+        assert_eq!(
+            read_user_locale_env_at(&path).as_deref(),
+            Some("en_US.UTF-8")
+        );
+
+        assert!(write_user_locale_env_at(&path, "en_US.UTF-8\nEVIL=1").is_err());
+        assert!(write_user_locale_env_at(&path, "").is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn monitors_lua_format_and_vrr_roundtrip() {
+        let entries = vec![
+            MonitorDropinEntry {
+                output: "eDP-1".to_string(),
+                mode: "1920x1080@60.00".to_string(),
+                position: "0x0".to_string(),
+                scale: 1.25,
+                transform: 0,
+                vrr: Some(2),
+            },
+            MonitorDropinEntry {
+                output: "DP-1".to_string(),
+                mode: "2560x1440@144.00".to_string(),
+                position: "1920x0".to_string(),
+                scale: 1.0,
+                transform: 1,
+                vrr: None,
+            },
+        ];
+        let lua = format_monitors_lua(&entries);
+        assert!(lua.starts_with("-- clarity-settings-managed"));
+        assert!(lua.contains(
+            "hl.monitor({output=\"eDP-1\", mode=\"1920x1080@60.00\", position=\"0x0\", scale=1.25, transform=0, vrr=2})"
+        ));
+        assert!(lua.contains(
+            "hl.monitor({output=\"DP-1\", mode=\"2560x1440@144.00\", position=\"1920x0\", scale=1, transform=1})"
+        ));
+        let vrr_map = parse_monitors_lua_vrr(&lua);
+        assert_eq!(vrr_map.get("eDP-1"), Some(&2));
+        assert_eq!(vrr_map.get("DP-1"), None);
+    }
+
+    #[test]
+    fn cjk_fontconfig_write_escapes_xml_and_cleans_up_when_empty() {
+        let dir = temp_dir("fontconfig");
+        let path = dir.join("65-clarity-fonts.conf");
+
+        write_cjk_fontconfig_at(&path, "Inter", "JetBrains Mono", "Noto Sans & <CJK>")
+            .expect("write fontconfig");
+        let xml = std::fs::read_to_string(&path).expect("read xml");
+        assert!(xml.contains("<string>Inter</string>"));
+        assert!(xml.contains("<string>JetBrains Mono</string>"));
+        assert!(xml.contains("<string>Noto Sans &amp; &lt;CJK&gt;</string>"));
+
+        write_cjk_fontconfig_at(&path, "Inter", "JetBrains Mono", "")
+            .expect("remove fontconfig on empty");
+        assert!(!path.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

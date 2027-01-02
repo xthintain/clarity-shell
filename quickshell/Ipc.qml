@@ -233,8 +233,45 @@ Item {
                 ShellState.monoFont = v;
                 return "ok";
             }
+            if (k === "cjkFont") {
+                ShellState.cjkFont = v.trim();
+                return "ok";
+            }
             if (k === "wallpaperPath") {
                 ShellState.wallpaperPath = v;
+                return "ok";
+            }
+            if (k === "wallpaperDir") {
+                ShellState.wallpaperDir = v.trim();
+                return "ok";
+            }
+            if (k === "kbLayout") {
+                var kb = v.trim();
+                if (kb !== "" && !/^[A-Za-z0-9,_+-]+$/.test(kb))
+                    return "invalid";
+                ShellState.kbLayout = kb;
+                return "ok";
+            }
+            if (k === "touchpadNaturalScroll") {
+                ShellState.touchpadNaturalScroll = (v === "true" || v === "1");
+                ShellState.hasCustomTouchpad = true;
+                return "ok";
+            }
+            if (k === "touchpadTapToClick") {
+                ShellState.touchpadTapToClick = (v === "true" || v === "1");
+                ShellState.hasCustomTouchpad = true;
+                return "ok";
+            }
+            if (k === "touchpadDisableWhileTyping") {
+                ShellState.touchpadDisableWhileTyping = (v === "true" || v === "1");
+                ShellState.hasCustomTouchpad = true;
+                return "ok";
+            }
+            if (k === "pointerSensitivity") {
+                var ps = ipcRoot._parseFiniteNumber(v);
+                if (isNaN(ps)) return "invalid";
+                ShellState.pointerSensitivity = Math.round(Math.max(-1.0, Math.min(1.0, ps)) * 100) / 100;
+                ShellState.hasCustomTouchpad = true;
                 return "ok";
             }
             if (k === "keyRepeatRate") {
